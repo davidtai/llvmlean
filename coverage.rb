@@ -53,7 +53,7 @@ Dir.mktmpdir do |d|
     }
   C
 
-  %w[root.zig translate.zig extract.zig].each do |source|
+  %w[gate.zig lex.zig module.zig root.zig translate.zig extract.zig].each do |source|
     ir = "#{d}/program.ll"
     exe = "#{d}/program"
     cmd = source == 'extract.zig' ? ['build-exe', source] : ['test', 'tests.zig']
@@ -69,59 +69,34 @@ Dir.mktmpdir do |d|
     end
 
     if source == 'extract.zig'
-      clean_ll = "#{d}/clean.ll"
-      File.write(clean_ll, <<~'LL')
-        target datalayout = "e-p:64:64:64-i32:32:32-f32:32:32"
-        define void @demo(float %a, float %b, ptr addrspace(1) %out) #0 !dbg !4 {
-        entry:
-          %q = fdiv float %a, %b, !dbg !10
-          %r = call float @"\01air.rsqrt.f32"(float %q), !dbg !11
-          store float %r, ptr addrspace(1) %out, align 4, !dbg !12
-          ret void
-        }
-        attributes #0 = { nounwind }
-        !1 = !DIFile(filename: "demo.cpp", directory: "/src")
-        !4 = distinct !DISubprogram(name: "demo", file: !1, line: 1)
-        !10 = !DILocation(line: 2, column: 3, scope: !4)
-        !11 = !DILocation(line: 3, column: 3, scope: !4)
-        !12 = !DILocation(line: 4, column: 3, scope: !4)
-      LL
+      # Admitted inputs (admission/manifest.tsv): the MLX module translates; the QS module holds
+      # kernels outside the meaning table.
+      mlx_ll = 'admission/air/mlx_rms_norm.mlxflags.ll'
+      qs_ll = 'admission/air/qs_ops.qsflags.ll'
+      out, = check.call(['--lean', mlx_ll, 'rmsbfloat16', 'rms'], true)
+      abort 'missing rsqrt call' unless out.include?('.call (.rsqrt .f32)')
+      _, err = check.call(['--audit', qs_ll], false)
+      abort 'missing translate diagnostic' unless err.include?('Unsupported: ') && err.include?(" at #{qs_ll}:")
+      check.call(['--lean', mlx_ll, 'rmsbfloat', 'rms'], false)
+      check.call(['--lean', mlx_ll, 'rmsbfloat16'], false)
+      check.call(['--audit', '--fn', 'rms_loopedbfloat16', mlx_ll], true)
+      check.call(['--audit', '--fn', 'nope', mlx_ll], false)
 
-      bad_ll = "#{d}/bad.ll"
-      File.write(bad_ll, <<~'LL')
-        define void @demo(float %a, float %b) #0 !dbg !4 {
-          %m = fmul fast float %a, %b, !dbg !10
-          ret void
-        }
-        attributes #0 = { nounwind }
-        !1 = !DIFile(filename: "bad.cpp", directory: "/src")
-        !4 = distinct !DISubprogram(name: "demo", file: !1, line: 1)
-        !10 = !DILocation(line: 7, column: 5, scope: !4)
-      LL
+      # Not admitted: a changed copy, and a file LLVM 16.0.4 rejects.
+      changed_ll = "#{d}/changed.ll"
+      File.write(changed_ll, File.read(mlx_ll) + "\n")
+      _, err = check.call(['--lean', changed_ll, 'rmsbfloat16', 'rms'], false)
+      abort 'missing admission diagnostic' unless err.include?('NotAdmitted')
+      _, err = check.call(['--audit', 'admission/reject/I18-dominance.ll'], false)
+      abort 'missing rejection diagnostic' unless err.include?('RejectedByLlvm')
 
-      out, = check.call(['--lean', clean_ll, 'demo', 'demoFn'], true)
-      abort 'missing rsqrt call' unless out.include?('(some 4, .call (.rsqrt .f32) [(.reg 3)])')
-      _, err = check.call(['--lean', bad_ll, 'demo', 'demoFn'], false)
-      abort 'missing translate diagnostic' unless err.include?('FastMathFlag: fast in @demo at ') && err.include?('bad.ll:2 ')
-      check.call(['--lean', clean_ll, 'dem', 'demoFn'], false)
-      check.call(['--lean', clean_ll, 'demo'], false)
-
-      check.call(['--audit', '--fn', 'demo', clean_ll], true)
-      check.call(['--audit', clean_ll], true)
-      _, err = check.call(['--audit', bad_ll], false)
-      abort 'missing diagnostic' unless err.include?('FastMathFlag') && err.include?('bad.cpp:7:5')
-      check.call(['--audit', '--fn', 'nope', clean_ll], false)
+      # --inventory parses any file.
+      out, = check.call(['--inventory', 'testdata/kernel.ll'], true)
+      abort 'missing inventory' unless out.include?("\tload\tload\t")
       truncated_ll = "#{d}/truncated.ll"
-      File.write(truncated_ll, File.read(clean_ll).lines.first(4).join)
-      _, err = check.call(['--audit', truncated_ll], false)
-      abort 'missing truncation diagnostic' unless err.include?('UnclosedFunction')
-      decls_ll = "#{d}/decls.ll"
-      File.write(decls_ll, "declare float @air.rsqrt.f32(float)\n")
-      _, err = check.call(['--audit', decls_ll], false)
-      abort 'missing no-function diagnostic' unless err.include?('NoFunction')
-
-      out, = check.call(['--inventory', clean_ll], true)
-      abort 'missing inventory' unless out.include?("\tfdiv\tfdiv\t")
+      File.write(truncated_ll, File.read('testdata/kernel.ll').lines.first(6).join)
+      _, err = check.call(['--inventory', truncated_ll], false)
+      abort 'missing truncation diagnostic' unless err.include?('Syntax: function body is not closed at ')
 
       check.call([], false)
       check.call(['--bogus'], false)

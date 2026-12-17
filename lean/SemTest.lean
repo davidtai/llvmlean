@@ -25,14 +25,12 @@ def okIs (r : Except String (Val FT)) (v : Val FT) : Bool :=
 #guard okIs (evalIBin .shl { nuw := true } 8 0x81 1) .poison
 #guard okIs (evalIBin .ashr {} 8 0x80 1) (.int 8 0xC0)
 #guard okIs (evalIBin .lshr { exact := true } 8 3 1) .poison
-#guard okIs (evalIBin .or { disjoint := true } 8 1 3) .poison
-#guard okIs (evalIBin .or { disjoint := true } 8 1 2) (.int 8 3)
+#guard okIs (evalIBin .or {} 8 1 2) (.int 8 3)
 #guard isErr (evalIBin (F := FT) .udiv {} 8 1 0)
 #guard isErr (evalIBin (F := FT) .sdiv {} 8 0x80 0xFF)
 #guard okIs (evalIBin .srem {} 8 0xF9 2) (.int 8 0xFF)
-#guard evalICmp (F := FT) .slt {} 8 0xFF 0 == .int 1 1
-#guard evalICmp (F := FT) .ult {} 8 0xFF 0 == .int 1 0
-#guard evalICmp (F := FT) .ult { samesign := true } 8 0xFF 0 == .poison
+#guard evalICmp (F := FT) .slt 8 0xFF 0 == .int 1 1
+#guard evalICmp (F := FT) .ult 8 0xFF 0 == .int 1 0
 
 def x (i : Nat) : FT := FT.input 0 i
 def add (a b : FT) : FT := .node (.bin .fadd .f32) [a, b]
@@ -44,7 +42,6 @@ def launch (n : Nat) : Launch FT where
   lsize := n
   tgid := 0
   regions := #[floatRegion 1 0x1000 64 .f32 x]
-  args := #[.buf 0, .tid]
 
 def tgGlobal : Array Global := #[{ name := "@tg", ty := .arr 32 .f32, space := 3, align := 4 }]
 
@@ -53,11 +50,12 @@ def perThread : Func where
   name := "perThread"
   layout := Layout.llvmDefault
   params := params
+  binds := #[.buffer 0 1 .readWrite, .tid]
   globals := #[]
   regNames := #["%0", "%1", "%2", "%3", "%4", "%5"]
   blocks := #[{ label := "%e", term := .retVoid, insts := #[
-    (some 2, .cast .zext {} (.int 32) (.int 64) (.reg 1)),
-    (some 3, .gep true true .f32 (.reg 0) [(.int 64, .reg 2)]),
+    (some 2, .cast .zext (.int 32) (.int 64) (.reg 1)),
+    (some 3, .gep true .f32 (.reg 0) [(.int 64, .reg 2)]),
     (some 4, .load .f32 (.reg 3) 4),
     (some 5, .fbin .fadd .f32 (.reg 4) (.reg 4)),
     (none, .store .f32 (.reg 5) (.reg 3) 4)] }]
@@ -87,8 +85,8 @@ def uninit : Func := { perThread with globals := tgGlobal, blocks := #[{ label :
 
 /-- Only thread 0 reaches the barrier. -/
 def divergentBarrier : Func := { perThread with blocks := #[
-  { label := "%e", insts := #[(some 2, .icmp .eq {} (.int 32) (.reg 1) (.int 32 0))], term := .condbr (.reg 2) 1 2 },
-  { label := "%b", insts := #[(none, .call .wgBarrier [.int 32 2])], term := .br 2 },
+  { label := "%e", insts := #[(some 2, .icmp .eq (.int 32) (.reg 1) (.int 32 0))], term := .condbr (.reg 2) 1 2 },
+  { label := "%b", insts := #[(none, .call .wgBarrier [.int 32 2, .int 32 5, .int 32 1])], term := .br 2 },
   { label := "%r", insts := #[], term := .retVoid }] }
 
 #guard isErr (runFree divergentBarrier (launch 2))
@@ -98,20 +96,20 @@ def divergentBarrier : Func := { perThread with blocks := #[
     the first two slots and writes their sum to out[0]. Without the barrier it is a race. -/
 def phased (withBarrier : Bool) : Func :=
   let store : Array (Option Nat × Inst) := #[
-    (some 2, .cast .zext {} (.int 32) (.int 64) (.reg 1)),
-    (some 3, .gep true true .f32 (.glob 0) [(.int 64, .reg 2)]),
-    (some 4, .cast .uitofp {} (.int 32) .f32 (.reg 1)),
+    (some 2, .cast .zext (.int 32) (.int 64) (.reg 1)),
+    (some 3, .gep true .f32 (.glob 0) [(.int 64, .reg 2)]),
+    (some 4, .cast .uitofp (.int 32) .f32 (.reg 1)),
     (none, .store .f32 (.reg 4) (.reg 3) 4)]
-  let bar : Array (Option Nat × Inst) := if withBarrier then #[(none, .call .wgBarrier [.int 32 2])] else #[]
+  let bar : Array (Option Nat × Inst) := if withBarrier then #[(none, .call .wgBarrier [.int 32 2, .int 32 5, .int 32 1])] else #[]
   { perThread with
     globals := tgGlobal
     regNames := #["%0", "%1", "%2", "%3", "%4", "%5", "%6", "%7", "%8", "%9"]
     blocks := #[
-      { label := "%e", insts := store ++ bar ++ #[(some 5, .icmp .eq {} (.int 32) (.reg 1) (.int 32 0))],
+      { label := "%e", insts := store ++ bar ++ #[(some 5, .icmp .eq (.int 32) (.reg 1) (.int 32 0))],
         term := .condbr (.reg 5) 1 2 },
       { label := "%t0", term := .br 2, insts := #[
         (some 6, .load .f32 (.glob 0) 4),
-        (some 7, .gep true true .f32 (.glob 0) [(.int 64, .int 64 1)]),
+        (some 7, .gep true .f32 (.glob 0) [(.int 64, .int 64 1)]),
         (some 8, .load .f32 (.reg 7) 4),
         (some 9, .fbin .fadd .f32 (.reg 6) (.reg 8)),
         (none, .store .f32 (.reg 9) (.reg 0) 4)] },
@@ -129,13 +127,13 @@ def simdSum : Func := { perThread with
   regNames := #["%0", "%1", "%2", "%3", "%4", "%5", "%6", "%7"]
   blocks := #[
     { label := "%e", term := .condbr (.reg 6) 1 2, insts := #[
-      (some 2, .cast .zext {} (.int 32) (.int 64) (.reg 1)),
-      (some 3, .gep true true .f32 (.reg 0) [(.int 64, .reg 2)]),
+      (some 2, .cast .zext (.int 32) (.int 64) (.reg 1)),
+      (some 3, .gep true .f32 (.reg 0) [(.int 64, .reg 2)]),
       (some 4, .load .f32 (.reg 3) 4),
       (some 5, .call (.simdSum .f32) [.reg 4]),
-      (some 6, .icmp .eq {} (.int 32) (.reg 1) (.int 32 32))] },
+      (some 6, .icmp .eq (.int 32) (.reg 1) (.int 32 32))] },
     { label := "%w", term := .br 2, insts := #[
-      (some 7, .gep true true .f32 (.reg 0) [(.int 64, .int 64 63)]),
+      (some 7, .gep true .f32 (.reg 0) [(.int 64, .int 64 63)]),
       (none, .store .f32 (.reg 5) (.reg 7) 4)] },
     { label := "%r", insts := #[], term := .retVoid }] }
 
@@ -146,8 +144,8 @@ def simdSum : Func := { perThread with
 
 /-- `llvm.fmuladd` is one opaque operation, not a multiply followed by an add. -/
 def fmuladd : Func := { perThread with blocks := #[{ label := "%e", term := .retVoid, insts := #[
-  (some 2, .cast .zext {} (.int 32) (.int 64) (.reg 1)),
-  (some 3, .gep true true .f32 (.reg 0) [(.int 64, .reg 2)]),
+  (some 2, .cast .zext (.int 32) (.int 64) (.reg 1)),
+  (some 3, .gep true .f32 (.reg 0) [(.int 64, .reg 2)]),
   (some 4, .load .f32 (.reg 3) 4),
   (some 5, .call (.fmuladd .f32) [.reg 4, .reg 4, .reg 4]),
   (none, .store .f32 (.reg 5) (.reg 3) 4)] }] }
@@ -162,20 +160,20 @@ def casts : Func where
   name := "casts"
   layout := Layout.llvmDefault
   params := #[{ ty := .ptr 1 }, { ty := .ptr 1 }, { ty := .int 32 }]
+  binds := #[.buffer 0 1 .read, .buffer 1 1 .readWrite, .tid]
   globals := #[]
   regNames := #["%0", "%1", "%2", "%3", "%4", "%5", "%6"]
   blocks := #[{ label := "%e", term := .retVoid, insts := #[
     (some 3, .load .bf16 (.reg 0) 2),
-    (some 4, .cast .fpext {} .bf16 .f32 (.reg 3)),
+    (some 4, .cast .fpext .bf16 .f32 (.reg 3)),
     (some 5, .fbin .fmul .f32 (.reg 4) (.reg 4)),
-    (some 6, .cast .fptrunc {} .f32 .bf16 (.reg 5)),
+    (some 6, .cast .fptrunc .f32 .bf16 (.reg 5)),
     (none, .store .bf16 (.reg 6) (.reg 1) 2)] }]
 
 def castsLaunch : Launch FT where
   lsize := 1
   tgid := 0
   regions := #[floatRegion 1 0x1000 1 .bf16 (FT.input 0), floatRegion 1 0x2000 1 .bf16 (FT.input 1)]
-  args := #[.buf 0, .buf 1, .tid]
 
 #guard match runFree casts castsLaunch with
   | .ok mem =>
@@ -184,12 +182,13 @@ def castsLaunch : Launch FT where
   | .error _ => false
 
 -- Review finding: comparing only `out` misses a write to an input. `castsAlsoIn` writes the
--- same out[0] as `casts` but also overwrites in[0]; the writable buffers differ.
-def castsAlsoIn : Func := { casts with blocks := #[{ label := "%e", term := .retVoid, insts := #[
+-- same out[0] as `casts` but also overwrites in[0] (bound read-write); the writable buffers
+-- differ.
+def castsAlsoIn : Func := { casts with binds := #[.buffer 0 1 .readWrite, .buffer 1 1 .readWrite, .tid], blocks := #[{ label := "%e", term := .retVoid, insts := #[
   (some 3, .load .bf16 (.reg 0) 2),
-  (some 4, .cast .fpext {} .bf16 .f32 (.reg 3)),
+  (some 4, .cast .fpext .bf16 .f32 (.reg 3)),
   (some 5, .fbin .fmul .f32 (.reg 4) (.reg 4)),
-  (some 6, .cast .fptrunc {} .f32 .bf16 (.reg 5)),
+  (some 6, .cast .fptrunc .f32 .bf16 (.reg 5)),
   (none, .store .bf16 (.reg 6) (.reg 1) 2),
   (none, .store .bf16 (.reg 6) (.reg 0) 2)] }] }
 #guard match runFree casts castsLaunch, runFree castsAlsoIn castsLaunch with
@@ -221,7 +220,7 @@ def poisonDiv (y : Nat) : Func := { perThread with blocks := #[{ label := "%e", 
 /-- Writes x[0] to the second `<3 x float>` element's first lane: byte 16 under the layout. -/
 def vec3Gep : Func := { perThread with blocks := #[{ label := "%e", term := .retVoid, insts := #[
   (some 2, .load .f32 (.reg 0) 4),
-  (some 3, .gep true false (.vec 3 .f32) (.reg 0) [(.int 64, .int 64 1)]),
+  (some 3, .gep true (.vec 3 .f32) (.reg 0) [(.int 64, .int 64 1)]),
   (none, .store .f32 (.reg 2) (.reg 3) 4)] }] }
 #guard match runFree vec3Gep (launch 1) with
   | .ok mem => (readFloats mem 0 .f32)[4]? == some (some (x 0)) && (readFloats mem 0 .f32)[3]? == some (some (x 3))
@@ -237,11 +236,68 @@ def loopBarrier (prim : Prim) (args : List Opnd) : Func := { perThread with
       (some 2, .phi (.int 32) [(.int 32 0, 0), (.reg 3, 1)]),
       (some 5, .call prim args),
       (some 3, .ibin .add {} 32 (.reg 2) (.int 32 1)),
-      (some 4, .icmp .ult {} (.int 32) (.reg 3) (.int 32 2))] },
+      (some 4, .icmp .ult (.int 32) (.reg 3) (.int 32 2))] },
     { label := "%r", insts := #[], term := .retVoid }] }
 
-#guard isErr (runFree (loopBarrier .wgBarrier [.int 32 2]) (launch 2))
+#guard isErr (runFree (loopBarrier .wgBarrier [.int 32 2, .int 32 5, .int 32 1]) (launch 2))
 #guard isErr (runFree (loopBarrier (.simdSum .f32) [.flt .f32 0]) (launch 2))
+
+/-- Runs `insts` in one thread of `perThread`'s signature (%0 = out f32 buffer, %1 = tid);
+    registers 2..9 are free. -/
+def body (insts : Array (Option Nat × Inst)) : Func :=
+  { perThread with
+    regNames := #["%0", "%1", "%2", "%3", "%4", "%5", "%6", "%7", "%8", "%9"]
+    blocks := #[{ label := "%e", term := .retVoid, insts }] }
+
+def out0 (f : Func) : Option (Option FT) :=
+  match runFree f (launch 1) with
+  | .ok mem => (readFloats mem 0 .f32).head?
+  | .error _ => none
+
+-- Private memory: an alloca is per thread; a dynamic-index store then load returns the value.
+#guard out0 (body #[
+  (some 2, .alloca (.arr 4 .f32) 4),
+  (some 3, .gep true (.arr 4 .f32) (.reg 2) [(.int 64, .int 64 0), (.int 64, .int 64 3)]),
+  (some 4, .load .f32 (.reg 0) 4),
+  (none, .store .f32 (.reg 4) (.reg 3) 4),
+  (some 5, .load .f32 (.reg 3) 4),
+  (none, .store .f32 (.reg 5) (.reg 0) 4)]) == some (some (x 0))
+-- Reading an alloca slot never written, or after lifetime.end, fails.
+#guard out0 (body #[
+  (some 2, .alloca (.arr 4 .f32) 4),
+  (some 3, .load .f32 (.reg 2) 4)]) == none
+#guard out0 (body #[
+  (some 2, .alloca .f32 4),
+  (none, .store .f32 (.flt .f32 0) (.reg 2) 4),
+  (some 3, .cast .bitcast (.ptr 0) (.ptr 0) (.reg 2)),
+  (none, .call .lifetimeEnd [.int 64 4, .reg 3]),
+  (some 4, .load .f32 (.reg 2) 4)]) == none
+-- An alloca's address is not modelled (ptrtoint fails), so it cannot escape.
+#guard out0 (body #[
+  (some 2, .alloca .f32 4),
+  (some 3, .cast .ptrtoint (.ptr 0) (.int 64) (.reg 2))]) == none
+-- Struct layout follows the data layout: field 2 of { i32, float, [2 x bfloat] } is at byte 8;
+-- { i32, bfloat, float } allocates 12 bytes; { i8, i64 } aligns i64 to 4 in LLVM's default
+-- layout and to 8 when the layout says so.
+#guard (Layout.llvmDefault.fieldOffset [.int 32, .f32, .arr 2 .bf16] 2 0).map (·.1) == some 8
+#guard Layout.llvmDefault.allocSize (.struct [.int 32, .bf16, .f32]) == some 12
+#guard Layout.llvmDefault.allocSize (.struct [.int 8, .int 64]) == some 12
+#guard ({ Layout.llvmDefault with ints := [(8, 1), (64, 8)] } : Layout).allocSize (.struct [.int 8, .int 64]) == some 16
+#guard Layout.llvmDefault.fieldOffset [.int 32] 1 0 == none
+-- A bitcast across address spaces fails; freeze of poison fails; freeze of a value is the value.
+#guard out0 (body #[(some 2, .cast .bitcast (.ptr 1) (.ptr 3) (.reg 0))]) == none
+#guard out0 (body #[(some 2, .freeze .f32 (.undef .f32))]) == none
+#guard out0 (body #[
+  (some 4, .load .f32 (.reg 0) 4),
+  (some 5, .freeze .f32 (.reg 4)),
+  (none, .store .f32 (.reg 5) (.reg 0) 4)]) == some (some (x 0))
+-- air.convert.f.f32.u.i32 is the same node as uitofp; only the (2, 5, 1) barrier is accepted.
+#guard out0 (body #[
+  (some 2, .call .convertF32U32 [.int 32 7]),
+  (none, .store .f32 (.reg 2) (.reg 0) 4)]) == some (some (.node (.ofUInt .f32 32 7) []))
+#guard out0 (body #[(none, .call .wgBarrier [.int 32 2])]) == none
+-- A writeonly parameter cannot be loaded.
+#guard isErr (runFree { perThread with params := #[{ ty := .ptr 1, writeonly := true }, { ty := .int 32 }] } (launch 1))
 
 -- Poison: a branch on poison and a store of poison fail.
 def branchPoison : Func := { perThread with blocks := #[
@@ -254,11 +310,22 @@ def storePoison : Func := { perThread with blocks := #[{ label := "%e", term := 
 
 -- A misaligned access and a store to a constant buffer fail.
 def misaligned : Func := { perThread with blocks := #[{ label := "%e", term := .retVoid, insts := #[
-  (some 2, .gep true true (.int 8) (.reg 0) [(.int 64, .int 64 2)]),
+  (some 2, .gep true (.int 8) (.reg 0) [(.int 64, .int 64 2)]),
   (some 3, .load .f32 (.reg 2) 4)] }] }
 #guard isErr (runFree misaligned (launch 1))
 
-def constStore : Func := { perThread with params := #[{ ty := .ptr 2 }, { ty := .int 32 }], blocks := #[
+-- Binding comes from `binds`: a missing slot, two parameters on one slot, an address-space
+-- mismatch, a write-only buffer and a binds/params count mismatch all fail; a `.read` buffer
+-- is read-only.
+#guard isErr (runFree perThread { launch 1 with regions := #[] })
+#guard isErr (runFree { perThread with binds := #[.buffer 0 2 .readWrite, .tid] } (launch 1))
+#guard isErr (runFree { perThread with binds := #[.buffer 0 1 .write, .tid] } (launch 1))
+#guard isErr (runFree { perThread with binds := #[.buffer 0 1 .readWrite] } (launch 1))
+#guard isErr (runFree { perThread with binds := #[.buffer 0 1 .read, .tid] } (launch 1))
+#guard isErr (runFree { casts with binds := #[.buffer 0 1 .read, .buffer 0 1 .readWrite, .tid] } castsLaunch)
+#guard isErr (runFree { perThread with binds := #[.tid, .tid] } (launch 1))
+
+def constStore : Func := { perThread with params := #[{ ty := .ptr 2 }, { ty := .int 32 }], binds := #[.buffer 0 2 .read, .tid], blocks := #[
   { label := "%e", term := .retVoid, insts := #[(none, .store .f32 (.flt .f32 0) (.reg 0) 4)] }] }
 #guard isErr (runFree constStore { launch 1 with regions := #[floatRegion 2 0x1000 4 .f32 x] })
 
