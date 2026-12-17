@@ -40,6 +40,8 @@ test "parse module, debug locations, inventory" {
     const mod = try llvmlean.Module.parse(a, STRICT_IR);
     try testing.expectEqual(@as(usize, 1), mod.functions.len);
     try testing.expectError(error.EmptyIr, llvmlean.Module.parse(a, " \n"));
+    // A file cut off inside a function body fails (review finding: truncated input).
+    try testing.expectError(error.UnclosedFunction, llvmlean.Module.parse(a, "define void @f() {\n  ret void\n"));
 
     const func = &mod.functions[0];
     try testing.expectEqualStrings("norm.hpp", func.loc.file);
@@ -103,8 +105,10 @@ test "fast-math flags and unsafe FP function attributes fail translation, with t
 
 // Translation tests. Each rule: IR in, expected Lean text out, and a mutation of the IR that must
 // change the text. Registers: %p = 0, %n = 1, %x = 2, %b = 3, %v = 4; the first result is 5.
-// The body starts on line 6.
-const PRELUDE =
+// The body starts on line 7.
+const AIR_LAYOUT = "target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32\"\n";
+
+const PRELUDE = AIR_LAYOUT ++
     \\@tg = internal addrspace(3) global [4 x float] zeroinitializer, align 4
     \\@cst = internal addrspace(2) global i32 0, align 4
     \\@tginit = internal addrspace(3) global float 1.000000e+00, align 4
@@ -195,7 +199,7 @@ test "header, globals, blocks, phi and branches translate whole" {
     defer arena.deinit();
     const a = arena.allocator();
 
-    const ir =
+    const ir = AIR_LAYOUT ++
         \\@sums = linkonce_odr local_unnamed_addr addrspace(3) global [32 x float] zeroinitializer, align 4
         \\define linkonce_odr void @loop(ptr addrspace(2) noundef readonly align 4 captures(none) dereferenceable(16) %0, i32 %1) #0 {
         \\  %3 = icmp eq i32 %1, 0
@@ -329,7 +333,7 @@ test "function selection, signature and attributes" {
     defer arena.deinit();
     const a = arena.allocator();
 
-    const ir =
+    const ir = AIR_LAYOUT ++
         \\define void @kernel_a(i32 %n) {
         \\  ret void
         \\}
@@ -379,7 +383,34 @@ test "function selection, signature and attributes" {
     const full = try std.mem.concat(a, u8, &.{ PRELUDE, body, POSTLUDE });
     const m2 = try llvmlean.Module.parse(a, full);
     try testing.expectError(error.Unsupported, translate.translate(a, &m2, "k", "k", &out.writer, &fail));
-    try testing.expectEqual(@as(u32, 6), fail.line);
+    try testing.expectEqual(@as(u32, 7), fail.line);
     try testing.expectEqualStrings("%r = fcmp olt float %x, %x", fail.text);
     try testing.expectEqualStrings("instruction", fail.reason);
+
+    // The data layout comes from the module (review finding: GEP strides were packed sizes).
+    const got = try lean(a, "  ret void\nx:");
+    try testing.expect(std.mem.indexOf(u8, got, "layout := { ints := [(1, 1), (8, 1), (16, 2), (32, 4), (64, 8)], floats := [(16, 2), (32, 4), (64, 8), (128, 16)], vecs := [(64, 8), (128, 16), (16, 2), (24, 4), (32, 4), (48, 8), (96, 16), (192, 32), (256, 32), (512, 64), (1024, 128)], ptrs := [(0, 8, 8)] }") != null);
+    const bad_layouts = [_]struct { dl: []const u8, err: translate.Error }{
+        .{ .dl = "", .err = error.Unsupported },
+        .{ .dl = "target datalayout = \"E-i64:64\"\n", .err = error.Unsupported },
+        .{ .dl = "target datalayout = \"e-A5\"\n", .err = error.Unsupported },
+        .{ .dl = "target datalayout = \"e-i64:12\"\n", .err = error.Unsupported },
+        .{ .dl = "target datalayout = \"e-ix:64\"\n", .err = error.Unsupported },
+        .{ .dl = "target datalayout = \"e-px:64:64\"\n", .err = error.Unsupported },
+        .{ .dl = "target datalayout = \"e-p:64\"\n", .err = error.Malformed },
+        .{ .dl = "target datalayout = \"e-i64:x\"\n", .err = error.Malformed },
+        .{ .dl = "target datalayout = \"e--i64:64\"\n", .err = error.Malformed },
+        .{ .dl = "target datalayout = \"e-:8\"\n", .err = error.Malformed },
+        .{ .dl = "target datalayout = \"e\n", .err = error.Malformed },
+        .{ .dl = "target datalayout = \"e\"\ntarget datalayout = \"e\"\n", .err = error.Malformed },
+    };
+    for (bad_layouts) |c| {
+        // `@kern`: a name that does not occur earlier in its define line (P-row defect, see PR body).
+        const src = try std.mem.concat(a, u8, &.{ c.dl, "define void @kern() {\n  ret void\n}\n" });
+        const m = try llvmlean.Module.parse(a, src);
+        try testing.expectError(c.err, translate.translate(a, &m, "kern", "k", &out.writer, &fail));
+    }
+    const pl = try llvmlean.Module.parse(a, "target datalayout = \"e-m:o-p270:32:32-p:32:32-i64:64-n32:64-S128-Fn32-a:0:64\"\ndefine void @kern() {\n  ret void\n}\n");
+    try translate.translate(a, &pl, "kern", "k", &out.writer, &fail);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "ptrs := [(0, 4, 4), (270, 4, 4)]") != null);
 }

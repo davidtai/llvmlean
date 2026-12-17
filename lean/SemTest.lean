@@ -51,6 +51,7 @@ def tgGlobal : Array Global := #[{ name := "@tg", ty := .arr 32 .f32, space := 3
 /-- Every thread writes its tid-th element: out[tid] = x[tid] + x[tid]. -/
 def perThread : Func where
   name := "perThread"
+  layout := Layout.llvmDefault
   params := params
   globals := #[]
   regNames := #["%0", "%1", "%2", "%3", "%4", "%5"]
@@ -159,6 +160,7 @@ def fmuladd : Func := { perThread with blocks := #[{ label := "%e", term := .ret
     out_bf16[0] = fptrunc(fpext(in_bf16[0]) * fpext(in_bf16[0])). -/
 def casts : Func where
   name := "casts"
+  layout := Layout.llvmDefault
   params := #[{ ty := .ptr 1 }, { ty := .ptr 1 }, { ty := .int 32 }]
   globals := #[]
   regNames := #["%0", "%1", "%2", "%3", "%4", "%5", "%6"]
@@ -181,12 +183,65 @@ def castsLaunch : Launch FT where
     (readFloats mem 1 .bf16).head? == some (some (.node (.trunc .f32 .bf16) [.node (.bin .fmul .f32) [e, e]]))
   | .error _ => false
 
+-- Review finding: comparing only `out` misses a write to an input. `castsAlsoIn` writes the
+-- same out[0] as `casts` but also overwrites in[0]; the writable buffers differ.
+def castsAlsoIn : Func := { casts with blocks := #[{ label := "%e", term := .retVoid, insts := #[
+  (some 3, .load .bf16 (.reg 0) 2),
+  (some 4, .cast .fpext {} .bf16 .f32 (.reg 3)),
+  (some 5, .fbin .fmul .f32 (.reg 4) (.reg 4)),
+  (some 6, .cast .fptrunc {} .f32 .bf16 (.reg 5)),
+  (none, .store .bf16 (.reg 6) (.reg 1) 2),
+  (none, .store .bf16 (.reg 6) (.reg 0) 2)] }] }
+#guard match runFree casts castsLaunch, runFree castsAlsoIn castsLaunch with
+  | .ok a, .ok b => readFloats a 1 .bf16 == readFloats b 1 .bf16
+  | _, _ => false
+#guard !sameBuffers ((runFree casts castsLaunch).map (writableBuffers · castsLaunch))
+  ((runFree castsAlsoIn castsLaunch).map (writableBuffers · castsLaunch))
+#guard sameBuffers ((runFree casts castsLaunch).map (writableBuffers · castsLaunch))
+  ((runFree casts castsLaunch).map (writableBuffers · castsLaunch))
+
 -- Division with a poison dividend still fails on a divisor that can trap.
 def poisonDiv (y : Nat) : Func := { perThread with blocks := #[{ label := "%e", term := .retVoid, insts := #[
   (some 2, .ibin .sdiv {} 32 (.poison (.int 32)) (.int 32 y))] }] }
 #guard isErr (runFree (poisonDiv 0) (launch 1))
 #guard isErr (runFree (poisonDiv 0xFFFFFFFF) (launch 1))
 #guard !isErr (runFree (poisonDiv 2) (launch 1))
+
+-- Sizes follow the data layout (review finding: GEP used packed sizes). `<3 x float>` stores 12
+-- bytes but allocates 16, so element 1 of an array of them starts at byte 16; i64 aligns to 4
+-- in LLVM's default layout and to 8 when the layout says so.
+#guard Layout.llvmDefault.allocSize (.vec 3 .f32) == some 16
+#guard Layout.llvmDefault.allocSize (.arr 2 (.vec 3 .f32)) == some 32
+#guard Layout.llvmDefault.align (.int 64) == some 4
+#guard ({ Layout.llvmDefault with ints := [(64, 8)] } : Layout).align (.int 64) == some 8
+#guard Layout.llvmDefault.align (.int 24) == some 4
+#guard ({ Layout.llvmDefault with vecs := [(96, 8)] } : Layout).allocSize (.vec 3 .f32) == some 16
+#guard ({ Layout.llvmDefault with floats := [] } : Layout).allocSize .f32 == none
+
+/-- Writes x[0] to the second `<3 x float>` element's first lane: byte 16 under the layout. -/
+def vec3Gep : Func := { perThread with blocks := #[{ label := "%e", term := .retVoid, insts := #[
+  (some 2, .load .f32 (.reg 0) 4),
+  (some 3, .gep true false (.vec 3 .f32) (.reg 0) [(.int 64, .int 64 1)]),
+  (none, .store .f32 (.reg 2) (.reg 3) 4)] }] }
+#guard match runFree vec3Gep (launch 1) with
+  | .ok mem => (readFloats mem 0 .f32)[4]? == some (some (x 0)) && (readFloats mem 0 .f32)[3]? == some (some (x 3))
+  | .error _ => false
+
+/-- A barrier inside a loop of two trips (review finding: syncs were matched by static site, so
+    threads in different iterations could meet). A second arrival at one site now fails. -/
+def loopBarrier (prim : Prim) (args : List Opnd) : Func := { perThread with
+  regNames := #["%0", "%1", "%2", "%3", "%4", "%5"]
+  blocks := #[
+    { label := "%e", insts := #[], term := .br 1 },
+    { label := "%l", term := .condbr (.reg 4) 1 2, insts := #[
+      (some 2, .phi (.int 32) [(.int 32 0, 0), (.reg 3, 1)]),
+      (some 5, .call prim args),
+      (some 3, .ibin .add {} 32 (.reg 2) (.int 32 1)),
+      (some 4, .icmp .ult {} (.int 32) (.reg 3) (.int 32 2))] },
+    { label := "%r", insts := #[], term := .retVoid }] }
+
+#guard isErr (runFree (loopBarrier .wgBarrier [.int 32 2]) (launch 2))
+#guard isErr (runFree (loopBarrier (.simdSum .f32) [.flt .f32 0]) (launch 2))
 
 -- Poison: a branch on poison and a store of poison fail.
 def branchPoison : Func := { perThread with blocks := #[

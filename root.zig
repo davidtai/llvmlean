@@ -9,6 +9,8 @@ const S = []const u8;
 
 pub const ExtractError = error{
     EmptyIr,
+    /// The input ends inside a function body (a truncated file).
+    UnclosedFunction,
     OutOfMemory,
 };
 
@@ -273,6 +275,7 @@ pub const Module = struct {
             block_has_insts = true;
         }
 
+        if (in_fn) return ExtractError.UnclosedFunction;
         mod.functions = try fns.toOwnedSlice(a);
         return mod;
     }

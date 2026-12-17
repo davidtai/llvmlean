@@ -71,6 +71,7 @@ Dir.mktmpdir do |d|
     if source == 'extract.zig'
       clean_ll = "#{d}/clean.ll"
       File.write(clean_ll, <<~'LL')
+        target datalayout = "e-p:64:64:64-i32:32:32-f32:32:32"
         define void @demo(float %a, float %b, ptr addrspace(1) %out) #0 !dbg !4 {
         entry:
           %q = fdiv float %a, %b, !dbg !10
@@ -110,6 +111,14 @@ Dir.mktmpdir do |d|
       _, err = check.call(['--audit', bad_ll], false)
       abort 'missing diagnostic' unless err.include?('FastMathFlag') && err.include?('bad.cpp:7:5')
       check.call(['--audit', '--fn', 'nope', clean_ll], false)
+      truncated_ll = "#{d}/truncated.ll"
+      File.write(truncated_ll, File.read(clean_ll).lines.first(4).join)
+      _, err = check.call(['--audit', truncated_ll], false)
+      abort 'missing truncation diagnostic' unless err.include?('UnclosedFunction')
+      decls_ll = "#{d}/decls.ll"
+      File.write(decls_ll, "declare float @air.rsqrt.f32(float)\n")
+      _, err = check.call(['--audit', decls_ll], false)
+      abort 'missing no-function diagnostic' unless err.include?('NoFunction')
 
       out, = check.call(['--inventory', clean_ll], true)
       abort 'missing inventory' unless out.include?("\tfdiv\tfdiv\t")

@@ -91,6 +91,9 @@ def report (a b : Except Err (List (Option FT))) : String :=
       | none => s!"first difference at out[{i}]"
     | some (i, _, _) => s!"first difference at out[{i}]: an element is missing"
 
+def buffers (f : Func) (l : Launch FT) : Except Err (List (List (Cell FT))) :=
+  (runFree f l).map (writableBuffers · l)
+
 def same (a b : Except Err (List (Option FT))) : Bool :=
   match a, b with
   | .ok x, .ok y => x == y
@@ -115,7 +118,7 @@ def firstDiffAt (a b : Except Err (List (Option FT))) (i : Nat) (path : List Nat
 -- and rms_single_row differ (fmul operand order).
 -- The first difference of the single-pass pair is at out[0], path [1, 0, 0]: in
 -- `w * trunc(a * b)`, the first factor is `rsqrt(...)` for QS and `ext(x)` for MLX.
-#guard same (output qsRmsNormBf16 (qsLaunch 0x1002)) (output mlxRmsLoopedBf16 mlxLoopedLaunch)
+#guard sameBuffers (buffers qsRmsNormBf16 (qsLaunch 0x1002)) (buffers mlxRmsLoopedBf16 mlxLoopedLaunch)
 #guard firstDiffAt (output qsRmsNormBf16 (qsLaunch 0x1000)) (output mlxRmsSingleRowBf16 mlxSingleLaunch) 0 [1, 0, 0]
 #eval report (output qsRmsNormBf16 (qsLaunch 0x1000)) (output mlxRmsSingleRowBf16 mlxSingleLaunch)
 

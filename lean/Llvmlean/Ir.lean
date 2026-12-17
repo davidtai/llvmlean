@@ -116,8 +116,19 @@ structure Global where
   align : Nat
   deriving Repr
 
+/-- The module's `target datalayout`, as tables of ABI alignments (bytes) by bit width, and
+    pointer sizes and alignments (bytes) by address space. -/
+structure Layout where
+  ints : List (Nat × Nat)
+  floats : List (Nat × Nat)
+  vecs : List (Nat × Nat)
+  /-- (address space, size, ABI alignment) -/
+  ptrs : List (Nat × Nat × Nat)
+  deriving Repr, Inhabited
+
 structure Func where
   name : String
+  layout : Layout
   params : Array Param
   globals : Array Global
   /-- Source names of the registers, for reports. -/

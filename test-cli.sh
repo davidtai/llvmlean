@@ -21,6 +21,19 @@ if "$x" --audit "$work/fma.ll" >"$work/fma.log" 2>&1; then
     exit 1
 fi
 grep -Fq "UnknownCallee: @llvm.fma.f32" "$work/fma.log"
+# A truncated fixture and a declarations-only file fail: nothing passes by translating nothing.
+head -n 150 "$dir/testdata/rms/qs_rms_bf16.contract-off.ll" > "$work/truncated.ll"
+if "$x" --audit "$work/truncated.ll" >"$work/truncated.log" 2>&1; then
+    echo "expected --audit to reject a truncated file" >&2
+    exit 1
+fi
+grep -Fq "UnclosedFunction" "$work/truncated.log"
+grep -E '^(declare|attributes|target) ' "$dir/testdata/rms/qs_rms_bf16.contract-off.ll" > "$work/decls.ll"
+if "$x" --audit "$work/decls.ll" >"$work/decls.log" 2>&1; then
+    echo "expected --audit to reject a file that defines no function" >&2
+    exit 1
+fi
+grep -Fq "NoFunction" "$work/decls.log"
 cat > "$work/kernel.c" <<'C'
 float scale(float w, float x, float inv) { return w * (x * inv); }
 C

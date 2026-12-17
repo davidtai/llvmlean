@@ -115,14 +115,66 @@ def Ty.fty : Ty → Option FTy
   | .f32 => some .f32
   | _ => none
 
-/-- Allocation size in bytes. Vectors and arrays of these scalars are packed. -/
+/-- Store size in bytes of a type a load or store can access: byte-sized integers, `bfloat`,
+    `float`, and vectors of them (elements packed). Other types have no store size here. -/
 def Ty.size : Ty → Option Nat
   | .int w => if w % 8 == 0 && w > 0 then some (w / 8) else none
   | .bf16 => some 2
   | .f32 => some 4
-  | .ptr _ => some 8
-  | .vec n t => t.size.map (n * ·)
-  | .arr n t => t.size.map (n * ·)
+  | .vec n t => match t with
+    | .int _ | .bf16 | .f32 => t.size.map (n * ·)
+    | _ => none
+  | _ => none
+
+def roundUp (x a : Nat) : Nat := if a == 0 then x else (x + a - 1) / a * a
+
+/-- Smallest power of two that is at least `n` (for `n` below 2^64). -/
+def nextPow2 (n : Nat) : Nat := ((List.range 65).map (2 ^ ·) |>.find? (· ≥ n)).getD n
+
+/-- Smallest entry with key above `w`, if any, else the largest entry. -/
+def nearestAbove (tbl : List (Nat × Nat)) (w : Nat) : Option Nat :=
+  let pick (better : Nat → Nat → Bool) (es : List (Nat × Nat)) :=
+    es.foldl (fun acc e => match acc with
+      | none => some e
+      | some b => if better e.1 b.1 then some e else some b) none
+  match pick (· < ·) (tbl.filter (·.1 > w)) with
+  | some (_, a) => some a
+  | none => (pick (· > ·) tbl).map (·.2)
+
+namespace Layout
+
+/-- ABI alignment in bytes, by LLVM's rules: an exact entry; for integers otherwise the next
+    larger integer entry, else the largest; for vectors otherwise the size rounded up to a power
+    of two. Floats need an exact entry. -/
+def align (L : Layout) : Ty → Option Nat
+  | .int w => match L.ints.find? (·.1 == w) with
+    | some (_, a) => some a
+    | none => nearestAbove L.ints w
+  | .bf16 => (L.floats.find? (·.1 == 16)).map (·.2)
+  | .f32 => (L.floats.find? (·.1 == 32)).map (·.2)
+  | .ptr s => ((L.ptrs.find? (·.1 == s)).orElse fun _ => L.ptrs.find? (·.1 == 0)).map (·.2.2)
+  | .vec n t => (Ty.size (.vec n t)).map fun bytes =>
+    ((L.vecs.find? (·.1 == 8 * bytes)).map (·.2)).getD (nextPow2 bytes)
+  | .arr _ t => L.align t
+
+/-- LLVM's alloc size: the store size rounded up to the ABI alignment; arrays are `n` elements of
+    the element's alloc size. This is the stride of `getelementptr` and the size of a global. -/
+def allocSize (L : Layout) : Ty → Option Nat
+  | .arr n t => (L.allocSize t).map (n * ·)
+  | .ptr s => ((L.ptrs.find? (·.1 == s)).orElse fun _ => L.ptrs.find? (·.1 == 0)).map (·.2.1)
+  | t => do
+    let s ← t.size
+    let a ← L.align t
+    pure (roundUp s a)
+
+/-- LLVM's default data layout, which a module's `target datalayout` overrides. -/
+def llvmDefault : Layout where
+  ints := [(1, 1), (8, 1), (16, 2), (32, 4), (64, 4)]
+  floats := [(16, 2), (32, 4), (64, 8), (128, 16)]
+  vecs := [(64, 8), (128, 16)]
+  ptrs := [(0, 8, 8)]
+
+end Layout
 
 section
 variable {F : Type}
@@ -213,7 +265,7 @@ inductive Cell (F : Type) where
   /-- A byte inside a value that starts at a lower offset. -/
   | cont
   | val (t : Ty) (v : Val F)
-  deriving Repr, Inhabited
+  deriving Repr, Inhabited, BEq
 
 structure Region (F : Type) where
   space : Nat
@@ -330,8 +382,9 @@ def store (mem : Mem F) (tid : Nat) (t : Ty) (v p : Val F) (align : Nat) : Excep
     reg := { reg with cells }
   pure (mem.set! r reg)
 
-/-- Byte offset added by a `getelementptr`, or `none` for poison. -/
-def gepOffset (src : Ty) (nuw : Bool) (idx : List (Ty × Val F)) : Except String (Option Int) := do
+/-- Byte offset added by a `getelementptr`, or `none` for poison. Strides are LLVM alloc sizes
+    under the module's data layout (so `<3 x float>` steps by 16, not 12). -/
+def gepOffset (L : Layout) (src : Ty) (nuw : Bool) (idx : List (Ty × Val F)) : Except String (Option Int) := do
   let mut ty := src
   let mut total : Int := 0
   let mut first := true
@@ -346,7 +399,7 @@ def gepOffset (src : Ty) (nuw : Bool) (idx : List (Ty × Val F)) : Except String
     let elem ← if first then pure ty else match ty with
       | .arr _ e | .vec _ e => pure e
       | _ => throw "getelementptr into a non-aggregate"
-    let some s := elem.size | throw "getelementptr over an unsized type"
+    let some s := L.allocSize elem | throw "getelementptr over a type the data layout does not size"
     total := total + i * s
     ty := elem
     first := false
@@ -369,8 +422,10 @@ structure Thread (F : Type) where
   pc : Nat
   regs : Array (Option (Val F))
   status : Status F
+  /-- The barrier and collective sites this thread has reached. A second arrival at one site
+      fails (see `execInst`), so a site identifies its dynamic instance. -/
+  arrivals : List (Nat × Nat) := []
   deriving Repr, Inhabited
-
 structure Ctx where
   f : Func
   /-- Region index of `f.globals[0]`. -/
@@ -522,7 +577,7 @@ def execInst (c : Ctx) (mem : Mem F) (th : Thread F) (d : Option Nat) (i : Inst)
     let idxv ← idx.mapM fun (t, o) => do pure (t, ← ev o)
     match ← ev base with
     | .ptr r off =>
-      match ← liftE (gepOffset src nuw idxv) with
+      match ← liftE (gepOffset c.f.layout src nuw idxv) with
       | none => next .poison
       | some delta =>
         let off' := off + delta
@@ -553,8 +608,16 @@ def execInst (c : Ctx) (mem : Mem F) (th : Thread F) (d : Option Nat) (i : Inst)
     | .fmuladd t, [x, y, z] =>
       let xs ← liftE ([x, y, z].mapM (needFloat t))
       next (.flt t (← M.call loc p xs))
-    | .wgBarrier, [.int 32 flags] => pure (mem, { th with status := .bar flags })
-    | .simdSum _, [_] | .simdBroadcast _, [_, _] => pure (mem, { th with status := .coll d p vs })
+    -- Threads meet at a barrier or collective by dynamic instance. Counting arrivals per site
+    -- cannot tell a lane that skipped one loop iteration's collective (inactive there under SIMT)
+    -- from one that reached it, so a site reached twice by one thread fails instead.
+    | .wgBarrier, [.int 32 _] | .simdSum _, [_] | .simdBroadcast _, [_, _] =>
+      let site := (th.blk, th.pc)
+      if th.arrivals.contains site then throw "barrier or collective reached twice by one thread (inside a loop): not modelled"
+      let th := { th with arrivals := site :: th.arrivals }
+      match p, vs with
+      | .wgBarrier, [.int 32 flags] => pure (mem, { th with status := .bar flags })
+      | _, _ => pure (mem, { th with status := .coll d p vs })
     | _, _ => throw "primitive called with the wrong arguments"
 
 def execTerm (c : Ctx) (th : Thread F) : Term → ExceptT String m (Thread F)
@@ -718,7 +781,7 @@ def run {m : Type → Type} [Monad m] {F : Type} (M : FloatModel m F) (f : Func)
   let globBase := regions.size
   for g in f.globals do
     if g.space != 3 then throw (bad "global outside threadgroup memory")
-    let some size := g.ty.size | throw (bad "global of an unsized type")
+    let some size := f.layout.allocSize g.ty | throw (bad "global of a type the data layout does not size")
     regions := regions.push { Region.new 3 0 (Array.replicate size .empty) with noAddr := true }
   let c : Ctx := { f, globBase }
   let argVal (tid : Nat) : Arg → Val F
@@ -736,6 +799,17 @@ def run {m : Type → Type} [Monad m] {F : Type} (M : FloatModel m F) (f : Func)
 
 /-- `run` under the free model: output values are terms. -/
 def runFree (f : Func) (l : Launch FT) : Except Err (Mem FT) := (run Free f l).run
+
+/-- Final contents of every writable buffer of a launch: the device buffers, in launch order.
+    Constant buffers are read-only. Comparing these (not only `out`) shows a write to an input. -/
+def writableBuffers {F : Type} (mem : Mem F) (l : Launch F) : List (List (Cell F)) :=
+  ((mem.toList.take l.regions.size).filter (·.space == 1)).map (·.cells.toList)
+
+/-- Both runs succeed and leave every writable buffer with equal contents. -/
+def sameBuffers {F : Type} [BEq F] (a b : Except Err (List (List (Cell F)))) : Bool :=
+  match a, b with
+  | .ok x, .ok y => x == y
+  | _, _ => false
 
 /-- Region of `n` float elements of format `t`; element `i` holds `x i`. -/
 def floatRegion {F : Type} (space base n : Nat) (t : FTy) (x : Nat → F) : Region F :=

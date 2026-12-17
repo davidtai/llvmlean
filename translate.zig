@@ -705,9 +705,13 @@ pub const Translator = struct {
             if (names.items.len > 0) try names.appendSlice(self.a, ", ");
             try names.appendSlice(self.a, try self.print("{f}", .{leanStr(n)}));
         }
+        self.fail.* = .{};
+        const layout = try self.translateLayout();
+        self.fail.* = .{};
         w.print(
             \\def {s} : Llvmlean.Func where
             \\  name := {f}
+            \\  layout := {s}
             \\  params := #[
             \\    {s}]
             \\  globals := #[{s}]
@@ -715,7 +719,78 @@ pub const Translator = struct {
             \\  blocks := #[
             \\    {s}]
             \\
-        , .{ def_name, leanStr(self.func.name), params.items, globals.items, names.items, blocks.items }) catch return error.OutOfMemory;
+        , .{ def_name, leanStr(self.func.name), layout, params.items, globals.items, names.items, blocks.items }) catch return error.OutOfMemory;
+    }
+
+    /// The module's single `target datalayout`, as LLVM's default tables overridden by its spec.
+    /// A missing or repeated layout, big-endian, and any spec this model does not know fail.
+    fn translateLayout(self: *Translator) Error!S {
+        var spec: ?S = null;
+        var it = std.mem.splitScalar(u8, self.mod.ir, '\n');
+        while (it.next()) |raw| {
+            const line = std.mem.trim(u8, raw, " \t\r");
+            const prefix = "target datalayout = \"";
+            if (!std.mem.startsWith(u8, line, prefix)) continue;
+            if (spec != null) return self.reject(error.Malformed, "two target datalayout lines");
+            if (line.len < prefix.len + 1 or line[line.len - 1] != '"') return self.reject(error.Malformed, "target datalayout");
+            spec = line[prefix.len .. line.len - 1];
+        }
+        const s = spec orelse return self.reject(error.Unsupported, "no target datalayout");
+        var ints: Table = .{ .a = self.a };
+        var floats: Table = .{ .a = self.a };
+        var vecs: Table = .{ .a = self.a };
+        for ([_][2]u32{ .{ 1, 1 }, .{ 8, 1 }, .{ 16, 2 }, .{ 32, 4 }, .{ 64, 4 } }) |e| try ints.set(e[0], e[1]);
+        for ([_][2]u32{ .{ 16, 2 }, .{ 32, 4 }, .{ 64, 8 }, .{ 128, 16 } }) |e| try floats.set(e[0], e[1]);
+        for ([_][2]u32{ .{ 64, 8 }, .{ 128, 16 } }) |e| try vecs.set(e[0], e[1]);
+        var ptrs: std.ArrayList([3]u32) = .empty;
+        try ptrs.append(self.a, .{ 0, 8, 8 });
+        var toks = std.mem.splitScalar(u8, s, '-');
+        while (toks.next()) |tok| {
+            if (tok.len == 0) return self.reject(error.Malformed, "target datalayout");
+            var parts = std.mem.splitScalar(u8, tok, ':');
+            const head = parts.next().?;
+            if (head.len == 0) return self.reject(error.Malformed, "target datalayout");
+            // e: little-endian. m, n, S, Fi/Fn, a: mangling, native widths, stack, function and
+            // aggregate alignment, which no accepted instruction depends on.
+            if (eq(tok, "e") or std.mem.startsWith(u8, tok, "m:") or head[0] == 'n' or head[0] == 'S' or head[0] == 'F' or eq(head, "a")) continue;
+            if (head[0] == 'p') {
+                const space = if (head.len == 1) 0 else std.fmt.parseInt(u32, head[1..], 10) catch return self.reject(error.Unsupported, "target datalayout spec");
+                const size = try self.layoutBits(parts.next());
+                const abi = try self.layoutBits(parts.next());
+                var found = false;
+                for (ptrs.items) |*p| {
+                    if (p[0] != space) continue;
+                    p.* = .{ space, size, abi };
+                    found = true;
+                }
+                if (!found) try ptrs.append(self.a, .{ space, size, abi });
+                continue;
+            }
+            const table: *Table = switch (head[0]) {
+                'i' => &ints,
+                'f' => &floats,
+                'v' => &vecs,
+                else => return self.reject(error.Unsupported, "target datalayout spec"),
+            };
+            const width = std.fmt.parseInt(u32, head[1..], 10) catch return self.reject(error.Unsupported, "target datalayout spec");
+            try table.set(width, try self.layoutBits(parts.next()));
+        }
+        var p_text: std.ArrayList(u8) = .empty;
+        for (ptrs.items) |p| {
+            if (p_text.items.len > 0) try p_text.appendSlice(self.a, ", ");
+            try p_text.appendSlice(self.a, try self.print("({d}, {d}, {d})", .{ p[0], p[1], p[2] }));
+        }
+        return self.print("{{ ints := [{s}], floats := [{s}], vecs := [{s}], ptrs := [{s}] }}", .{
+            try ints.lean(), try floats.lean(), try vecs.lean(), p_text.items,
+        });
+    }
+
+    /// A datalayout size or alignment in bits, as whole bytes.
+    fn layoutBits(self: *Translator, field: ?S) Error!u32 {
+        const f = field orelse return self.reject(error.Malformed, "target datalayout");
+        const bits = std.fmt.parseInt(u32, f, 10) catch return self.reject(error.Malformed, "target datalayout");
+        if (bits == 0 or bits % 8 != 0) return self.reject(error.Unsupported, "target datalayout spec");
+        return bits / 8;
     }
 
     fn blockLabel(self: *Translator, id: u32) S {
@@ -732,6 +807,29 @@ fn isZeroLiteral(w: S) bool {
     for (digits) |c| if (c != '0' and c != '.' and c != 'e' and c != '+') return false;
     return true;
 }
+
+/// A datalayout table: bit width to ABI alignment in bytes, in insertion order.
+const Table = struct {
+    a: Allocator,
+    rows: std.ArrayList([2]u32) = .empty,
+
+    fn set(self: *Table, width: u32, abi: u32) Error!void {
+        for (self.rows.items) |*r| if (r[0] == width) {
+            r[1] = abi;
+            return;
+        };
+        try self.rows.append(self.a, .{ width, abi });
+    }
+
+    fn lean(self: *Table) Error!S {
+        var out: std.ArrayList(u8) = .empty;
+        for (self.rows.items) |r| {
+            if (out.items.len > 0) try out.appendSlice(self.a, ", ");
+            try out.appendSlice(self.a, try std.fmt.allocPrint(self.a, "({d}, {d})", .{ r[0], r[1] }));
+        }
+        return out.items;
+    }
+};
 
 fn leanBool(b: bool) S {
     return if (b) "true" else "false";

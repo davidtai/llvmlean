@@ -8,6 +8,7 @@ trap 'rm -rf "$work"' EXIT
 zig build-exe "$dir/extract.zig" -O Debug -femit-bin="$work/llvmlean-extract"
 
 gen=$dir/lean/Gen
+rm -rf "$gen"
 mkdir -p "$gen"
 emit() {
     local ir=$1 fn=$2 def=$3 module=$4

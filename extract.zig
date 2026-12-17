@@ -26,8 +26,9 @@ fn translateOrExit(a: std.mem.Allocator, mod: *const llvmlean.Module, path: S, f
     };
 }
 
-/// `--audit [--fn NAME] <ir.ll>...`: passes only if every function (or the named one) translates.
-/// It is the translator itself, so the audit and the translation cannot disagree.
+/// `--audit [--fn NAME] <ir.ll>...`: passes only if every file parses to its end, defines at
+/// least one function, and every function (or the named one) translates. It is the translator
+/// itself, so the audit and the translation cannot disagree.
 fn runAudit(a: std.mem.Allocator, io: std.Io, args: []const S) !void {
     var fn_filter: ?S = null;
     var i: usize = 2;
@@ -37,7 +38,14 @@ fn runAudit(a: std.mem.Allocator, io: std.Io, args: []const S) !void {
     }
     if (i >= args.len) return error.ExpectedIrPaths;
     for (args[i..]) |path| {
-        const mod = try llvmlean.Module.parse(a, try read(io, a, path));
+        const mod = llvmlean.Module.parse(a, try read(io, a, path)) catch |err| {
+            std.debug.print("llvmlean: {s}: {s}\n", .{ @errorName(err), path });
+            std.process.exit(1);
+        };
+        if (mod.functions.len == 0) {
+            std.debug.print("llvmlean: NoFunction: {s} defines no function\n", .{path});
+            std.process.exit(1);
+        }
         var sink = std.Io.Writer.Allocating.init(a);
         if (fn_filter) |name| {
             translateOrExit(a, &mod, path, name, "audit", &sink.writer);
