@@ -63,11 +63,15 @@ check() { # file label
 
 mkdir -p "$work/rows"
 "$work/oracle" split "$dir/testdata/oracle/rows.txt" "$work/rows" >/dev/null
+"$work/oracle" split "$dir/testdata/oracle/probes.txt" "$work/rows" >/dev/null
+# The datalayout family runs on the fixtures and on one row (the rows share one layout).
 for fx in "$dir"/testdata/rms/*.ll "$work"/rows/*.ll; do
     name=$(basename "$fx" .ll)
     check "$fx" "$name"
     mkdir -p "$work/mut/$name"
-    "$work/oracle" mutate "$fx" "$work/mut/$name" >/dev/null
+    dl=
+    [[ $fx == */rms/* || $name == p04-tab ]] && dl=datalayout
+    "$work/oracle" mutate "$fx" "$work/mut/$name" $dl >/dev/null
     for m in "$work/mut/$name"/*.ll; do
         check "$m" "$name/$(basename "$m" .ll)"
     done

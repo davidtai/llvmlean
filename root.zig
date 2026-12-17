@@ -14,7 +14,7 @@ pub fn emitInventory(w: *std.Io.Writer, path: []const u8, mod: *const module.Mod
         var op = inst.toks[0].text;
         if (inst.toks.len > 1 and (std.mem.eql(u8, op, "tail") or std.mem.eql(u8, op, "musttail") or std.mem.eql(u8, op, "notail"))) op = inst.toks[1].text;
         try w.print("{s}\t{d}\t{d}\t{s}\t{s}\t", .{ path, inst.first.line, inst.first.col, op, op });
-        if (inst.result) |r| try w.print("{s} = ", .{r.text});
+        if (inst.result) |r| if (!inst.implicit) try w.print("{s} = ", .{r.text});
         for (inst.toks, 0..) |t, i| try w.print("{s}{s}", .{ if (i > 0) " " else "", t.text });
         try w.writeByte('\n');
     };

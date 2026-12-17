@@ -51,9 +51,11 @@ bash test-lean.sh        # translate the RMSNorm fixtures and evaluate them in L
 bash test-oracle.sh      # LLVM as a test-only oracle on the fixtures and their mutations
 ```
 
-`test-oracle.sh` checks the front end against LLVM's own parser, which never enters the translator. For each fixture, each case in `testdata/oracle/rows.txt`, and each mutation of them (`oracle.zig mutate`):
+`test-oracle.sh` checks the front end against LLVM's own parser, which never enters the translator. It runs on each fixture, each case in `testdata/oracle/rows.txt` and `probes.txt`, and each mutation of them. `oracle.zig mutate` has one or more mutation families per grammar production the front end accepts. The rules:
 - if LLVM rejects the input, llvmlean must reject it;
-- if LLVM accepts it, llvmlean must accept it or report it as outside the subset (`Unsupported`), never as a syntax or name error;
+- if LLVM accepts it, llvmlean must accept it or report it as outside the subset (`Unsupported`, `FastMathFlag`, `UnknownCallee`), never as a syntax, name or invalid-IR error;
 - if both accept, LLVM's re-print must translate to the same terms. Numbered names are compared modulo LLVM's dense renumbering.
+
+A new production in the front end needs a new mutation family.
 
 The oracle LLVM is the Clang that ships with the pinned Zig 0.17.1 (LLVM 22, the version that wrote the fixtures).

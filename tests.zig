@@ -351,10 +351,21 @@ test "anything outside the subset fails: no default leaf, no dropped construct" 
     try expectReject(a, "  %r = call float %x(float %x)", error.UnknownCallee);
     try expectReject(a, "  %r = call float @tg(float %x)", error.UnknownCallee);
     try expectReject(a, "  %r = call float @k(float %x)", error.UnknownCallee);
-    try expectReject(a, "  %r = call float @\"\\01air.rsqrt.f32\"(float %x, float %x)", error.Malformed);
-    try expectReject(a, "  %r = call float @\"\\01air.rsqrt.f32\"()", error.Malformed);
-    try expectReject(a, "  %r = call float @\"\\01air.rsqrt.f32\"(bfloat %b)", error.Malformed);
-    try expectReject(a, "  %r = call bfloat @\"\\01air.rsqrt.f32\"(float %x)", error.Malformed);
+    // A call of another type is valid IR (the callee is a pointer) but not the primitive. An
+    // explicit function type must be the primitive's, and the arguments must match it.
+    try expectReject(a, "  %r = call float @\"\\01air.rsqrt.f32\"(float %x, float %x)", error.Unsupported);
+    try expectReject(a, "  %r = call float @\"\\01air.rsqrt.f32\"()", error.Unsupported);
+    try expectReject(a, "  %r = call float @\"\\01air.rsqrt.f32\"(bfloat %b)", error.Unsupported);
+    try expectReject(a, "  %r = call bfloat @\"\\01air.rsqrt.f32\"(float %x)", error.Unsupported);
+    try expectReject(a, "  %r = call float (bfloat) @\"\\01air.rsqrt.f32\"(bfloat %b)", error.Unsupported);
+    try expectReject(a, "  %r = call float (float, ...) @\"\\01air.rsqrt.f32\"(float %x)", error.UnknownCallee);
+    try expectReject(a, "  %r = call float (float) @\"\\01air.rsqrt.f32\"(bfloat %b)", error.Malformed);
+    try expectReject(a, "  %r = call float (float) @\"\\01air.rsqrt.f32\"(float %x, float %x)", error.Malformed);
+    try expectReject(a, "  %r = call float (float float) @\"\\01air.rsqrt.f32\"(float %x)", error.Malformed);
+    try expectContains(try lean(a, "  %r = call float (float) @\"\\01air.rsqrt.f32\"(float %x)"), ".call (.rsqrt .f32) [(.reg 2)]");
+    try expectContains(try lean(a, "  call void (i32) @\"\\01air.wg.barrier\"(i32 2)"), "(none, .call .wgBarrier [(.int 32 2)])");
+    // P36: a constant-expression callee is not a direct `@name`.
+    try expectReject(a, "  %r = call float bitcast (ptr @\"\\01air.rsqrt.f32\" to ptr)(float %x)", error.UnknownCallee);
     try expectReject(a, "  %r = call float @\"\\01air.rsqrt.f32\"(float %x) nounwind", error.Unsupported);
     try expectReject(a, "  %r = call float @\"\\01air.rsqrt.f32\"(float %x) #2", error.Unsupported);
     try expectReject(a, "  %r = musttail call float @\"\\01air.rsqrt.f32\"(float %x)", error.Unsupported);
@@ -373,19 +384,42 @@ test "anything outside the subset fails: no default leaf, no dropped construct" 
     try expectReject(a, "  br label %y\n  br label %y\ny:", error.Syntax);
 
     // Constants and values.
-    try expectReject(a, "  %r = add i32 %n, undef", error.BadLiteral);
-    try expectReject(a, "  %r = add i32 %n, 4294967296", error.BadLiteral);
+    // Valid IR outside the subset: `undef`, `null`, an integer outside its type (LLVM truncates).
+    try expectReject(a, "  %r = add i32 %n, undef", error.Unsupported);
+    try expectReject(a, "  %r = add i32 %n, 4294967296", error.Unsupported);
+    try expectReject(a, "  %r = add i32 %n, -2147483649", error.Unsupported);
+    try expectReject(a, "  %r = add i32 %n, 99999999999999999999999999999999999999999", error.Unsupported);
+    try expectReject(a, "  %r = load float, ptr addrspace(1) null, align 4", error.Unsupported);
+    try expectReject(a, "  %r = load float, ptr addrspace(1) zeroinitializer, align 4", error.Unsupported);
+    try expectReject(a, "  %r = add i32 %n, null", error.BadLiteral);
+    try expectReject(a, "  %r = add i32 %n, true", error.BadLiteral);
+    // A scalar `zeroinitializer` is the scalar zero, as LLVM prints it.
+    try expectContains(try lean(a, "  %r = add i32 %n, zeroinitializer"), ".ibin .add {} 32 (.reg 1) (.int 32 0)");
+    try expectContains(try lean(a, "  %r = fadd float %x, zeroinitializer"), "(.flt .f32 0)");
+    try expectContains(try lean(a, "  %r = fadd bfloat %b, zeroinitializer"), "(.flt .bf16 0)");
     try expectReject(a, "  %r = add i32 %n, %missing", error.Undefined);
     try expectReject(a, "  %r = add i32 %n, \"s\"", error.BadLiteral);
     try expectReject(a, "  %r = add i32 %n, %0", error.UnknownValue);
     try expectReject(a, "  %r = fadd float %x, 1.000000e-50", error.BadLiteral);
-    try expectReject(a, "  %r = fadd float %x, 0x7FF8000000000000", error.BadLiteral);
+    // NaN is valid IR but outside the subset; a literal must convert to its type exactly.
+    try expectReject(a, "  %r = fadd float %x, 0x7FF8000000000000", error.Unsupported);
+    try expectReject(a, "  %r = fadd bfloat %b, 0xR7FC0", error.Unsupported);
+    try expectReject(a, "  %r = fadd bfloat %b, 0x7FF8000000000000", error.Unsupported);
     try expectReject(a, "  %r = fadd float %x, 0x3FF", error.BadLiteral);
+    try expectReject(a, "  %r = fadd float %x, 0x10000000000000000", error.Unsupported);
+    try expectReject(a, "  %r = fadd float %x, 0xR3F80", error.BadLiteral);
+    try expectReject(a, "  %r = fadd float %x, 0xH3C00", error.BadLiteral);
+    try expectReject(a, "  %r = fadd bfloat %b, 0xR13F80", error.Unsupported);
+    try expectReject(a, "  %r = fadd bfloat %b, 1.1", error.BadLiteral);
+    try expectReject(a, "  %r = fadd bfloat %b, 1.00390625", error.BadLiteral);
+    try expectContains(try lean(a, "  %r = fadd float %x, 0x0"), "(.flt .f32 0)");
+    try expectContains(try lean(a, "  %r = fadd bfloat %b, 1.0"), "(.flt .bf16 16256)");
+    try expectContains(try lean(a, "  %r = fadd bfloat %b, 0x3FF0000000000000"), "(.flt .bf16 16256)");
+    try expectContains(try lean(a, "  %r = fadd bfloat %b, 0xR0"), "(.flt .bf16 0)");
     try expectReject(a, "  %r = fadd float %x, 0xZZZZZZZZZZZZZZZZ", error.BadToken);
     try expectReject(a, "  %r = fadd float %x, one", error.BadLiteral);
     try expectReject(a, "  %r = fadd float %x, 1", error.BadLiteral);
     try expectReject(a, "  %r = add i32 %n, 1.0", error.BadLiteral);
-    try expectReject(a, "  %r = fadd bfloat %b, 1.0", error.BadLiteral);
     try expectReject(a, "  %r = fadd bfloat %b, 0xRZZZZ", error.BadToken);
     try expectReject(a, "  store ptr addrspace(1) null, ptr addrspace(1) %p, align 8", error.Unsupported);
     try expectReject(a, "  %r = load i32, ptr addrspace(2) @cst, align 4", error.Unsupported);
@@ -412,6 +446,34 @@ test "anything outside the subset fails: no default leaf, no dropped construct" 
     try expectReject(a, "  %r = call void @\"\\01air.wg.barrier\"(i32 2)", error.Malformed);
     _ = try lean(a, "  br label %l\nl:\n  %r = phi float [ 0.0, %0 ], [ %s, %l ]\n  %s = fadd float %r, %x\n  %g = getelementptr float, ptr addrspace(1) %p, i64 1\n  store float %s, ptr addrspace(1) %g, align 4\n  %e = extractelement <4 x bfloat> %v, i64 0\n  %f = fpext bfloat %e to float\n  br label %l\ny:");
     try testing.expectError(error.Malformed, termOf(a, try std.mem.concat(a, u8, &.{ AIR_LAYOUT, "define void @k(void %a) {\n  ret void\n}\n" }), "k"));
+
+    // A global operand is a pointer in the global's address space (lead check, item 1).
+    try expectReject(a, "  store float %x, ptr addrspace(1) @tg, align 4", error.Malformed);
+    try expectReject(a, "  %r = fadd float %x, @tginit", error.Malformed);
+    try expectReject(a, "  %r = getelementptr float, ptr addrspace(1) @tg, i64 1", error.Malformed);
+    try expectReject(a, "  %r = load float, ptr @tg, align 4", error.Malformed);
+    try expectReject(a, "  %r = load float, ptr addrspace(2) @cst, align 4", error.Unsupported);
+    try expectReject(a, "  %r = load float, ptr @k, align 4", error.Unsupported);
+
+    // Alignment is a power of two up to 2^32 (item 4).
+    for ([_]S{ "0", "3", "6", "8589934592", "18446744073709551616" }) |al| {
+        try expectReject(a, try std.fmt.allocPrint(a, "  %r = load float, ptr addrspace(1) %p, align {s}", .{al}), error.Malformed);
+        try expectReject(a, try std.fmt.allocPrint(a, "  store float %x, ptr addrspace(1) %p, align {s}", .{al}), error.Malformed);
+    }
+    try expectReject(a, "  %r = load float, ptr addrspace(1) %p, align -4", error.Malformed);
+    try expectContains(try lean(a, "  %r = load float, ptr addrspace(1) %p, align 4294967296"), ".load .f32 (.reg 0) 4294967296");
+
+    // Phis come first, and their entries are the predecessor edges with one value per edge
+    // (item 5). Only a phi may use its own result.
+    try expectReject(a, "  br label %l\nl:\n  %w = fadd float %x, %x\n  %r = phi float [ %x, %0 ]\n  ret void\ny:", error.Malformed);
+    try expectReject(a, "  br label %l\nl:\n  %r = phi float [ %x, %y ]\n  br label %y\ny:", error.Malformed);
+    try expectReject(a, "  br label %l\nl:\n  %r = phi float [ %x, %0 ], [ 1.0, %0 ]\n  ret void\ny:", error.Malformed);
+    try expectReject(a, "  %c = icmp eq i32 %n, 0\n  br i1 %c, label %l, label %m\nl:\n  br label %m\nm:\n  %r = phi float [ %x, %0 ]\n  ret void\ny:", error.Malformed);
+    try expectReject(a, "  %c = icmp eq i32 %n, 0\n  br i1 %c, label %m, label %m\nm:\n  %r = phi float [ %x, %0 ], [ 1.0, %0 ]\n  ret void\ny:", error.Malformed);
+    try expectReject(a, "  br label %l\nl:\n  %r = add i32 %r, 1\n  br label %l\ny:", error.Malformed);
+    _ = try lean(a, "  %c = icmp eq i32 %n, 0\n  br i1 %c, label %m, label %m\nm:\n  %r = phi float [ %x, %0 ], [ %x, %0 ]\n  ret void\ny:");
+    _ = try lean(a, "  %c = icmp eq i32 %n, 0\n  br i1 %c, label %l, label %m\nl:\n  br label %m\nm:\n  %r = phi float [ %x, %0 ], [ 1.0, %l ]\n  %s = phi i32 [ 0, %l ], [ 1, %0 ]\n  ret void\ny:");
+    _ = try lean(a, "  br label %l\nl:\n  %r = phi i32 [ 0, %0 ], [ %r, %l ]\n  br label %l\ny:");
 
     // Types.
     try expectReject(a, "  %r = fadd half %x, %x", error.Unsupported);
@@ -512,17 +574,49 @@ test "function selection, signature and attributes" {
     // The data layout comes from the module (review finding: GEP strides were packed sizes).
     const got = try lean(a, "  ret void\ny:");
     try expectContains(got, "layout := { ints := [(1, 1), (8, 1), (16, 2), (32, 4), (64, 8)], floats := [(16, 2), (32, 4), (64, 8), (128, 16)], vecs := [(64, 8), (128, 16), (16, 2), (24, 4), (32, 4), (48, 8), (96, 16), (192, 32), (256, 32), (512, 64), (1024, 128)], ptrs := [(0, 8, 8)] }");
+    // The datalayout grammar is the front end's (LLVM's rules, digits only); the translator
+    // models alignment and size tables of a little-endian layout.
     const bad_layouts = [_]struct { dl: S, err: anyerror }{
         .{ .dl = "", .err = error.Unsupported },
         .{ .dl = "target datalayout = \"E-i64:64\"\n", .err = error.Unsupported },
         .{ .dl = "target datalayout = \"e-A5\"\n", .err = error.Unsupported },
-        .{ .dl = "target datalayout = \"e-i64:12\"\n", .err = error.Unsupported },
-        .{ .dl = "target datalayout = \"e-ix:64\"\n", .err = error.Unsupported },
-        .{ .dl = "target datalayout = \"e-px:64:64\"\n", .err = error.Unsupported },
-        .{ .dl = "target datalayout = \"e-p:64\"\n", .err = error.Malformed },
-        .{ .dl = "target datalayout = \"e-i64:x\"\n", .err = error.Malformed },
-        .{ .dl = "target datalayout = \"e--i64:64\"\n", .err = error.Malformed },
-        .{ .dl = "target datalayout = \"e-:8\"\n", .err = error.Malformed },
+        .{ .dl = "target datalayout = \"e-P1\"\n", .err = error.Unsupported },
+        .{ .dl = "target datalayout = \"e-G1\"\n", .err = error.Unsupported },
+        .{ .dl = "target datalayout = \"e-ni:1:2\"\n", .err = error.Unsupported },
+        .{ .dl = "target datalayout = \"e-i64:12\"\n", .err = error.Syntax },
+        .{ .dl = "target datalayout = \"e-i64:0\"\n", .err = error.Syntax },
+        .{ .dl = "target datalayout = \"e-i64:64:32\"\n", .err = error.Syntax },
+        .{ .dl = "target datalayout = \"e-i64:64:64:64\"\n", .err = error.Syntax },
+        .{ .dl = "target datalayout = \"e-i8:16\"\n", .err = error.Syntax },
+        .{ .dl = "target datalayout = \"e-i0:8\"\n", .err = error.Syntax },
+        .{ .dl = "target datalayout = \"e-i16777216:8\"\n", .err = error.Syntax },
+        .{ .dl = "target datalayout = \"e-i3_2:64\"\n", .err = error.Syntax },
+        .{ .dl = "target datalayout = \"e-i+32:64\"\n", .err = error.Syntax },
+        .{ .dl = "target datalayout = \"e-i99999999999:64\"\n", .err = error.Syntax },
+        .{ .dl = "target datalayout = \"e-ix:64\"\n", .err = error.Syntax },
+        .{ .dl = "target datalayout = \"e-px:64:64\"\n", .err = error.Syntax },
+        .{ .dl = "target datalayout = \"e-p:64\"\n", .err = error.Syntax },
+        .{ .dl = "target datalayout = \"e-p:60:64\"\n", .err = error.Syntax },
+        .{ .dl = "target datalayout = \"e-p:64:64:32\"\n", .err = error.Syntax },
+        .{ .dl = "target datalayout = \"e-p:64:64:64:128\"\n", .err = error.Syntax },
+        .{ .dl = "target datalayout = \"e-p:64:64:64:64:1\"\n", .err = error.Syntax },
+        .{ .dl = "target datalayout = \"e-a:0:64:1\"\n", .err = error.Syntax },
+        .{ .dl = "target datalayout = \"e-a:64:32\"\n", .err = error.Syntax },
+        .{ .dl = "target datalayout = \"e-a1:64\"\n", .err = error.Syntax },
+        .{ .dl = "target datalayout = \"e-i64:x\"\n", .err = error.Syntax },
+        .{ .dl = "target datalayout = \"e--i64:64\"\n", .err = error.Syntax },
+        .{ .dl = "target datalayout = \"e-:8\"\n", .err = error.Syntax },
+        .{ .dl = "target datalayout = \"ee\"\n", .err = error.Syntax },
+        .{ .dl = "target datalayout = \"e-m:q\"\n", .err = error.Syntax },
+        .{ .dl = "target datalayout = \"e-m\"\n", .err = error.Syntax },
+        .{ .dl = "target datalayout = \"e-n32:0\"\n", .err = error.Syntax },
+        .{ .dl = "target datalayout = \"e-ni:0\"\n", .err = error.Syntax },
+        .{ .dl = "target datalayout = \"e-S12\"\n", .err = error.Syntax },
+        .{ .dl = "target datalayout = \"e-S0\"\n", .err = error.Syntax },
+        .{ .dl = "target datalayout = \"e-Fx8\"\n", .err = error.Syntax },
+        .{ .dl = "target datalayout = \"e-F\"\n", .err = error.Syntax },
+        .{ .dl = "target datalayout = \"e-Ax\"\n", .err = error.Syntax },
+        .{ .dl = "target datalayout = \"e-z\"\n", .err = error.Syntax },
         .{ .dl = "target datalayout = \"e\n", .err = error.BadToken },
         .{ .dl = "target datalayout = \"e\"\ntarget datalayout = \"e\"\n", .err = error.Redefinition },
         .{ .dl = "target layout = \"e\"\n", .err = error.Syntax },
@@ -535,6 +629,8 @@ test "function selection, signature and attributes" {
         try testing.expectError(c.err, termOf(a, src, "f"));
     }
     try expectContains(try termOf(a, "target datalayout = \"e-m:o-p270:32:32-p:32:32-i64:64-n32:64-S128-Fn32-a:0:64\"\ntarget triple = \"air64\"\ndefine void @f() {\n  ret void\n}\n", "f"), "ptrs := [(0, 4, 4), (270, 4, 4)]");
+    try expectContains(try termOf(a, "target datalayout = \"e-p1:32:32:64:16-i64:64:128-f80:128-v96:128-S64-Fi8-a0:0-n8:16:32:64\"\ndefine void @f() {\n  ret void\n}\n", "f"), "ints := [(1, 1), (8, 1), (16, 2), (32, 4), (64, 8)], floats := [(16, 2), (32, 4), (64, 8), (128, 16), (80, 16)], vecs := [(64, 8), (128, 16), (96, 16)], ptrs := [(0, 8, 8), (1, 4, 4)]");
+    try expectContains(try termOf(a, "target datalayout = \"\"\ndefine void @f() {\n  ret void\n}\n", "f"), "ptrs := [(0, 8, 8)]");
 }
 
 test "module grammar: top-level entities, attribute groups, metadata" {
@@ -632,10 +728,8 @@ test "module grammar: top-level entities, attribute groups, metadata" {
         .{ .src = "@a = global i32 bogus", .err = error.Syntax },
         .{ .src = "@a = global i32 c", .err = error.Syntax },
         .{ .src = "@a = global [2 x i8] c \"hi\"", .err = error.Syntax },
-        .{ .src = "@a = global i32 getelementptr i32", .err = error.Syntax },
-        .{ .src = "@a = global i32 bitcast (i32 0", .err = error.Syntax },
-        .{ .src = "@a = global i32 bitcast (i32 0]", .err = error.Syntax },
-        .{ .src = "@a = global i32 bitcast (i32 [0", .err = error.Syntax },
+        .{ .src = "@a = global i32 getelementptr i32", .err = error.Unsupported },
+        .{ .src = "@a = global i32 bitcast (i32 0", .err = error.Unsupported },
         .{ .src = "@a = global [1 x i32] [i32 1", .err = error.Syntax },
         .{ .src = "@a = global <{ i32 }> <{ i32 1 }", .err = error.Syntax },
         .{ .src = "@a = global i32 0 0", .err = error.Syntax },
@@ -690,7 +784,6 @@ test "module grammar: top-level entities, attribute groups, metadata" {
         \\@b = private unnamed_addr constant [2 x i8] c"hi", align 1
         \\@c = global { i32, [2 x float] } { i32 1, [2 x float] [float 1.0, float 2.0] }, section "s", partition "p"
         \\@d = global <{ i32 }> <{ i32 1 }>
-        \\@e = global ptr getelementptr inbounds (i8, ptr @b, i64 1)
         \\@v = global <vscale x 2 x i32> zeroinitializer
         \\@p = addrspace(1) global ptr addrspace(3) null, !dbg !1
         \\@s = global {} {}
@@ -698,11 +791,16 @@ test "module grammar: top-level entities, attribute groups, metadata" {
         \\@t = dso_local global <2 x i1> <i1 true, i1 false>
     ;
     const mod = try parse(a, ok);
-    try testing.expectEqual(@as(usize, 10), mod.globals.len);
+    try testing.expectEqual(@as(usize, 9), mod.globals.len);
     try testing.expectEqual(@as(usize, 0), mod.globals[0].init.len);
     try testing.expect(mod.globals[1].constant and mod.globals[1].alignment.? == 1);
-    try testing.expectEqual(@as(u32, 1), mod.globals[6].space);
-    try testing.expectEqual(@as(usize, 2), mod.globals[6].extra.len);
+    try testing.expectEqual(@as(u32, 1), mod.globals[5].space);
+    try testing.expectEqual(@as(usize, 2), mod.globals[5].extra.len);
+    // Constant expressions are outside the subset (LLVM type-checks them; llvmlean does not
+    // parse them), in initializers and in operands.
+    try testing.expectError(error.Unsupported, parse(a, "@b = global i8 0\n@e = global ptr getelementptr inbounds (i8, ptr @b, i64 1)"));
+    try testing.expectError(error.Unsupported, termOf(a, try std.mem.concat(a, u8, &.{ PRELUDE, "  store float %x, ptr addrspace(3) getelementptr ([4 x float], ptr addrspace(3) @tg, i64 0, i64 1), align 4", POSTLUDE }), "k"));
+    try testing.expectError(error.BadLiteral, termOf(a, try std.mem.concat(a, u8, &.{ PRELUDE, "  %r = add i32 %n, blockaddress", POSTLUDE }), "k"));
     try testing.expectEqual(@as(usize, 4), mod.globals[2].extra.len);
     const grp = mod.attr_groups.get(0).?;
     try testing.expectEqual(@as(usize, 4), grp.len);
@@ -716,6 +814,150 @@ test "module grammar: top-level entities, attribute groups, metadata" {
     try testing.expect(mod.node(.{ .kind = .meta, .text = "!x", .line = 0, .col = 0 }) == null);
     try testing.expect(mod.node(.{ .kind = .word, .text = "x", .line = 0, .col = 0 }) == null);
     try testing.expectEqualStrings("<unknown>", mod.functions[0].loc.file);
+}
+
+test "module grammar: typed constants, float literals, debug-info kinds, attachments" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Accepted: each constant form against its type, and each literal form for its type.
+    _ = try parse(a,
+        \\@a = global i32 0
+        \\@h = global half 0xH3C00
+        \\@h2 = global half 1.0
+        \\@b = global bfloat 0xR3F80
+        \\@d = global double 0.1
+        \\@x = global x86_fp80 0xK3FFF8000000000000000
+        \\@q = global fp128 0xL00000000000000003FFF000000000000
+        \\@m = global ppc_fp128 0xM3FF00000000000000000000000000000
+        \\@x2 = global x86_fp80 1.5
+        \\@n = global float 0x7FF8000000000000
+        \\@p = global ptr @a
+        \\@pf = global ptr @k
+        \\@p1 = addrspace(1) global i32 0
+        \\@pp = global ptr addrspace(1) @p1
+        \\@s = global [2 x i8] c"hi"
+        \\@v = global <2 x i32> splat (i32 1)
+        \\@agg = global { i32, [2 x float] } { i32 1, [2 x float] [float 1.0, float 2.0] }
+        \\@pk = global <{ i32 }> <{ i32 1 }>
+        \\@bo = global i1 true
+        \\@nl = global ptr null
+        \\@un = global [2 x i32] undef
+        \\define void @k() {
+        \\  ret void, !foo !{}, !bar !DIExpression()
+        \\}
+        \\define void @k2() !foo !{} {
+        \\  ret void
+        \\}
+    );
+    const bad = [_]S{
+        "@f = global float 0xH3C00",
+        "@f = global float 0xR3F80",
+        "@f = global float 0xK3FFF8000000000000000",
+        "@f = global float 0.1",
+        "@h = global half 1.0e10",
+        "@b = global bfloat 1.1",
+        "@f = global float 1",
+        "@i = global i32 1.0",
+        "@i = global i32 true",
+        "@i = global i32 null",
+        "@i = global i32 @i",
+        "@a = global i32 0\n@p = global ptr addrspace(1) @a",
+        "@p1 = addrspace(1) global i32 0\n@p = global ptr @p1",
+        "define void @k() {\n  ret void\n}\n@p = global ptr addrspace(1) @k",
+        "@s = global [3 x i8] c\"hi\"",
+        "@s = global [2 x i16] c\"hi\"",
+        "@s = global i8 c\"h\"",
+        "@v = global i32 splat (i32 1)",
+        "@v = global <2 x i32> splat (i64 1)",
+        "@v = global <2 x i32> splat i32 1",
+        "@v = global <2 x i32> splat (i32 1",
+        "@a = global [2 x i32] [i32 1]",
+        "@a = global [2 x i32] [i64 1, i64 2]",
+        "@a = global { i32 } <{ i32 1 }>",
+        "@a = global <{ i32 }> { i32 1 }",
+        "@a = global { i32 } { i32 1, i32 2 }",
+        "@a = global <2 x i32> [i32 1, i32 2]",
+        "@a = global void zeroinitializer",
+        "@a = global i32 none",
+    };
+    for (bad) |src| {
+        if (parse(a, src)) |_| {
+            std.debug.print("`{s}` parsed\n", .{src});
+            return error.TestExpectedError;
+        } else |err| {
+            if (err != error.Syntax) {
+                std.debug.print("`{s}`: {s}\n", .{ src, @errorName(err) });
+                return error.TestUnexpectedError;
+            }
+        }
+    }
+    // Over-wide hex literals are left to the translator (outside the subset there).
+    _ = try parse(a, "@x = global x86_fp80 0xK3FFF8000000000000000000000000000000000");
+    _ = try parse(a, "@h = global half 0xH3C0000");
+    _ = try parse(a, "@d = global double 0x10000000000000000");
+
+    // Debug-info nodes: positional expressions, field kinds, required fields.
+    _ = try parse(a,
+        \\!0 = !DIExpression(DW_OP_plus_uconst, 8, !1)
+        \\!1 = !DIExpression()
+        \\!2 = !DIBasicType(name: "int", size: 32, encoding: DW_ATE_signed, flags: DIFlagZero | 4)
+        \\!3 = distinct !DICompileUnit(language: DW_LANG_C99, file: !4, flags: "x", emissionKind: NoDebug, nameTableKind: None, isOptimized: true, runtimeVersion: 0)
+        \\!4 = !DIFile(filename: "a", directory: "b", checksumkind: CSK_MD5, checksum: "00")
+        \\!5 = !DIEnumerator(name: "e", value: -1)
+        \\!6 = !DISubrange(count: 4, lowerBound: !7)
+        \\!7 = !DILocation(line: 1, column: 2, scope: !8, inlinedAt: !DILocation(line: 3, scope: !8))
+        \\!8 = distinct !DISubprogram(name: "k", scope: null, spFlags: DISPFlagDefinition | DISPFlagOptimized, thisAdjustment: -8, tag: 5)
+    );
+    const di_bad = [_]struct { src: S, err: anyerror }{
+        .{ .src = "!0 = !DIExpression(llvmlean)", .err = error.Unsupported },
+        .{ .src = "!0 = !DIExpression(DW_OP_deref 8)", .err = error.Syntax },
+        .{ .src = "!0 = !DIExpression(DW_OP_deref", .err = error.Syntax },
+        .{ .src = "!0 = !DIBogus()", .err = error.Unsupported },
+        .{ .src = "!0 = !DIBasicType(llvmlean: 1)", .err = error.Unsupported },
+        .{ .src = "!0 = !DIBasicType(value: i32 1)", .err = error.Unsupported },
+        .{ .src = "!0 = !DIBasicType(size: -1)", .err = error.Syntax },
+        .{ .src = "!0 = !DIBasicType(name: 5)", .err = error.Syntax },
+        .{ .src = "!0 = !DIBasicType(tag: x)", .err = error.Syntax },
+        .{ .src = "!0 = !DIBasicType(flags: DIFlagZero |)", .err = error.Syntax },
+        .{ .src = "!0 = !DIBasicType(flags: Bogus)", .err = error.Syntax },
+        .{ .src = "!0 = !DIBasicType(scope: 5)", .err = error.Syntax },
+        .{ .src = "!0 = !DIBasicType(isUnsigned: 1)", .err = error.Syntax },
+        .{ .src = "!0 = !DIEnumerator(value: x)", .err = error.Syntax },
+        .{ .src = "!0 = !DIBasicType(thisAdjustment: x)", .err = error.Syntax },
+        .{ .src = "!0 = !DICompileUnit(language: 1, file: null, emissionKind: Bogus)", .err = error.Syntax },
+        .{ .src = "!0 = !DICompileUnit(language: 1, file: null, nameTableKind: Bogus)", .err = error.Syntax },
+        .{ .src = "!0 = !DIFile(filename: \"a\", directory: \"b\", checksumkind: Bogus)", .err = error.Syntax },
+        .{ .src = "!0 = !DILocation(line: 1)", .err = error.Syntax },
+        .{ .src = "!0 = !DIFile(filename: \"a\")", .err = error.Syntax },
+        .{ .src = "!0 = !DICompileUnit(language: 1)", .err = error.Syntax },
+        // Inline nodes in fields are parsed like any other.
+        .{ .src = "!0 = !DILocation(line: 1, scope: !DIBogus())", .err = error.Unsupported },
+        .{ .src = "!1 = !{}\n!0 = !DILocation(line: 1, scope: !1, inlinedAt: !DILocation(line: 3))", .err = error.Syntax },
+        .{ .src = "!1 = !{}\n!0 = !DILocation(line: 1, scope: !1, inlinedAt: !{} !{})", .err = error.Syntax },
+        .{ .src = "define void @k() {\n  ret void, !foo !\"s\"\n}", .err = error.Syntax },
+        .{ .src = "define void @k() {\n  ret void, !foo 1\n}", .err = error.Syntax },
+    };
+    for (di_bad) |c| try testing.expectError(c.err, parse(a, c.src));
+
+    // A translator lookup that misses is an internal error, not undefined behavior.
+    var mod = try parse(a, try std.mem.concat(a, u8, &.{ PRELUDE, "  %r = fadd float %x, %x", POSTLUDE }));
+    mod.symbols = .empty;
+    var out = std.Io.Writer.Allocating.init(a);
+    var fail: translate.Failure = .{};
+    try testing.expectError(error.FunctionNotFound, translate.translate(a, &mod, "k", "k", &out.writer, &fail));
+    var mod2 = try parse(a, try std.mem.concat(a, u8, &.{ PRELUDE, "  %r = call float @\"\\01air.rsqrt.f32\"(float %x)", POSTLUDE }));
+    const k = mod2.symbols.get("$k").?;
+    mod2.symbols = .empty;
+    try mod2.symbols.put(a, "$k", k);
+    try testing.expectError(error.Internal, translate.translate(a, &mod2, "k", "k", &out.writer, &fail));
+    var mod3 = try parse(a, try std.mem.concat(a, u8, &.{ PRELUDE, "  %r = fadd float %x, %x", POSTLUDE }));
+    @constCast(&mod3.functions[0]).locals = .empty;
+    try testing.expectError(error.Internal, translate.translate(a, &mod3, "k", "k", &out.writer, &fail));
+    var mod4 = try parse(a, try std.mem.concat(a, u8, &.{ PRELUDE, "  %r = fadd float %x, %x", POSTLUDE }));
+    mod4.attr_groups = .empty;
+    try testing.expectError(error.Internal, translate.translate(a, &mod4, "k", "k", &out.writer, &fail));
 }
 
 // One test per FAIL row of the name-resolution map. Each checks the correct outcome: LLVM
@@ -828,6 +1070,25 @@ test "name-resolution map: every FAIL row" {
     const gap = try termOf(a, try row(a, "define void @k(i32 %5) #0 {\n  %7 = add i32 %5, 1\n  br label %9\n9:\n  ret void\n}"), "k");
     try expectContains(gap, "regNames := #[\"%5\", \"%7\"]");
     try expectContains(gap, "{ label := \"%6\", insts := #[(some 1, .ibin .add {} 32 (.reg 0) (.int 32 1))], term := .br 1 }");
+    // One counter (lead check, item 2): an unnamed instruction that produces a value takes the
+    // next number; every opcode starts a statement.
+    const n1 = try row(a, "define void @k(float %x) #0 {\n  fadd float %x, %x\n  %1 = fadd float %x, %x\n  ret void\n}");
+    try testing.expectError(error.Syntax, parse(a, n1));
+    const n2 = try termOf(a, try row(a, "define void @k(float %x) #0 {\n  fadd float %x, %x\n  %r = fadd float %1, %x\n  ret void\n}"), "k");
+    try expectContains(n2, "regNames := #[\"%x\", \"%1\", \"%r\"]");
+    try expectContains(n2, "(some 2, .fbin .fadd .f32 (.reg 1) (.reg 0))");
+    const n3 = try termOf(a, try row(a, "define void @k(float %x) #0 {\n  call float @\"\\01air.rsqrt.f32\"(float %x)\n  call void @\"\\01air.wg.barrier\"(i32 2)\n  %2 = fadd float %1, %x\n  ret void\n}\ndeclare void @\"\\01air.wg.barrier\"(i32)"), "k");
+    try expectContains(n3, "(some 1, .call (.rsqrt .f32) [(.reg 0)])");
+    try expectContains(n3, "(none, .call .wgBarrier [(.int 32 2)])");
+    // Two instructions on one line are two statements.
+    try expectContains(try termOf(a, try row(a, "define void @k(float %x, ptr addrspace(1) %p) #0 {\n  %r = fadd float %x, %x  %s = fmul float %r, %r  store float %s, ptr addrspace(1) %p, align 4  ret void\n}"), "k"), "(some 3, .fbin .fmul .f32 (.reg 2) (.reg 2))");
+    try testing.expectError(error.Malformed, termOf(a, try row(a, "define void @k(float %x) #0 {\n  %r = fadd float %x, %x fmul\n  ret void\n}"), "k"));
+    try testing.expectError(error.Syntax, parse(a, "define void @k(float %x) {\n  %r = fadd float %x, %x)\n  ret void\n}\n"));
+    try testing.expectError(error.Syntax, parse(a, "define void @k(float %x) {\n  %r = fadd float (%x, %x\n  ret void\n}\n"));
+    try testing.expectError(error.Syntax, parse(a, "define void @k(float %x) {\n  %r = bogus float %x\n  ret void\n}\n"));
+    // A constant expression and the operation of `atomicrmw` are not statements.
+    _ = try parse(a, "@g = global i32 0\ndefine void @k() {\n  store i32 0, ptr getelementptr inbounds (i8, ptr @g, i64 1), align 1\n  %a = atomicrmw add ptr @g, i32 1 seq_cst\n  %b = atomicrmw volatile xor ptr @g, i32 1 seq_cst\n  ret void\n}\n");
+
     // The entry block has no predecessors (LLVM verifier); a phi may still name it.
     try testing.expectError(error.Malformed, termOf(a, try row(a, "define void @k(i32 %0, i32 %1) #0 {\n  br label %3\n3:\n  br label %2\n}"), "k"));
     _ = try termOf(a, try row(a, "define void @k() #0 {\nentry:\n  br label %b\nb:\n  %r = phi i32 [ 0, %entry ]\n  ret void\n}"), "k");
@@ -836,18 +1097,18 @@ test "name-resolution map: every FAIL row" {
     try testing.expectError(error.Redefinition, parse(a, "@tg = internal addrspace(3) global float 0.0, align 4\n@\"tg\" = internal addrspace(3) global float 0.0, align 4\n"));
 
     // P30: a threadgroup initializer is a constant of its type.
-    for ([_]S{ "float e", "float 1.0e", "i32 1", "float 5.0e-1", "float -0.0", "float 0xR0000", "bfloat 0.0", "float zero", "float @k" }) |init| {
+    for ([_]S{ "float e", "float 1.0e", "i32 1", "float 5.0e-1", "float -0.0", "float 0xR0000", "bfloat 1.0", "float zero", "float @k" }) |init| {
         const src = try row(a, try std.fmt.allocPrint(a, "@tg = internal addrspace(3) global {s}, align 4\ndefine void @k() #0 {{\n  %r = load float, ptr addrspace(3) @tg, align 4\n  ret void\n}}", .{init}));
         if (termOf(a, src, "k")) |_| {
             std.debug.print("P30: `{s}` accepted\n", .{init});
             return error.TestExpectedError;
         } else |_| {}
     }
-    for ([_]S{ "float 0.0", "float 0x0000000000000000", "float undef", "float poison", "float zeroinitializer", "i32 0", "bfloat 0xR0000" }) |init| {
+    for ([_]S{ "float 0.0", "float 0x0000000000000000", "float undef", "float poison", "float zeroinitializer", "i32 0", "bfloat 0xR0000", "bfloat 0.0" }) |init| {
         const src = try row(a, try std.fmt.allocPrint(a, "@tg = internal addrspace(3) global {s}, align 4\ndefine void @k() #0 {{\n  %r = load float, ptr addrspace(3) @tg, align 4\n  ret void\n}}", .{init}));
         _ = try termOf(a, src, "k");
     }
-    const tg_bad = [_]struct { g: S, err: anyerror }{
+    const tg_bad = [_]struct { g: S, err: anyerror, p: S = "ptr addrspace(3)" }{
         .{ .g = "@tg = internal addrspace(3) global float 0.0, align 4, section \"s\"", .err = error.Unsupported },
         .{ .g = "@tg = internal addrspace(3) global float 0.0, align 4, !dbg !0\n!0 = !{}", .err = error.Unsupported },
         .{ .g = "@tg = internal addrspace(3) global float 0.0", .err = error.Unsupported },
@@ -855,8 +1116,9 @@ test "name-resolution map: every FAIL row" {
         .{ .g = "@tg = internal addrspace(3) global float 0.0, size 4", .err = error.Unsupported },
         .{ .g = "@tg = internal addrspace(3) global float", .err = error.Syntax },
         .{ .g = "@tg = internal addrspace(3) constant float 0.0, align 4", .err = error.Unsupported },
-        .{ .g = "@tg = internal global float 0.0, align 4", .err = error.Unsupported },
-        .{ .g = "@tg = internal addrspace(1) global float 0.0, align 4", .err = error.Unsupported },
+        .{ .g = "@tg = internal global float 0.0, align 4", .err = error.Unsupported, .p = "ptr" },
+        .{ .g = "@tg = internal addrspace(1) global float 0.0, align 4", .err = error.Unsupported, .p = "ptr addrspace(1)" },
+        .{ .g = "@tg = internal addrspace(1) global float 0.0, align 4", .err = error.Malformed },
         .{ .g = "@tg = internal addrspace(3) global [2 x float] [float 0.0, float 0.0], align 4", .err = error.Unsupported },
         .{ .g = "@tg = internal addrspace(3) global { float } zeroinitializer, align 4", .err = error.Malformed },
         .{ .g = "@tg = internal dso_preemptable addrspace(3) global float 0.0, align 4", .err = error.Unsupported },
@@ -866,7 +1128,7 @@ test "name-resolution map: every FAIL row" {
         .{ .g = "@tg = extern_weak addrspace(3) global float, align 4", .err = error.Unsupported },
     };
     for (tg_bad) |c| {
-        const src = try row(a, try std.mem.concat(a, u8, &.{ c.g, "\ndefine void @k() #0 {\n  %r = load float, ptr addrspace(3) @tg, align 4\n  ret void\n}" }));
+        const src = try row(a, try std.mem.concat(a, u8, &.{ c.g, "\ndefine void @k() #0 {\n  %r = load float, ", c.p, " @tg, align 4\n  ret void\n}" }));
         try testing.expectError(c.err, termOf(a, src, "k"));
     }
 
@@ -899,10 +1161,17 @@ test "name-resolution map: every FAIL row" {
         .{ .decl = "", .err = error.Undefined },
         .{ .decl = "declare extern_weak float @\"\\01air.rsqrt.f32\"(float)", .err = error.UnknownCallee },
         .{ .decl = "declare float @\"\\01air.rsqrt.f32\"(float, ...)", .err = error.UnknownCallee },
-        .{ .decl = "declare float @\"\\01air.rsqrt.f32\"(bfloat)", .err = error.Malformed },
-        .{ .decl = "declare float @\"\\01air.rsqrt.f32\"(float, float)", .err = error.Malformed },
-        .{ .decl = "declare bfloat @\"\\01air.rsqrt.f32\"(float)", .err = error.Malformed },
-        .{ .decl = "declare float float @\"\\01air.rsqrt.f32\"(float)", .err = error.Malformed },
+        // A declaration of another type is valid IR, but not the primitive.
+        .{ .decl = "declare float @\"\\01air.rsqrt.f32\"(bfloat)", .err = error.Unsupported },
+        .{ .decl = "declare float @\"\\01air.rsqrt.f32\"(float, float)", .err = error.Unsupported },
+        .{ .decl = "declare bfloat @\"\\01air.rsqrt.f32\"(float)", .err = error.Unsupported },
+        .{ .decl = "declare float float @\"\\01air.rsqrt.f32\"(float)", .err = error.Syntax },
+        .{ .decl = "declare bogus float @\"\\01air.rsqrt.f32\"(float)", .err = error.Unsupported },
+        .{ .decl = "declare float @\"\\01air.rsqrt.f32\"(float bogus)", .err = error.Unsupported },
+        .{ .decl = "declare float @\"\\01air.rsqrt.f32\"(float float)", .err = error.Syntax },
+        .{ .decl = "declare float @\"\\01air.rsqrt.f32\"(float align 3)", .err = error.Syntax },
+        .{ .decl = "declare float @\"\\01air.rsqrt.f32\"(float dereferenceable 4)", .err = error.Syntax },
+        .{ .decl = "declare cc x float @\"\\01air.rsqrt.f32\"(float)", .err = error.Syntax },
         .{ .decl = "declare float @\"\\01air.rsqrt.f32\"(float inreg)", .err = error.Unsupported },
         .{ .decl = "declare float @\"\\01air.rsqrt.f32\"(float) #2", .err = error.Unsupported },
         .{ .decl = "declare float @\"\\01air.rsqrt.f32\"(float) #3", .err = error.Unsupported },

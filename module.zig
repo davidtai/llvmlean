@@ -152,8 +152,10 @@ pub const MdNode = struct {
 };
 
 pub const Inst = struct {
-    /// The defined value, if the instruction has a result.
+    /// The defined value, if the instruction has a result. For an unnamed instruction that
+    /// produces a value, a `%N` token made by the parser (`implicit`).
     result: ?Tok,
+    implicit: bool = false,
     /// The tokens after `%x =` (or of the whole instruction), without metadata attachments.
     toks: []const Tok,
     attach: []const Attach,
@@ -226,6 +228,19 @@ pub const GlobalVar = struct {
     extra: []const Tok,
 };
 
+/// A parsed `target datalayout`, following LLVM's grammar. The translator decides what it models.
+pub const DataLayout = struct {
+    big_endian: bool = false,
+    /// `iN:abi[:pref]`, `fN:...`, `vN:...`: (N in bits, ABI alignment in bytes), in spec order.
+    ints: []const [2]u32 = &.{},
+    floats: []const [2]u32 = &.{},
+    vecs: []const [2]u32 = &.{},
+    /// `p[AS]:size:abi[:pref[:idx]]`: (address space, size in bytes, ABI alignment in bytes).
+    ptrs: []const [3]u32 = &.{},
+    /// The first spec that sets more than alignments, sizes or endianness (`A`, `P`, `G`, `ni`).
+    other: ?S = null,
+};
+
 pub const Symbol = union(enum) {
     function: u32,
     global: u32,
@@ -233,7 +248,7 @@ pub const Symbol = union(enum) {
 
 pub const Module = struct {
     toks: []const Tok,
-    datalayout: ?S = null,
+    layout: ?DataLayout = null,
     triple: ?S = null,
     functions: []const Function = &.{},
     globals: []const GlobalVar = &.{},
@@ -295,6 +310,53 @@ const LINKAGE = [_]S{
 /// Words that may come before `addrspace`/`global`/`constant` in a global variable.
 const GLOBAL_PREFIX = LINKAGE ++ [_]S{ "unnamed_addr", "local_unnamed_addr", "externally_initialized", "dllimport", "dllexport", "dso_preemptable" };
 
+/// Return attributes and calling conventions before a function's return type.
+const RET_WORDS = [_]S{
+    "noundef",    "zeroext",          "signext",   "inreg",   "noalias",  "nonnull",          "dereferenceable",  "dereferenceable_or_null",
+    "align",      "range",            "nofpclass", "noext",   "ccc",      "fastcc",           "coldcc",           "cc",
+    "swiftcc",    "swifttailcc",      "tailcc",    "ghccc",   "anyregcc", "preserve_mostcc",  "preserve_allcc",   "preserve_nonecc",
+    "dllimport",  "dllexport",        "spir_func", "spir_kernel",
+};
+
+/// Parameter attributes after a parameter's type.
+const PARAM_WORDS = [_]S{
+    "noundef",        "zeroext",    "signext",    "inreg",          "noalias",     "nonnull",       "readonly",      "readnone",
+    "writeonly",      "nocapture",  "captures",   "align",          "dereferenceable", "dereferenceable_or_null", "byval", "byref",
+    "sret",           "inalloca",   "preallocated", "elementtype",  "immarg",      "returned",      "swiftself",     "swifterror",
+    "swiftasync",     "nofree",     "nest",       "range",          "initializes", "nofpclass",     "dead_on_unwind", "writable",
+    "noext",          "allocalign", "allocptr",   "dead_on_return",
+};
+
+/// Attribute words that take a parenthesized argument.
+const PAREN_WORDS = [_]S{ "dereferenceable", "dereferenceable_or_null", "captures", "byval", "byref", "sret", "inalloca", "preallocated", "elementtype", "range", "initializes", "nofpclass" };
+
+/// Debug-info node kinds the front end knows; another is outside the subset.
+const DI_NODES = [_]S{
+    "DIFile",                 "DICompileUnit",            "DISubprogram",          "DILocation",           "DILexicalBlock",
+    "DILexicalBlockFile",     "DISubroutineType",         "DIBasicType",           "DIDerivedType",        "DICompositeType",
+    "DILocalVariable",        "DIGlobalVariable",         "DIGlobalVariableExpression", "DIExpression",    "DISubrange",
+    "DIEnumerator",           "DINamespace",              "DITemplateTypeParameter", "DITemplateValueParameter", "DIImportedEntity",
+    "DILabel",                "DIArgList",                "DIModule",
+};
+
+const DiKind = enum { unsigned, signed, string, boolean, md, md_or_int, tag, flags, emission, name_table, checksum };
+
+/// Debug-info field names by the kind of value LLVM expects (`flags` of `DICompileUnit` and
+/// `value` are special-cased in `checkDiField`).
+const DI_FIELDS = [_]struct { kind: DiKind, keys: []const S }{
+    .{ .kind = .unsigned, .keys = &.{ "line", "column", "scopeLine", "size", "align", "offset", "arg", "discriminator", "runtimeLang", "runtimeVersion", "dwoId", "virtualIndex", "exportSymbols", "dwarfAddressSpace", "num_extra_inhabitants" } },
+    .{ .kind = .signed, .keys = &.{"thisAdjustment"} },
+    .{ .kind = .string, .keys = &.{ "name", "linkageName", "filename", "directory", "producer", "splitDebugFilename", "sysroot", "sdk", "includePath", "configMacros", "apinotes", "identifier", "source", "checksum", "targetFuncName" } },
+    .{ .kind = .boolean, .keys = &.{ "isOptimized", "isLocal", "isDefinition", "isUnsigned", "splitDebugInlining", "debugInfoForProfiling", "rangesBaseAddress", "isDecl", "isImplicitCode", "defaulted" } },
+    .{ .kind = .md, .keys = &.{ "file", "scope", "type", "unit", "baseType", "elements", "retainedNodes", "templateParams", "declaration", "inlinedAt", "enums", "retainedTypes", "globals", "imports", "macros", "containingType", "vtableHolder", "entity", "variable", "expr", "annotations", "types", "extraData", "dataLocation", "associated", "allocated", "rank", "thrownTypes" } },
+    .{ .kind = .md_or_int, .keys = &.{ "count", "lowerBound", "upperBound", "stride" } },
+    .{ .kind = .tag, .keys = &.{ "tag", "language", "encoding", "cc", "virtuality" } },
+    .{ .kind = .flags, .keys = &.{ "flags", "spFlags" } },
+    .{ .kind = .emission, .keys = &.{"emissionKind"} },
+    .{ .kind = .name_table, .keys = &.{"nameTableKind"} },
+    .{ .kind = .checksum, .keys = &.{"checksumkind"} },
+};
+
 /// Constant-expression opcodes.
 const CONST_EXPRS = [_]S{ "getelementptr", "bitcast", "addrspacecast", "ptrtoint", "inttoptr", "trunc", "add", "sub", "mul", "xor", "shl", "extractelement", "insertelement", "shufflevector", "blockaddress", "dso_local_equivalent", "no_cfi", "ptrauth" };
 
@@ -314,6 +376,100 @@ fn isTopStart(c: *const Cur) bool {
     return false;
 }
 
+pub const FLOAT_TYPES = [_]S{ "half", "bfloat", "float", "double", "fp128", "x86_fp80", "ppc_fp128" };
+
+/// A type, as the front end checks constants against it.
+pub const Type = union(enum) {
+    int: u32,
+    /// One of `FLOAT_TYPES`.
+    float: S,
+    /// The address space.
+    ptr: u32,
+    array: Agg,
+    vector: Agg,
+    structure: Struct,
+    /// `void`, `label`, `metadata`, `token`, `x86_amx`.
+    other: S,
+
+    pub const Agg = struct { n: u64, elem: *const Type };
+    pub const Struct = struct { fields: []const Type, packed_: bool = false };
+
+    pub fn eql(x: Type, y: Type) bool {
+        return switch (x) {
+            .int => |w| y == .int and y.int == w,
+            .float => |k| y == .float and std.mem.eql(u8, k, y.float),
+            .ptr => |s| y == .ptr and y.ptr == s,
+            .array => |g| y == .array and g.n == y.array.n and g.elem.eql(y.array.elem.*),
+            .vector => |g| y == .vector and g.n == y.vector.n and g.elem.eql(y.vector.elem.*),
+            .structure => |s| y == .structure and s.packed_ == y.structure.packed_ and s.fields.len == y.structure.fields.len and for (s.fields, y.structure.fields) |f, g| {
+                if (!f.eql(g)) break false;
+            } else true,
+            .other => |o| y == .other and std.mem.eql(u8, o, y.other),
+        };
+    }
+};
+
+/// What a float literal token denotes for a float type: its bits (for `half`, `bfloat`,
+/// `float` and `double`; 0 for the wider types, whose bits llvmlean does not use), a NaN, a
+/// hex literal wider than its form, or a literal invalid for the type. LLVM's rule: a decimal
+/// literal or `0x` plus up to 16 hex digits (IEEE double bits) is valid if it converts to the
+/// type exactly; `0xH`, `0xR`, `0xK`, `0xL`, `0xM` name `half`, `bfloat`, `x86_fp80`, `fp128`
+/// and `ppc_fp128`. This is the one literal rule; the parser and the translator use it.
+pub const FloatLit = union(enum) { bits: u64, nan, wide, invalid };
+
+pub fn floatLiteral(t: Tok, kind: S) FloatLit {
+    const w = t.text;
+    if (w.len > 2 and w[0] == '0' and w[1] == 'x' and !std.ascii.isHex(w[2])) {
+        const named: S = switch (w[2]) {
+            'K' => "x86_fp80",
+            'L' => "fp128",
+            'M' => "ppc_fp128",
+            'H' => "half",
+            'R' => "bfloat",
+            else => return .invalid,
+        };
+        if (!std.mem.eql(u8, kind, named)) return .invalid;
+        const digits = w[3..];
+        if (w[2] != 'H' and w[2] != 'R') return if (digits.len > 32) .wide else .{ .bits = 0 };
+        if (digits.len > 4) return .wide;
+        const b = std.fmt.parseInt(u16, digits, 16) catch return .invalid;
+        const nan = if (w[2] == 'H') (b & 0x7C00 == 0x7C00 and b & 0x3FF != 0) else (b & 0x7F80 == 0x7F80 and b & 0x7F != 0);
+        return if (nan) .nan else .{ .bits = b };
+    }
+    const d: f64 = if (std.mem.startsWith(u8, w, "0x")) blk: {
+        if (w.len - 2 > 16) return .wide;
+        break :blk @bitCast(std.fmt.parseInt(u64, w[2..], 16) catch return .invalid);
+    } else std.fmt.parseFloat(f64, w) catch return .invalid;
+    if (std.math.isNan(d)) return .nan;
+    if (std.mem.eql(u8, kind, "double")) return .{ .bits = @bitCast(d) };
+    if (std.mem.eql(u8, kind, "float") or std.mem.eql(u8, kind, "bfloat")) {
+        const f: f32 = @floatCast(d);
+        if (@as(f64, f) != d) return .invalid;
+        const fb: u32 = @bitCast(f);
+        if (std.mem.eql(u8, kind, "float")) return .{ .bits = fb };
+        return if (fb & 0xFFFF != 0) .invalid else .{ .bits = fb >> 16 };
+    }
+    if (std.mem.eql(u8, kind, "half")) {
+        const h: f16 = @floatCast(d);
+        if (@as(f64, h) != d) return .invalid;
+        return .{ .bits = @as(u16, @bitCast(h)) };
+    }
+    // fp128, x86_fp80, ppc_fp128 hold every double exactly.
+    return .{ .bits = 0 };
+}
+
+/// The largest alignment LLVM accepts (`Value::MaximumAlignment`, 2^32).
+pub const MAX_ALIGN: u64 = 1 << 32;
+
+/// The value of an `align N` operand: a power of two up to `MAX_ALIGN`, or null. This is the one
+/// alignment rule; the parser (globals) and the translator (loads, stores, parameters) use it.
+pub fn alignValue(t: Tok) ?u64 {
+    if (t.kind != .int or t.text[0] == '-') return null;
+    const v = std.fmt.parseInt(u64, t.text, 10) catch return null;
+    if (v == 0 or v > MAX_ALIGN or !std.math.isPowerOfTwo(v)) return null;
+    return v;
+}
+
 /// A word that LLVM's lexer reads as a type: `iN` (decimal N, 1 to 2^23) or a type keyword.
 fn isTypeWord(w: S) bool {
     if (w.len > 1 and w[0] == 'i') {
@@ -324,8 +480,24 @@ fn isTypeWord(w: S) bool {
     return inList(w, &.{ "void", "half", "bfloat", "float", "double", "fp128", "x86_fp80", "ppc_fp128", "ptr", "label", "metadata", "token", "x86_amx" });
 }
 
-/// Opcodes that start an instruction without a result.
-const VOID_OPCODES = [_]S{ "store", "br", "ret", "call", "tail", "musttail", "notail", "unreachable", "switch", "indirectbr", "invoke", "resume", "fence", "callbr" };
+/// Every LLVM instruction opcode, plus the `tail` markers that come before `call`.
+const OPCODES = [_]S{
+    "ret",           "br",             "switch",        "indirectbr",  "invoke",      "resume",      "unreachable", "cleanupret",
+    "catchret",      "catchswitch",    "callbr",        "fneg",        "add",         "fadd",        "sub",         "fsub",
+    "mul",           "fmul",           "udiv",          "sdiv",        "fdiv",        "urem",        "srem",        "frem",
+    "shl",           "lshr",           "ashr",          "and",         "or",          "xor",         "extractelement",
+    "insertelement", "shufflevector",  "extractvalue",  "insertvalue", "alloca",      "load",        "store",       "fence",
+    "cmpxchg",       "atomicrmw",      "getelementptr", "trunc",       "zext",        "sext",        "fptrunc",     "fpext",
+    "fptoui",        "fptosi",         "uitofp",        "sitofp",      "ptrtoint",    "inttoptr",    "bitcast",     "addrspacecast",
+    "icmp",          "fcmp",           "phi",           "select",      "call",        "va_arg",      "landingpad",  "catchpad",
+    "cleanuppad",    "freeze",         "tail",          "musttail",    "notail",
+};
+
+/// Instructions that never produce a value (a `call` produces one unless it returns `void`).
+const NO_VALUE = [_]S{ "store", "fence", "ret", "br", "switch", "indirectbr", "resume", "unreachable", "cleanupret", "catchret" };
+
+/// Terminators.
+pub const TERMINATORS = [_]S{ "br", "ret", "unreachable", "switch", "indirectbr", "invoke", "resume", "callbr", "cleanupret", "catchret", "catchswitch" };
 
 const Parser = struct {
     a: Allocator,
@@ -337,6 +509,9 @@ const Parser = struct {
     /// String-keyed attributes of each group, to apply "last value wins" on merge.
     attr_lists: std.AutoHashMapUnmanaged(u32, std.ArrayList(Attr)) = .empty,
     named_lists: std.StringHashMapUnmanaged(std.ArrayList(Tok)) = .empty,
+    /// `@name` constants in global initializers, with the address space their type states;
+    /// checked once every global is known.
+    global_refs: std.ArrayList(struct { Tok, u32 }) = .empty,
 
     fn reject(self: *Parser, err: Error, at: ?Tok, reason: S) Error {
         if (self.fail.reason.len == 0) {
@@ -375,8 +550,8 @@ const Parser = struct {
                 self.c.expectPunct('=') catch return self.syntax("expected '='");
                 const v = try self.stringValue();
                 if (which.is(.word, "datalayout")) {
-                    if (self.m.datalayout != null) return self.reject(error.Redefinition, which, "two target datalayout lines");
-                    self.m.datalayout = v;
+                    if (self.m.layout != null) return self.reject(error.Redefinition, which, "two target datalayout lines");
+                    self.m.layout = try self.parseDataLayout(v, self.c.toks[self.c.i - 1]);
                 } else if (which.is(.word, "triple")) {
                     if (self.m.triple != null) return self.reject(error.Redefinition, which, "two target triple lines");
                     self.m.triple = v;
@@ -417,11 +592,12 @@ const Parser = struct {
         const constant = self.c.eatWord("constant");
         if (!constant) self.c.expectWord("global") catch return self.syntax("expected 'global' or 'constant'");
         const ty_start = self.c.i;
-        try self.parseType();
+        const gty = try self.parseType();
+        if (gty == .other) return self.reject(error.Syntax, self.c.toks[ty_start], "global variable of a type without values");
         const ty = self.c.toks[ty_start..self.c.i];
         // LLVM reads an initializer exactly when the linkage is not a declaration linkage.
         const init_start = self.c.i;
-        if (!declaration) try self.parseConstant();
+        if (!declaration) try self.parseConstant(gty);
         const init = self.c.toks[init_start..self.c.i];
         var alignment: ?u64 = null;
         var extra: std.ArrayList(Tok) = .empty;
@@ -430,7 +606,8 @@ const Parser = struct {
             if (t.is(.word, "align")) {
                 self.c.i += 1;
                 if (alignment != null) return self.reject(error.Syntax, t, "align given twice");
-                alignment = self.c.uint() catch return self.syntax("expected an alignment");
+                const n = self.c.next() catch return self.syntax("expected an alignment");
+                alignment = alignValue(n) orelse return self.reject(error.Syntax, n, "alignment must be a power of two up to 2^32");
             } else if (t.is(.word, "section") or t.is(.word, "partition")) {
                 self.c.i += 1;
                 _ = try self.stringValue();
@@ -457,6 +634,136 @@ const Parser = struct {
         });
     }
 
+    /// `toks` is a type with attribute or calling-convention words before it (a return type) or
+    /// after it (a parameter). A word not in `words` is outside the subset.
+    fn checkTyped(self: *Parser, toks: []const Tok, words: []const S, before: bool) Error!void {
+        const saved = self.c;
+        defer self.c = saved;
+        self.c = .{ .toks = toks };
+        if (before) try self.attributeWords(words);
+        _ = try self.parseType();
+        if (!before) try self.attributeWords(words);
+        if (self.c.peek()) |t| return self.reject(error.Syntax, t, "unexpected token after a type");
+    }
+
+    /// Attribute words: `w`, `w(...)` for `PAREN_WORDS`, `align N`, `cc N`.
+    fn attributeWords(self: *Parser, words: []const S) Error!void {
+        while (self.c.peek()) |t| {
+            if (t.kind != .word or isTypeWord(t.text)) return;
+            if (!inList(t.text, words)) return self.reject(error.Unsupported, t, "attribute or calling convention");
+            self.c.i += 1;
+            if (inList(t.text, &PAREN_WORDS)) {
+                self.c.expectPunct('(') catch return self.syntax("expected '('");
+                _ = self.c.until(struct {
+                    fn f(_: Tok) bool {
+                        return false;
+                    }
+                }.f) catch return self.syntax("unbalanced attribute argument");
+                self.c.expectPunct(')') catch return self.syntax("expected ')'");
+            } else if (t.is(.word, "align") or t.is(.word, "cc")) {
+                const n = self.c.next() catch return self.syntax("expected an integer");
+                if (t.is(.word, "align")) {
+                    _ = alignValue(n) orelse return self.reject(error.Syntax, n, "alignment must be a power of two up to 2^32");
+                } else if (n.kind != .int or n.text[0] == '-') return self.reject(error.Syntax, n, "expected an integer");
+            }
+        }
+    }
+
+    /// LLVM's datalayout grammar: specs separated by `-`; numbers are decimal digits only.
+    fn parseDataLayout(self: *Parser, s: S, at: Tok) Error!DataLayout {
+        var dl: DataLayout = .{};
+        var ints: std.ArrayList([2]u32) = .empty;
+        var floats: std.ArrayList([2]u32) = .empty;
+        var vecs: std.ArrayList([2]u32) = .empty;
+        var ptrs: std.ArrayList([3]u32) = .empty;
+        if (s.len == 0) return dl;
+        var specs = std.mem.splitScalar(u8, s, '-');
+        while (specs.next()) |spec| {
+            if (spec.len == 0) return self.reject(error.Syntax, at, "target datalayout: empty specification");
+            var parts = std.mem.splitScalar(u8, spec[1..], ':');
+            const head = parts.next().?;
+            switch (spec[0]) {
+                'e', 'E' => {
+                    if (spec.len != 1) return self.reject(error.Syntax, at, "target datalayout: malformed endianness");
+                    dl.big_endian = spec[0] == 'E';
+                },
+                'm' => if (spec.len != 3 or spec[1] != ':' or std.mem.indexOfScalar(u8, "elowxma", spec[2]) == null)
+                    return self.reject(error.Syntax, at, "target datalayout: malformed mangling"),
+                'i', 'f', 'v' => {
+                    const size = try self.dlNumber(head, at, 1, 1 << 24);
+                    const abi = try self.dlAlign(parts.next(), at, false);
+                    if (parts.next()) |pref| if (try self.dlAlign(pref, at, false) < abi) return self.reject(error.Syntax, at, "target datalayout: preferred alignment below the ABI alignment");
+                    if (parts.next() != null) return self.reject(error.Syntax, at, "target datalayout: too many fields");
+                    if (spec[0] == 'i' and size == 8 and abi != 8) return self.reject(error.Syntax, at, "target datalayout: i8 must be 8-bit aligned");
+                    const list = switch (spec[0]) {
+                        'i' => &ints,
+                        'f' => &floats,
+                        else => &vecs,
+                    };
+                    try list.append(self.a, .{ size, abi / 8 });
+                },
+                'a' => {
+                    // An aggregate size, if given, must be zero.
+                    if (head.len != 0) _ = try self.dlNumber(head, at, 0, 1);
+                    const abi = try self.dlAlign(parts.next(), at, true);
+                    if (parts.next()) |pref| if (try self.dlAlign(pref, at, false) < abi) return self.reject(error.Syntax, at, "target datalayout: preferred alignment below the ABI alignment");
+                    if (parts.next() != null) return self.reject(error.Syntax, at, "target datalayout: too many fields");
+                },
+                'p' => {
+                    const space = if (head.len == 0) 0 else try self.dlNumber(head, at, 0, 1 << 24);
+                    const size = try self.dlNumber(parts.next() orelse "", at, 1, 1 << 24);
+                    if (size % 8 != 0) return self.reject(error.Syntax, at, "target datalayout: pointer size must be whole bytes");
+                    const abi = try self.dlAlign(parts.next(), at, false);
+                    if (parts.next()) |pref| if (try self.dlAlign(pref, at, false) < abi) return self.reject(error.Syntax, at, "target datalayout: preferred alignment below the ABI alignment");
+                    if (parts.next()) |idx| if (try self.dlNumber(idx, at, 1, 1 << 24) > size) return self.reject(error.Syntax, at, "target datalayout: index size above the pointer size");
+                    if (parts.next() != null) return self.reject(error.Syntax, at, "target datalayout: too many fields");
+                    try ptrs.append(self.a, .{ space, size / 8, abi / 8 });
+                },
+                'n' => if (std.mem.startsWith(u8, spec, "ni:")) {
+                    var as_it = std.mem.splitScalar(u8, spec[3..], ':');
+                    while (as_it.next()) |n| _ = try self.dlNumber(n, at, 1, 1 << 24);
+                    if (dl.other == null) dl.other = spec;
+                } else {
+                    _ = try self.dlNumber(head, at, 1, 1 << 24);
+                    while (parts.next()) |n| _ = try self.dlNumber(n, at, 1, 1 << 24);
+                },
+                // Stack alignment; LLVM 22 rejects zero.
+                'S' => _ = try self.dlAlign(spec[1..], at, false),
+                'F' => {
+                    if (spec.len < 2 or (spec[1] != 'i' and spec[1] != 'n')) return self.reject(error.Syntax, at, "target datalayout: malformed function pointer alignment");
+                    _ = try self.dlAlign(spec[2..], at, false);
+                },
+                'A', 'P', 'G' => {
+                    _ = try self.dlNumber(spec[1..], at, 0, 1 << 24);
+                    if (dl.other == null) dl.other = spec;
+                },
+                else => return self.reject(error.Syntax, at, "target datalayout: unknown specifier"),
+            }
+        }
+        dl.ints = ints.items;
+        dl.floats = floats.items;
+        dl.vecs = vecs.items;
+        dl.ptrs = ptrs.items;
+        return dl;
+    }
+
+    /// A datalayout number: decimal digits only, in `[min, max)`.
+    fn dlNumber(self: *Parser, str: S, at: Tok, min: u32, max: u32) Error!u32 {
+        if (str.len == 0) return self.reject(error.Syntax, at, "target datalayout: missing number");
+        for (str) |ch| if (!std.ascii.isDigit(ch)) return self.reject(error.Syntax, at, "target datalayout: malformed number");
+        const v = std.fmt.parseInt(u32, str, 10) catch return self.reject(error.Syntax, at, "target datalayout: number out of range");
+        if (v < min or v >= max) return self.reject(error.Syntax, at, "target datalayout: number out of range");
+        return v;
+    }
+
+    /// A datalayout alignment in bits: a power of two times 8 (zero only where allowed).
+    fn dlAlign(self: *Parser, field: ?S, at: Tok, allow_zero: bool) Error!u32 {
+        const v = try self.dlNumber(field orelse "", at, 0, 1 << 24);
+        if (v == 0 and allow_zero) return 0;
+        if (v == 0 or v % 8 != 0 or !std.math.isPowerOfTwo(v)) return self.reject(error.Syntax, at, "target datalayout: alignment must be a power of two bytes");
+        return v;
+    }
+
     /// `( N )`.
     fn parenUint(self: *Parser) Error!u32 {
         self.c.expectPunct('(') catch return self.syntax("expected '('");
@@ -467,31 +774,42 @@ const Parser = struct {
 
     /// A type: a type word (`ptr` with an optional address space), `[N x T]`, `<N x T>`,
     /// `<vscale x N x T>`, `{ T, ... }` or `<{ T, ... }>`. Named types are outside the subset.
-    fn parseType(self: *Parser) Error!void {
+    fn parseType(self: *Parser) Error!Type {
         const t = self.c.next() catch return self.syntax("expected a type");
         switch (t.kind) {
             .word => {
                 if (!isTypeWord(t.text)) return self.reject(error.Syntax, t, "expected a type");
-                if (t.is(.word, "ptr") and self.c.eatWord("addrspace")) _ = try self.parenUint();
+                if (t.text[0] == 'i' and t.text.len > 1 and std.ascii.isDigit(t.text[1])) return .{ .int = std.fmt.parseInt(u32, t.text[1..], 10) catch unreachable };
+                if (t.is(.word, "ptr")) return .{ .ptr = if (self.c.eatWord("addrspace")) try self.parenUint() else 0 };
+                if (inList(t.text, &FLOAT_TYPES)) return .{ .float = t.text };
+                return .{ .other = t.text };
             },
             .local => return self.reject(error.Unsupported, t, "named type"),
             .punct => switch (t.text[0]) {
                 '[', '<' => {
                     if (t.text[0] == '<' and self.c.isPunct('{')) {
-                        try self.parseType();
+                        var inner = try self.parseType();
                         self.c.expectPunct('>') catch return self.syntax("expected '>'");
-                        return;
+                        inner.structure.packed_ = true;
+                        return inner;
                     }
                     if (t.text[0] == '<' and self.c.eatWord("vscale")) self.c.expectWord("x") catch return self.syntax("expected 'x'");
-                    _ = self.c.uint() catch return self.syntax("expected an element count");
+                    const n = self.c.uint() catch return self.syntax("expected an element count");
                     self.c.expectWord("x") catch return self.syntax("expected 'x'");
-                    try self.parseType();
+                    const elem = try self.a.create(Type);
+                    elem.* = try self.parseType();
                     self.c.expectPunct(if (t.text[0] == '[') ']' else '>') catch return self.syntax("unclosed aggregate type");
+                    const agg: Type.Agg = .{ .n = n, .elem = elem };
+                    return if (t.text[0] == '[') .{ .array = agg } else .{ .vector = agg };
                 },
-                '{' => if (!self.c.eatPunct('}')) while (true) {
-                    try self.parseType();
-                    if (self.c.eatPunct('}')) break;
-                    self.c.expectPunct(',') catch return self.syntax("expected ',' or '}'");
+                '{' => {
+                    var fields: std.ArrayList(Type) = .empty;
+                    if (!self.c.eatPunct('}')) while (true) {
+                        try fields.append(self.a, try self.parseType());
+                        if (self.c.eatPunct('}')) break;
+                        self.c.expectPunct(',') catch return self.syntax("expected ',' or '}'");
+                    };
+                    return .{ .structure = .{ .fields = fields.items } };
                 },
                 else => return self.reject(error.Syntax, t, "expected a type"),
             },
@@ -499,52 +817,90 @@ const Parser = struct {
         }
     }
 
-    /// A constant: a literal, a global, `zeroinitializer`/`undef`/`poison`/`null`/`true`/
-    /// `false`/`none`, `c"..."`, an aggregate of typed constants, or a constant expression
-    /// `OP flags* (...)` whose operands are kept as a balanced group.
-    fn parseConstant(self: *Parser) Error!void {
+    /// A constant of type `ty`: a literal of that type, a global, `zeroinitializer`/`undef`/
+    /// `poison`, `null` (pointers), `true`/`false` (`i1`), `c"..."` (`[N x i8]`), `splat`, or an
+    /// aggregate of typed constants matching `ty`. Constant expressions are outside the subset.
+    fn parseConstant(self: *Parser, ty: Type) Error!void {
         const t = self.c.next() catch return self.syntax("expected a constant");
         switch (t.kind) {
-            .int, .float, .global => {},
+            .int => if (ty != .int) return self.reject(error.Syntax, t, "integer constant for a non-integer type"),
+            .float => {
+                if (ty != .float) return self.reject(error.Syntax, t, "float constant for a non-float type");
+                if (floatLiteral(t, ty.float) == .invalid) return self.reject(error.Syntax, t, "float constant invalid for its type");
+            },
+            .global => {
+                if (ty != .ptr) return self.reject(error.Syntax, t, "global reference of a non-pointer type");
+                try self.global_refs.append(self.a, .{ t, ty.ptr });
+            },
             .word => {
-                if (inList(t.text, &.{ "zeroinitializer", "undef", "poison", "null", "true", "false", "none" })) return;
-                if (t.is(.word, "c") and self.c.peek() != null and self.c.peek().?.kind == .string and self.c.peek().?.col == t.col + 1 and self.c.peek().?.line == t.line) {
-                    self.c.i += 1;
+                if (inList(t.text, &.{ "zeroinitializer", "undef", "poison" })) return;
+                if (t.is(.word, "true") or t.is(.word, "false")) {
+                    if (!(ty == .int and ty.int == 1)) return self.reject(error.Syntax, t, "boolean constant of a non-i1 type");
                     return;
                 }
-                if (!inList(t.text, &CONST_EXPRS)) return self.reject(error.Syntax, t, "expected a constant");
-                while (self.c.peek()) |w| {
-                    if (w.kind != .word) break;
-                    self.c.i += 1;
+                if (t.is(.word, "null")) {
+                    if (ty != .ptr) return self.reject(error.Syntax, t, "null of a non-pointer type");
+                    return;
                 }
-                self.c.expectPunct('(') catch return self.syntax("expected '('");
-                _ = self.c.until(struct {
-                    fn f(_: Tok) bool {
-                        return false;
-                    }
-                }.f) catch return self.syntax("unbalanced constant expression");
-                self.c.expectPunct(')') catch return self.syntax("expected ')'");
+                if (t.is(.word, "c")) {
+                    const s = self.c.peek() orelse return self.reject(error.Syntax, t, "expected a constant");
+                    if (s.kind != .string or s.line != t.line or s.col != t.col + 1) return self.reject(error.Syntax, t, "expected a constant");
+                    self.c.i += 1;
+                    const bytes = lex.unescape(self.a, s.text) catch return self.reject(error.BadToken, s, "bad string");
+                    if (!(ty == .array and ty.array.elem.* == .int and ty.array.elem.int == 8 and ty.array.n == bytes.len)) return self.reject(error.Syntax, s, "string constant of another type");
+                    return;
+                }
+                if (t.is(.word, "splat")) {
+                    if (ty != .vector) return self.reject(error.Syntax, t, "splat of a non-vector type");
+                    self.c.expectPunct('(') catch return self.syntax("expected '('");
+                    try self.typedConstant(ty.vector.elem.*);
+                    self.c.expectPunct(')') catch return self.syntax("expected ')'");
+                    return;
+                }
+                // LLVM type-checks constant expressions; llvmlean does not parse them.
+                if (inList(t.text, &CONST_EXPRS)) return self.reject(error.Unsupported, t, "constant expression");
+                return self.reject(error.Syntax, t, "expected a constant");
             },
             .punct => {
-                var close: u8 = switch (t.text[0]) {
-                    '[' => ']',
-                    '{' => '}',
-                    '<' => '>',
-                    else => return self.reject(error.Syntax, t, "expected a constant"),
-                };
-                // `<{ ... }>`: a packed struct.
+                // `[...]` (array), `<...>` (vector), `{...}` or `<{...}>` (struct).
                 const packed_struct = t.text[0] == '<' and self.c.eatPunct('{');
-                if (packed_struct) close = '}';
+                var close: u8 = '}';
+                var elem: ?Type = null;
+                var fields: []const Type = &.{};
+                var want_n: u64 = 0;
+                if (t.text[0] == '[' and ty == .array) {
+                    close = ']';
+                    elem = ty.array.elem.*;
+                    want_n = ty.array.n;
+                } else if (t.text[0] == '<' and !packed_struct and ty == .vector) {
+                    close = '>';
+                    elem = ty.vector.elem.*;
+                    want_n = ty.vector.n;
+                } else if ((t.text[0] == '{' or packed_struct) and ty == .structure and ty.structure.packed_ == packed_struct) {
+                    fields = ty.structure.fields;
+                    want_n = fields.len;
+                } else return self.reject(error.Syntax, t, "aggregate constant of another type");
+                var n: u64 = 0;
                 if (!self.c.eatPunct(close)) while (true) {
-                    try self.parseType();
-                    try self.parseConstant();
+                    const want = elem orelse (if (n < fields.len) fields[n] else return self.syntax("too many struct fields"));
+                    try self.typedConstant(want);
+                    n += 1;
                     if (self.c.eatPunct(close)) break;
                     self.c.expectPunct(',') catch return self.syntax("expected ',' in an aggregate constant");
                 };
                 if (packed_struct) self.c.expectPunct('>') catch return self.syntax("expected '>'");
+                if (n != want_n) return self.reject(error.Syntax, t, "aggregate constant with the wrong number of elements");
             },
             else => return self.reject(error.Syntax, t, "expected a constant"),
         }
+    }
+
+    /// `T c` where `T` must be `want`.
+    fn typedConstant(self: *Parser, want: Type) Error!void {
+        const at = self.c.peek();
+        const got = try self.parseType();
+        if (!got.eql(want)) return self.reject(error.Syntax, at, "element of another type");
+        try self.parseConstant(got);
     }
 
     fn parseAttrGroup(self: *Parser) Error!void {
@@ -648,34 +1004,119 @@ const Parser = struct {
             return .{ .distinct = distinct, .elems = elems.items };
         }
         if (t.kind == .meta and t.text.len > 1 and std.ascii.isUpper(t.text[1])) {
-            // `!DIName(key: value, ...)`; a repeated key is an error.
+            const di = t.text[1..];
+            if (!inList(di, &DI_NODES)) return self.reject(error.Unsupported, t, "debug-info node kind");
             self.c.i += 1;
             self.c.expectPunct('(') catch return self.syntax("expected '('");
+            if (inList(di, &.{ "DIExpression", "DIArgList" })) {
+                // Positional operands: `DW_OP_*` words, integers and metadata.
+                if (!self.c.eatPunct(')')) while (true) {
+                    const v = self.c.next() catch return self.syntax("unterminated debug-info node");
+                    const ok = (v.kind == .word and std.mem.startsWith(u8, v.text, "DW_")) or (v.kind == .int) or (v.kind == .meta and std.ascii.isDigit(v.text[1]));
+                    if (!ok) return self.reject(error.Unsupported, v, "debug-info expression operand");
+                    if (self.c.eatPunct(')')) break;
+                    self.c.expectPunct(',') catch return self.syntax("expected ','");
+                };
+                return .{ .distinct = distinct, .di = di };
+            }
+            // `!DIName(key: value, ...)`; a repeated key is an error.
             var fields: std.ArrayList(MdField) = .empty;
             if (!self.c.eatPunct(')')) while (true) {
                 const k = self.c.expectKind(.label) catch return self.syntax("expected a field name");
                 for (fields.items) |f| if (std.mem.eql(u8, f.key, k.text)) return self.reject(error.Redefinition, k, "repeated debug-info field");
                 const v = self.c.until(isCommaOrClose) catch return self.syntax("unbalanced debug-info field");
                 if (v.len == 0) return self.reject(error.Syntax, k, "empty debug-info field");
-                for (v) |x| if (x.kind == .label) return self.reject(error.Syntax, x, "expected ',' between debug-info fields");
+                try self.checkDiField(di, k, v);
                 try fields.append(self.a, .{ .key = k.text, .value = v });
                 if (self.c.eatPunct(')')) break;
                 self.c.expectPunct(',') catch return self.syntax("expected ','");
             };
-            return .{ .distinct = distinct, .di = t.text[1..], .fields = fields.items };
+            const required: []const S = if (std.mem.eql(u8, di, "DILocation"))
+                &.{"scope"}
+            else if (std.mem.eql(u8, di, "DIFile"))
+                &.{ "filename", "directory" }
+            else if (std.mem.eql(u8, di, "DICompileUnit"))
+                &.{ "language", "file" }
+            else
+                &.{};
+            for (required) |r| {
+                for (fields.items) |f| {
+                    if (std.mem.eql(u8, f.key, r)) break;
+                } else return self.reject(error.Syntax, t, "missing a required debug-info field");
+            }
+            return .{ .distinct = distinct, .di = di, .fields = fields.items };
         }
         return self.reject(error.Unsupported, t, "metadata node form");
     }
 
-    /// Metadata attachments `!kind !N` after a function header.
+    /// A debug-info field value of the kind LLVM expects for the field. An unknown field is
+    /// outside the subset.
+    fn checkDiField(self: *Parser, di: S, k: Tok, v: []const Tok) Error!void {
+        const key = k.text;
+        const kind: DiKind = if (std.mem.eql(u8, key, "flags") and std.mem.eql(u8, di, "DICompileUnit"))
+            .string
+        else if (std.mem.eql(u8, key, "value") and std.mem.eql(u8, di, "DIEnumerator"))
+            .signed
+        else for (DI_FIELDS) |f| {
+            if (inList(key, f.keys)) break f.kind;
+        } else return self.reject(error.Unsupported, k, "debug-info field");
+        const one = v.len == 1;
+        const x = v[0];
+        const ok = switch (kind) {
+            .unsigned => one and x.kind == .int and x.text[0] != '-',
+            .signed => one and x.kind == .int,
+            .string => one and x.kind == .string,
+            .boolean => one and (x.is(.word, "true") or x.is(.word, "false")),
+            .md, .md_or_int => (one and (x.is(.word, "null") or (x.kind == .meta and std.ascii.isDigit(x.text[1])))) or
+                ((x.kind == .exclaim or (x.kind == .meta and !std.ascii.isDigit(x.text[1]))) and v.len > 1) or
+                (kind == .md_or_int and one and x.kind == .int),
+            .tag => one and ((x.kind == .word and std.mem.startsWith(u8, x.text, "DW_")) or (x.kind == .int and x.text[0] != '-')),
+            .flags => blk: {
+                // `A | B | ...` of flag words or unsigned integers.
+                for (v, 0..) |y, i| {
+                    const good = if (i % 2 == 0)
+                        (y.kind == .word and (std.mem.startsWith(u8, y.text, "DIFlag") or std.mem.startsWith(u8, y.text, "DISPFlag"))) or (y.kind == .int and y.text[0] != '-')
+                    else
+                        y.is(.punct, "|");
+                    if (!good) break :blk false;
+                }
+                break :blk v.len % 2 == 1;
+            },
+            .emission => one and (x.is(.word, "NoDebug") or x.is(.word, "FullDebug") or x.is(.word, "LineTablesOnly") or x.is(.word, "DebugDirectivesOnly")),
+            .name_table => one and (x.is(.word, "Default") or x.is(.word, "GNU") or x.is(.word, "None") or x.is(.word, "Apple")),
+            .checksum => one and (x.is(.word, "CSK_MD5") or x.is(.word, "CSK_SHA1") or x.is(.word, "CSK_SHA256")),
+        };
+        if (!ok) return self.reject(error.Syntax, x, "debug-info field value of the wrong kind");
+        // An inline node is parsed like any other.
+        if ((kind == .md or kind == .md_or_int) and v.len > 1) {
+            const saved = self.c;
+            self.c = .{ .toks = v };
+            _ = try self.parseMdNode(false);
+            if (self.c.peek()) |extra| return self.reject(error.Syntax, extra, "unexpected token after a metadata node");
+            self.c = saved;
+        }
+    }
+
+    /// Metadata attachments `!kind NODE` after a function header.
     fn parseAttachments(self: *Parser, out: *std.ArrayList(Attach)) Error!void {
         while (self.c.peek()) |t| {
             if (t.kind != .meta or std.ascii.isDigit(t.text[1])) break;
             self.c.i += 1;
-            const n = self.c.next() catch return self.syntax("expected a metadata node");
-            if (n.kind != .meta or !std.ascii.isDigit(n.text[1])) return self.reject(error.Syntax, n, "attachment must be !N");
-            try out.append(self.a, .{ .kind = t.text, .node = n });
+            try out.append(self.a, .{ .kind = t.text, .node = try self.attachmentNode() });
         }
+    }
+
+    /// The node of an attachment: `!N`, or an inline node (`!{...}`, `!DIName(...)`), whose
+    /// first token stands for it.
+    fn attachmentNode(self: *Parser) Error!Tok {
+        const n = self.c.peek() orelse return self.syntax("expected a metadata node");
+        if (n.kind == .meta and std.ascii.isDigit(n.text[1])) {
+            self.c.i += 1;
+            return n;
+        }
+        if (n.kind != .exclaim and !(n.kind == .meta and std.ascii.isUpper(n.text[1]))) return self.reject(error.Syntax, n, "expected a metadata node");
+        _ = try self.parseMdNode(false);
+        return n;
     }
 
     fn parseFunction(self: *Parser) Error!void {
@@ -697,6 +1138,7 @@ const Parser = struct {
         }
         const ret = self.c.toks[ret_start..self.c.i];
         if (ret.len == 0) return self.syntax("expected a return type");
+        try self.checkTyped(ret, &RET_WORDS, true);
         const name = self.c.expectKind(.global) catch return self.syntax("expected the function name");
         self.c.expectPunct('(') catch return self.syntax("expected '('");
         var params: std.ArrayList(Param) = .empty;
@@ -722,6 +1164,7 @@ const Parser = struct {
                 p.ty = piece[0 .. piece.len - 1];
             } else if (defined) return self.reject(error.Unsupported, piece[0], "unnamed parameter in a definition");
             for (p.ty) |t| if (t.kind == .local) return self.reject(error.Syntax, t, "expected ',' between parameters");
+            try self.checkTyped(p.ty, &PARAM_WORDS, false);
             try params.append(self.a, p);
             if (self.c.eatPunct(')')) break;
             self.c.expectPunct(',') catch return self.syntax("expected ','");
@@ -773,16 +1216,37 @@ const Parser = struct {
         try self.functions.append(self.a, f);
     }
 
-    /// True for a token that starts a new instruction, a block label, or ends the body.
-    fn startsStatement(c: *const Cur) bool {
-        const t = c.peek() orelse return true;
+    /// True when the token at `i`, at bracket depth 0 inside an instruction, starts the next
+    /// statement: a label, the closing `}`, `%x =`, or an opcode. An opcode word inside an
+    /// instruction is a constant expression (its flags, then `(`) or the operation of
+    /// `atomicrmw`, and does not start a statement.
+    fn startsStatement(toks: []const Tok, i: usize) bool {
+        if (i >= toks.len) return true;
+        const t = toks[i];
         if (t.kind == .label) return true;
         if (t.kind == .punct and t.text[0] == '}') return true;
-        if (t.kind == .local) {
-            const n = c.peekAt(1) orelse return false;
-            return n.kind == .punct and n.text[0] == '=';
+        if (t.kind == .local) return i + 1 < toks.len and toks[i + 1].kind == .punct and toks[i + 1].text[0] == '=';
+        if (t.kind != .word or !inList(t.text, &OPCODES)) return false;
+        var j = i + 1;
+        while (j < toks.len and toks[j].kind == .word) j += 1;
+        if (j < toks.len and toks[j].kind == .punct and toks[j].text[0] == '(' and (inList(t.text, &CONST_EXPRS) or inList(t.text, &.{ "icmp", "fcmp", "select" }))) return false;
+        if (i > 0 and (toks[i - 1].is(.word, "atomicrmw") or (toks[i - 1].is(.word, "volatile") and i > 1 and toks[i - 2].is(.word, "atomicrmw")))) return false;
+        return true;
+    }
+
+    /// True if an instruction (its tokens from the opcode on) produces a value: anything but
+    /// `NO_VALUE` and a call whose return type, before the first `(` at depth 0, is `void`.
+    fn producesValue(toks: []const Tok) bool {
+        var i: usize = 0;
+        if (inList(toks[0].text, &.{ "tail", "musttail", "notail" })) i = 1;
+        const op = toks[i].text;
+        if (inList(op, &NO_VALUE)) return false;
+        if (!inList(op, &.{ "call", "invoke", "callbr" })) return true;
+        for (toks[i + 1 ..]) |t| {
+            if (t.kind == .punct and t.text[0] == '(') return true;
+            if (t.is(.word, "void")) return false;
         }
-        return t.kind == .word and inList(t.text, &VOID_OPCODES);
+        return true;
     }
 
     fn defineLocal(self: *Parser, f: *Function, t: Tok, what: Local, counter: *u32) Error!void {
@@ -838,23 +1302,36 @@ const Parser = struct {
                     self.c.expectPunct('=') catch return self.syntax("expected '='");
                 }
                 const first = self.c.peek() orelse return self.syntax("expected an instruction");
-                if (first.kind != .word) return self.reject(error.Syntax, first, "expected an opcode");
+                if (first.kind != .word or !inList(first.text, &OPCODES)) return self.reject(error.Syntax, first, "expected an opcode");
                 const start = self.c.i;
                 self.c.i += 1;
                 // `tail call`: the call belongs to this instruction.
                 if (inList(first.text, &.{ "tail", "musttail", "notail" }) and self.c.isWord("call")) self.c.i += 1;
-                while (!startsStatement(&self.c)) self.c.i += 1;
+                var depth: usize = 0;
+                while (self.c.peek()) |x| {
+                    if (depth == 0 and startsStatement(self.c.toks, self.c.i)) break;
+                    if (x.kind == .punct) switch (x.text[0]) {
+                        '(', '[', '{', '<' => depth += 1,
+                        ')', ']', '}', '>' => {
+                            if (depth == 0) return self.reject(error.Syntax, x, "unbalanced brackets in an instruction");
+                            depth -= 1;
+                        },
+                        else => {},
+                    };
+                    self.c.i += 1;
+                }
+                if (depth != 0) return self.reject(error.Syntax, first, "unbalanced brackets in an instruction");
                 var toks = self.c.toks[start..self.c.i];
                 // Split off trailing `, !kind !N` attachments.
                 var attach: std.ArrayList(Attach) = .empty;
                 var cut = toks.len;
                 var k: usize = 0;
-                var depth: usize = 0;
+                depth = 0;
                 while (k < toks.len) : (k += 1) {
                     const x = toks[k];
                     if (x.kind == .punct) switch (x.text[0]) {
                         '(', '[', '{', '<' => depth += 1,
-                        ')', ']', '}', '>' => depth -|= 1,
+                        ')', ']', '}', '>' => depth -= 1,
                         else => {},
                     };
                     if (depth == 0 and x.kind == .punct and x.text[0] == ',' and k + 1 < toks.len and toks[k + 1].kind == .meta and !std.ascii.isDigit(toks[k + 1].text[1])) {
@@ -863,23 +1340,30 @@ const Parser = struct {
                     }
                 }
                 if (cut < toks.len) {
-                    var j = cut;
-                    while (j < toks.len) {
-                        if (j + 2 >= toks.len or !(toks[j].kind == .punct and toks[j].text[0] == ',')) return self.reject(error.Syntax, toks[j], "metadata attachment");
-                        const kind = toks[j + 1];
-                        const n = toks[j + 2];
-                        if (kind.kind != .meta or std.ascii.isDigit(kind.text[1]) or n.kind != .meta or !std.ascii.isDigit(n.text[1])) return self.reject(error.Syntax, toks[j], "metadata attachment");
-                        try attach.append(self.a, .{ .kind = kind.text, .node = n });
-                        j += 3;
+                    // `(, !kind NODE)*` to the end of the instruction.
+                    const saved = self.c;
+                    self.c = .{ .toks = toks[cut..] };
+                    while (!self.c.atEnd()) {
+                        self.c.expectPunct(',') catch return self.syntax("metadata attachment");
+                        const kind = self.c.next() catch return self.syntax("metadata attachment");
+                        if (kind.kind != .meta or std.ascii.isDigit(kind.text[1])) return self.reject(error.Syntax, kind, "metadata attachment");
+                        try attach.append(self.a, .{ .kind = kind.text, .node = try self.attachmentNode() });
                     }
+                    self.c = saved;
                     toks = toks[0..cut];
+                }
+                // An unnamed instruction that produces a value takes the next number.
+                var implicit = false;
+                if (result == null and producesValue(toks)) {
+                    result = .{ .kind = .local, .text = try std.fmt.allocPrint(self.a, "%{d}", .{counter}), .line = first.line, .col = first.col };
+                    implicit = true;
                 }
                 if (result) |r| {
                     try self.defineLocal(f, r, .{ .value = reg }, &counter);
                     reg += 1;
                 }
-                try insts.append(self.a, .{ .result = result, .toks = toks, .attach = attach.items, .first = result orelse first, .loc = .{} });
-                terminated = inList(first.text, &.{ "br", "ret", "unreachable", "switch", "indirectbr", "invoke", "resume", "callbr" });
+                try insts.append(self.a, .{ .result = result, .implicit = implicit, .toks = toks, .attach = attach.items, .first = if (implicit) first else result orelse first, .loc = .{} });
+                terminated = inList(first.text, &TERMINATORS);
             }
             try blocks.append(self.a, .{ .label = label, .insts = insts.items });
         }
@@ -912,6 +1396,14 @@ const Parser = struct {
             },
             else => {},
         };
+        // A global's address in a constant has its address space (functions are in space 0).
+        for (self.global_refs.items) |r| {
+            const space: u32 = switch (self.m.symbols.get(try (try lex.name(self.a, r[0])).key(self.a)).?) {
+                .global => |g| self.globals.items[g].space,
+                .function => 0,
+            };
+            if (space != r[1]) return self.reject(error.Syntax, r[0], "global reference of another address space");
+        }
     }
 };
 
