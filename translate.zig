@@ -29,6 +29,8 @@ pub const Failure = struct {
     line: u32 = 0,
     text: S = "",
     reason: S = "",
+    /// Source location from the instruction's `!dbg`, if any.
+    loc: root.SourceLoc = .{},
 };
 
 const FAST_MATH_FLAGS = [_]S{ "fast", "contract", "reassoc", "afn", "arcp", "nnan", "ninf", "nsz" };
@@ -276,6 +278,10 @@ pub const Translator = struct {
             if (!lx.eatWord("global")) return self.reject(error.Unsupported, "constant global");
             const ty = try self.parseTy(&lx);
             const comma = std.mem.lastIndexOf(u8, lx.s, ", align ") orelse return self.reject(error.Unsupported, "global without align");
+            // Metal does not initialize threadgroup memory; accept only initializers that say nothing.
+            const init = std.mem.trim(u8, lx.s[lx.i..comma], " \t");
+            if (!inList(init, &.{ "", "zeroinitializer", "undef", "poison" }) and !isZeroLiteral(init))
+                return self.reject(error.Unsupported, "threadgroup global with an initializer");
             var tail: Lex = .{ .s = lx.s[comma + ", align ".len ..] };
             const al = try tail.number();
             if (!tail.atEnd()) return self.reject(error.Unsupported, "global attribute after align");
@@ -663,8 +669,11 @@ pub const Translator = struct {
         for (self.func.insts) |inst| {
             self.fail.line = lineOf(self.mod.ir, inst.start);
             self.fail.text = inst.raw;
+            self.fail.loc = inst.loc;
             if (inst.block != block) {
                 if (!closed) return self.reject(error.Malformed, "block without terminator");
+                // Branch targets are block ids; the Lean array index must be the same number.
+                if (inst.block != block + 1) return self.reject(error.Malformed, "block ids are not consecutive");
                 block = inst.block;
                 closed = false;
             }
@@ -682,6 +691,8 @@ pub const Translator = struct {
             }
         }
         if (!closed) return self.reject(error.Malformed, "block without terminator");
+        var lit = self.labels.valueIterator();
+        while (lit.next()) |id| if (id.* > block) return self.reject(error.Malformed, "label of an empty block");
         self.fail.* = .{};
 
         var globals: std.ArrayList(u8) = .empty;
@@ -713,6 +724,14 @@ pub const Translator = struct {
         return "";
     }
 };
+
+/// `0`, `0.000000e+00`, `0x0000000000000000` or `0xR0000`: a zero that the hardware would not write.
+fn isZeroLiteral(w: S) bool {
+    if (w.len == 0) return false;
+    const digits = if (std.mem.startsWith(u8, w, "0xR")) w[3..] else if (std.mem.startsWith(u8, w, "0x")) w[2..] else w;
+    for (digits) |c| if (c != '0' and c != '.' and c != 'e' and c != '+') return false;
+    return true;
+}
 
 fn leanBool(b: bool) S {
     return if (b) "true" else "false";

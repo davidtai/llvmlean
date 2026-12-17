@@ -60,6 +60,24 @@ def written (r : Except Err (List (Option FT))) : Bool :=
   | .ok out => allWritten out
   | .error _ => false
 
+/-- Path (argument indices from the root) to the first pair of differing heads, and the heads. -/
+partial def termDiff : FT → FT → Option (List Nat × Head × Head)
+  | .node h xs, .node h' ys =>
+    if h != h' || xs.length != ys.length then some ([], h, h')
+    else
+      let rec go (i : Nat) : List FT → List FT → Option (List Nat × Head × Head)
+        | x :: xs, y :: ys => match termDiff x y with
+          | some (p, a, b) => some (i :: p, a, b)
+          | none => go (i + 1) xs ys
+        | _, _ => none
+      go 0 xs ys
+
+/-- Index of the first differing output element. -/
+def diffIndex (a b : Except Err (List (Option FT))) : Option Nat :=
+  match a, b with
+  | .ok x, .ok y => (firstDiff x y).map (·.1)
+  | _, _ => none
+
 def report (a b : Except Err (List (Option FT))) : String :=
   match a, b with
   | .error e, _ => s!"first kernel failed: {repr e}"
@@ -67,12 +85,24 @@ def report (a b : Except Err (List (Option FT))) : String :=
   | .ok x, .ok y =>
     match firstDiff x y with
     | none => "equal terms at every output index"
-    | some (i, l, r) =>
-      s!"first difference at out[{i}]:\n  {(toString (repr l)).take 400}\n  {(toString (repr r)).take 400}"
+    | some (i, some (some l), some (some r)) =>
+      match termDiff l r with
+      | some (path, hl, hr) => s!"first difference at out[{i}], argument path {path}: {repr hl} vs {repr hr}"
+      | none => s!"first difference at out[{i}]"
+    | some (i, _, _) => s!"first difference at out[{i}]: an element is missing"
 
 def same (a b : Except Err (List (Option FT))) : Bool :=
   match a, b with
   | .ok x, .ok y => x == y
+  | _, _ => false
+
+/-- The first difference is at `out[i]`, under argument path `path`. -/
+def firstDiffAt (a b : Except Err (List (Option FT))) (i : Nat) (path : List Nat) : Bool :=
+  match a, b with
+  | .ok x, .ok y =>
+    match firstDiff x y with
+    | some (j, some (some l), some (some r)) => j == i && ((termDiff l r).map (·.1)) == some path
+    | _ => false
   | _, _ => false
 
 -- QS takes the single-pass path when x, out and w are 8-byte aligned, the looped path otherwise.
@@ -83,16 +113,18 @@ def same (a b : Except Err (List (Option FT))) : Bool :=
 
 -- Contraction off: the QS looped path and MLX rms_looped give equal terms; the single-pass path
 -- and rms_single_row differ (fmul operand order).
+-- The first difference of the single-pass pair is at out[0], path [1, 0, 0]: in
+-- `w * trunc(a * b)`, the first factor is `rsqrt(...)` for QS and `ext(x)` for MLX.
 #guard same (output qsRmsNormBf16 (qsLaunch 0x1002)) (output mlxRmsLoopedBf16 mlxLoopedLaunch)
-#guard !same (output qsRmsNormBf16 (qsLaunch 0x1000)) (output mlxRmsSingleRowBf16 mlxSingleLaunch)
+#guard firstDiffAt (output qsRmsNormBf16 (qsLaunch 0x1000)) (output mlxRmsSingleRowBf16 mlxSingleLaunch) 0 [1, 0, 0]
 #eval report (output qsRmsNormBf16 (qsLaunch 0x1000)) (output mlxRmsSingleRowBf16 mlxSingleLaunch)
 
 -- Contraction on: llvm.fmuladd is an opaque operation, so on and off differ for each kernel.
 #guard written (output qsRmsNormBf16On (qsLaunch 0x1002))
 #guard written (output mlxRmsLoopedBf16On mlxLoopedLaunch)
-#guard !same (output qsRmsNormBf16On (qsLaunch 0x1002)) (output qsRmsNormBf16 (qsLaunch 0x1002))
-#eval report (output qsRmsNormBf16On (qsLaunch 0x1002)) (output mlxRmsLoopedBf16On mlxLoopedLaunch)
-#eval report (output qsRmsNormBf16On (qsLaunch 0x1000)) (output mlxRmsSingleRowBf16On mlxSingleLaunch)
+#guard diffIndex (output qsRmsNormBf16On (qsLaunch 0x1002)) (output qsRmsNormBf16 (qsLaunch 0x1002)) == some 0
+#guard same (output qsRmsNormBf16On (qsLaunch 0x1002)) (output mlxRmsLoopedBf16On mlxLoopedLaunch)
+#guard firstDiffAt (output qsRmsNormBf16On (qsLaunch 0x1000)) (output mlxRmsSingleRowBf16On mlxSingleLaunch) 0 [1, 0, 0]
 
 -- A read of x outside its region fails rather than reading a default value.
 #guard !written (output qsRmsNormBf16 { qsLaunch 0x1000 with

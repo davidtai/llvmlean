@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! CLI for llvmlean: whole-function LLVM IR / AIR -> Lean translation (`--lean`),
-//! standalone fast-math auditing (`--audit`) and instruction inventory (`--inventory`).
+//! CLI for llvmlean: whole-function LLVM IR / AIR -> Lean translation (`--lean`), the same
+//! translation as a pass/fail check (`--audit`), and instruction inventory (`--inventory`).
 
 const std = @import("std");
 const llvmlean = @import("root.zig");
@@ -15,46 +15,35 @@ fn read(io: std.Io, a: std.mem.Allocator, path: S) !S {
     return std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(128 * 1024 * 1024));
 }
 
-fn parseMode(raw: S) !llvmlean.Mode {
-    if (eq(raw, "precise")) return .precise;
-    if (eq(raw, "fast")) return .fast;
-    return error.InvalidMode;
+/// Translates `fn_name` from `mod`, or prints the failure and exits 1.
+fn translateOrExit(a: std.mem.Allocator, mod: *const llvmlean.Module, path: S, fn_name: S, def_name: S, w: *std.Io.Writer) void {
+    var fail: translate.Failure = .{};
+    translate.translate(a, mod, fn_name, def_name, w, &fail) catch |err| {
+        std.debug.print("llvmlean: {s}: {s} in @{s} at {s}:{d} (source {s}:{d}:{d}): {s}\n", .{
+            @errorName(err), fail.reason, fn_name, path, fail.line, fail.loc.file, fail.loc.line, fail.loc.column, fail.text,
+        });
+        std.process.exit(1);
+    };
 }
 
-fn printDiag(diag: llvmlean.Diagnostic, err: anyerror) void {
-    std.debug.print("llvmlean: {s} in @{s} at {s}:{d}:{d} (flag {s}): {s}\n", .{
-        @errorName(err),
-        diag.function,
-        diag.loc.file,
-        diag.loc.line,
-        diag.loc.column,
-        diag.flag,
-        diag.instruction,
-    });
-}
-
-fn runAudit(io: std.Io, a: std.mem.Allocator, args: []const S) !void {
-    var mode: llvmlean.Mode = .precise;
+/// `--audit [--fn NAME] <ir.ll>...`: passes only if every function (or the named one) translates.
+/// It is the translator itself, so the audit and the translation cannot disagree.
+fn runAudit(a: std.mem.Allocator, io: std.Io, args: []const S) !void {
     var fn_filter: ?S = null;
     var i: usize = 2;
-    while (i < args.len) : (i += 1) {
-        if (eq(args[i], "--mode") and i + 1 < args.len) {
-            mode = try parseMode(args[i + 1]);
-            i += 1;
-        } else if (eq(args[i], "--fn") and i + 1 < args.len) {
-            fn_filter = args[i + 1];
-            i += 1;
-        } else break;
+    if (i + 1 < args.len and eq(args[i], "--fn")) {
+        fn_filter = args[i + 1];
+        i += 2;
     }
     if (i >= args.len) return error.ExpectedIrPaths;
     for (args[i..]) |path| {
-        const ir = try read(io, a, path);
-        const mod = try llvmlean.Module.parse(a, ir);
-        var diag: llvmlean.Diagnostic = .{};
-        llvmlean.auditModuleFastMath(&mod, fn_filter, mode, &diag) catch |err| {
-            printDiag(diag, err);
-            std.process.exit(1);
-        };
+        const mod = try llvmlean.Module.parse(a, try read(io, a, path));
+        var sink = std.Io.Writer.Allocating.init(a);
+        if (fn_filter) |name| {
+            translateOrExit(a, &mod, path, name, "audit", &sink.writer);
+        } else for (mod.functions) |f| {
+            translateOrExit(a, &mod, path, f.name, "audit", &sink.writer);
+        }
     }
 }
 
@@ -77,11 +66,7 @@ fn runLean(io: std.Io, a: std.mem.Allocator, args: []const S) !void {
     const path = args[2];
     const mod = try llvmlean.Module.parse(a, try read(io, a, path));
     var out = std.Io.Writer.Allocating.init(a);
-    var fail: translate.Failure = .{};
-    translate.translate(a, &mod, args[3], args[4], &out.writer, &fail) catch |err| {
-        std.debug.print("llvmlean: {s}: {s} at {s}:{d}: {s}\n", .{ @errorName(err), fail.reason, path, fail.line, fail.text });
-        std.process.exit(1);
-    };
+    translateOrExit(a, &mod, path, args[3], args[4], &out.writer);
     var buf: [65536]u8 = undefined;
     var stream = std.Io.File.stdout().writer(io, &buf);
     try stream.interface.writeAll(out.written());
@@ -93,7 +78,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(a);
     if (args.len < 2) return error.ExpectedArguments;
     if (eq(args[1], "--audit")) {
-        try runAudit(init.io, a, args);
+        try runAudit(a, init.io, args);
     } else if (eq(args[1], "--inventory")) {
         try runInventory(init.io, a, args);
     } else if (eq(args[1], "--lean")) {

@@ -32,7 +32,7 @@ const STRICT_IR =
     \\!17 = !DILocation(line: 30, column: 5, scope: !4)
 ;
 
-test "parse module, strict fast-math audit, exact function lookup, inventory" {
+test "parse module, debug locations, inventory" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -41,13 +41,7 @@ test "parse module, strict fast-math audit, exact function lookup, inventory" {
     try testing.expectEqual(@as(usize, 1), mod.functions.len);
     try testing.expectError(error.EmptyIr, llvmlean.Module.parse(a, " \n"));
 
-    var diag: llvmlean.Diagnostic = .{};
-    try llvmlean.auditModuleFastMath(&mod, null, .precise, &diag);
-    try llvmlean.auditModuleFastMath(&mod, "norm_kernel", .precise, &diag);
-    try testing.expectError(error.FunctionNotFound, llvmlean.auditModuleFastMath(&mod, "missing", .precise, &diag));
-
-    const func = mod.findFunction("norm_kernel").?;
-    try testing.expect(mod.findFunction("norm_") == null);
+    const func = &mod.functions[0];
     try testing.expectEqualStrings("norm.hpp", func.loc.file);
     try testing.expectEqual(@as(u32, 23), func.insts[2].loc.line);
     try testing.expectEqual(@as(u32, 12), func.insts[2].loc.column);
@@ -58,7 +52,7 @@ test "parse module, strict fast-math audit, exact function lookup, inventory" {
     try testing.expect(std.mem.indexOf(u8, inv_buf.written(), "\tfmul\tfmul\t") != null);
 }
 
-test "reject all 8 instruction fast-math flags and all 5 unsafe FP function attributes" {
+test "fast-math flags and unsafe FP function attributes fail translation, with the source location" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -66,38 +60,23 @@ test "reject all 8 instruction fast-math flags and all 5 unsafe FP function attr
     const flags = [_][]const u8{ "fast", "contract", "reassoc", "afn", "arcp", "nnan", "ninf", "nsz" };
     for (flags) |fmf| {
         const ir = try std.fmt.allocPrint(a,
-            \\define float @bad_fmf(float %a, float %b) {{
+            \\define void @bad_fmf(float %a, float %b) {{
             \\  %r = fmul {s} float %a, %b, !dbg !2
-            \\  ret float %r
+            \\  ret void
             \\}}
             \\!1 = !DIFile(filename: "k.hpp", directory: "/s")
             \\!3 = distinct !DISubprogram(name: "bad_fmf", file: !1, line: 1)
             \\!2 = !DILocation(line: 9, column: 4, scope: !3)
         , .{fmf});
         const mod = try llvmlean.Module.parse(a, ir);
-        var diag: llvmlean.Diagnostic = .{};
-        try testing.expectError(error.FastMathFlagForbidden, llvmlean.auditModuleFastMath(&mod, null, .precise, &diag));
-        try testing.expectEqualStrings(fmf, diag.flag);
-        try testing.expectEqualStrings("bad_fmf", diag.function);
-        try testing.expectEqualStrings("k.hpp", diag.loc.file);
-        try testing.expectEqual(@as(u32, 9), diag.loc.line);
-        try llvmlean.auditModuleFastMath(&mod, null, .fast, null);
+        var fail: translate.Failure = .{};
+        var out = std.Io.Writer.Allocating.init(a);
+        try testing.expectError(error.FastMathFlag, translate.translate(a, &mod, "bad_fmf", "k", &out.writer, &fail));
+        try testing.expectEqualStrings(fmf, fail.reason);
+        try testing.expectEqualStrings("k.hpp", fail.loc.file);
+        try testing.expectEqual(@as(u32, 9), fail.loc.line);
+        try testing.expectEqual(@as(u32, 2), fail.line);
     }
-
-    const call_fmf_ir =
-        \\define float @bad_call(float %x) {
-        \\  %r = tail call afn float @air.rsqrt.f32(float %x), !dbg !2
-        \\  ret float %r
-        \\}
-        \\!1 = !DIFile(filename: "air.ll", directory: "/s")
-        \\!3 = distinct !DISubprogram(name: "bad_call", file: !1, line: 1)
-        \\!2 = !DILocation(line: 4, column: 2, scope: !3)
-    ;
-    const call_mod = try llvmlean.Module.parse(a, call_fmf_ir);
-    var cdiag: llvmlean.Diagnostic = .{};
-    try testing.expectError(error.FastMathFlagForbidden, llvmlean.auditModuleFastMath(&call_mod, null, .precise, &cdiag));
-    try testing.expectEqualStrings("afn", cdiag.flag);
-    try testing.expectEqual(@as(u32, 4), cdiag.loc.line);
 
     const bad_attrs = [_][]const u8{
         "\"unsafe-fp-math\"=\"true\"",
@@ -116,11 +95,6 @@ test "reject all 8 instruction fast-math flags and all 5 unsafe FP function attr
             \\!2 = distinct !DISubprogram(name: "kernel", file: !1, line: 7)
         , .{attr});
         const mod = try llvmlean.Module.parse(a, ir);
-        var diag: llvmlean.Diagnostic = .{};
-        try testing.expectError(error.UnsafeFpAttrForbidden, llvmlean.auditModuleFastMath(&mod, null, .precise, &diag));
-        try testing.expectEqualStrings(attr, diag.flag);
-        try testing.expectEqualStrings("air::kernel", diag.function);
-        // The translator refuses the same attributes.
         var fail: translate.Failure = .{};
         var out = std.Io.Writer.Allocating.init(a);
         try testing.expectError(error.Unsupported, translate.translate(a, &mod, "air::kernel", "k", &out.writer, &fail));
@@ -129,9 +103,12 @@ test "reject all 8 instruction fast-math flags and all 5 unsafe FP function attr
 
 // Translation tests. Each rule: IR in, expected Lean text out, and a mutation of the IR that must
 // change the text. Registers: %p = 0, %n = 1, %x = 2, %b = 3, %v = 4; the first result is 5.
+// The body starts on line 6.
 const PRELUDE =
     \\@tg = internal addrspace(3) global [4 x float] zeroinitializer, align 4
     \\@cst = internal addrspace(2) global i32 0, align 4
+    \\@tginit = internal addrspace(3) global float 1.000000e+00, align 4
+    \\@tgzero = internal addrspace(3) global bfloat 0xR0000, align 2
     \\define void @k(ptr addrspace(1) noundef %p, i32 noundef %n, float %x, bfloat %b, <4 x bfloat> %v) local_unnamed_addr #0 {
     \\
 ;
@@ -317,6 +294,11 @@ test "anything outside the subset fails: no default leaf, no dropped construct" 
     try expectReject(a, "  store ptr addrspace(1) null, ptr addrspace(1) %p, align 8", error.Unsupported);
     try expectReject(a, "  %r = load i32, ptr addrspace(2) @cst, align 4", error.Unsupported);
     try expectReject(a, "  %r = load i32, ptr addrspace(3) @nope, align 4", error.UnknownValue);
+    // Threadgroup memory is not initialized by the GPU: a non-zero initializer fails.
+    try expectReject(a, "  %r = load float, ptr addrspace(3) @tginit, align 4", error.Unsupported);
+    _ = try lean(a, "  %r = load bfloat, ptr addrspace(3) @tgzero, align 2");
+    // Block ids must be consecutive and every label must have instructions.
+    try expectReject(a, "  br label %b\na:\nb:", error.Malformed);
     try expectReject(a, "  %r = add i32 %n, 1\n  %r = add i32 %n, 2", error.Malformed);
 
     // Types.
@@ -387,6 +369,8 @@ test "function selection, signature and attributes" {
 
     const dup = try llvmlean.Module.parse(a, "define void @f() {\n  ret void\n}\ndefine void @f() {\n  ret void\n}\n");
     try testing.expectError(error.DuplicateFunction, translate.translate(a, &dup, "f", "k", &out.writer, &fail));
+    const empty = try llvmlean.Module.parse(a, "define void @f() {\n  ret void\nx:\n}\n");
+    try testing.expectError(error.Malformed, translate.translate(a, &empty, "f", "k", &out.writer, &fail));
 
     // The failure names the line and the instruction.
     fail = .{};
@@ -395,7 +379,7 @@ test "function selection, signature and attributes" {
     const full = try std.mem.concat(a, u8, &.{ PRELUDE, body, POSTLUDE });
     const m2 = try llvmlean.Module.parse(a, full);
     try testing.expectError(error.Unsupported, translate.translate(a, &m2, "k", "k", &out.writer, &fail));
-    try testing.expectEqual(@as(u32, 4), fail.line);
+    try testing.expectEqual(@as(u32, 6), fail.line);
     try testing.expectEqualStrings("%r = fcmp olt float %x, %x", fail.text);
     try testing.expectEqualStrings("instruction", fail.reason);
 }

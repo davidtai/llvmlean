@@ -155,6 +155,39 @@ def fmuladd : Func := { perThread with blocks := #[{ label := "%e", term := .ret
   | .ok mem => (readFloats mem 0 .f32).head? == some (some (.node (.call (.fmuladd .f32)) [x 0, x 0, x 0]))
   | .error _ => false
 
+/-- llvmlean#1 finding 5: `fpext` and `fptrunc` stay nodes; the bf16 value is never the f32 one.
+    out_bf16[0] = fptrunc(fpext(in_bf16[0]) * fpext(in_bf16[0])). -/
+def casts : Func where
+  name := "casts"
+  params := #[{ ty := .ptr 1 }, { ty := .ptr 1 }, { ty := .int 32 }]
+  globals := #[]
+  regNames := #["%0", "%1", "%2", "%3", "%4", "%5", "%6"]
+  blocks := #[{ label := "%e", term := .retVoid, insts := #[
+    (some 3, .load .bf16 (.reg 0) 2),
+    (some 4, .cast .fpext {} .bf16 .f32 (.reg 3)),
+    (some 5, .fbin .fmul .f32 (.reg 4) (.reg 4)),
+    (some 6, .cast .fptrunc {} .f32 .bf16 (.reg 5)),
+    (none, .store .bf16 (.reg 6) (.reg 1) 2)] }]
+
+def castsLaunch : Launch FT where
+  lsize := 1
+  tgid := 0
+  regions := #[floatRegion 1 0x1000 1 .bf16 (FT.input 0), floatRegion 1 0x2000 1 .bf16 (FT.input 1)]
+  args := #[.buf 0, .buf 1, .tid]
+
+#guard match runFree casts castsLaunch with
+  | .ok mem =>
+    let e : FT := .node (.ext .bf16 .f32) [FT.input 0 0]
+    (readFloats mem 1 .bf16).head? == some (some (.node (.trunc .f32 .bf16) [.node (.bin .fmul .f32) [e, e]]))
+  | .error _ => false
+
+-- Division with a poison dividend still fails on a divisor that can trap.
+def poisonDiv (y : Nat) : Func := { perThread with blocks := #[{ label := "%e", term := .retVoid, insts := #[
+  (some 2, .ibin .sdiv {} 32 (.poison (.int 32)) (.int 32 y))] }] }
+#guard isErr (runFree (poisonDiv 0) (launch 1))
+#guard isErr (runFree (poisonDiv 0xFFFFFFFF) (launch 1))
+#guard !isErr (runFree (poisonDiv 2) (launch 1))
+
 -- Poison: a branch on poison and a store of poison fail.
 def branchPoison : Func := { perThread with blocks := #[
   { label := "%e", insts := #[], term := .condbr (.poison (.int 1)) 0 0 }] }

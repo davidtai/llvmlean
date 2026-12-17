@@ -9,18 +9,27 @@ trap 'rm -rf "$work"' EXIT
 zig build-exe "$dir/extract.zig" -O Debug -femit-bin="$work/llvmlean-extract"
 x=$work/llvmlean-extract
 
-# 1. Real Clang IR passes --audit; -ffast-math IR fails it.
+# 1. --audit is the translator: it passes exactly when every function translates.
+#    Both contraction settings of the fixtures pass (llvm.fmuladd is an opaque primitive);
+#    an approximate callee or Clang -ffast-math IR fails.
+for f in "$dir"/testdata/rms/*.ll; do
+    "$x" --audit "$f"
+done
+bash "$dir/mutate.sh" "$dir/testdata/rms/qs_rms_bf16.contract-on.ll" "@llvm.fmuladd.f32" "@llvm.fma.f32" "$work/fma.ll"
+if "$x" --audit "$work/fma.ll" >"$work/fma.log" 2>&1; then
+    echo "expected --audit to reject llvm.fma" >&2
+    exit 1
+fi
+grep -Fq "UnknownCallee: @llvm.fma.f32" "$work/fma.log"
 cat > "$work/kernel.c" <<'C'
 float scale(float w, float x, float inv) { return w * (x * inv); }
 C
 bash "$dir/dump.sh" --lang c --opt 0 "$work/kernel.c" > "$work/kernel.ll"
-"$x" --audit "$work/kernel.ll"
 bash "$dir/dump.sh" --lang c --opt 1 --flag -ffast-math "$work/kernel.c" > "$work/fast.ll"
 if "$x" --audit "$work/fast.ll" >"$work/audit.log" 2>&1; then
     echo "expected --audit to reject -ffast-math IR" >&2
     exit 1
 fi
-grep -Eq "FastMathFlagForbidden|UnsafeFpAttrForbidden" "$work/audit.log"
 
 # 2. --lean on the QS RMSNorm fixture; each mutation of the IR must change the Lean term.
 qs=$dir/testdata/rms/qs_rms_bf16.contract-off.ll

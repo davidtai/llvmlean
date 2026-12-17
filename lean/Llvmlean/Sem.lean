@@ -478,6 +478,12 @@ def execInst (c : Ctx) (mem : Mem F) (th : Thread F) (d : Option Nat) (i : Inst)
       match op with
       | .udiv | .urem | .sdiv | .srem => throw "division by poison"
       | _ => next .poison
+    | .poison, .int _ y =>
+      -- A poison dividend may be any value, so a divisor that can trap is undefined behaviour.
+      match op with
+      | .udiv | .urem => if y == 0 then throw "division by zero" else next .poison
+      | .sdiv | .srem => if y == 0 || y == 2 ^ w - 1 then throw "signed division by zero or -1" else next .poison
+      | _ => next .poison
     | .poison, _ => next .poison
     | _, _ => throw "integer operation on non-integers"
   | .icmp p fl t a b =>

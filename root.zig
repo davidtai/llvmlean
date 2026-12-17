@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Generic textual LLVM IR / Apple AIR (`.ll`) module scanner, fast-math auditor and
-//! `!dbg` source-location resolver. `translate.zig` translates one function to Lean.
+//! Generic textual LLVM IR / Apple AIR (`.ll`) module scanner and `!dbg` source-location
+//! resolver. `translate.zig` translates one function to Lean; it is the only gate on what
+//! the IR may contain.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -8,25 +9,13 @@ const S = []const u8;
 
 pub const ExtractError = error{
     EmptyIr,
-    FunctionNotFound,
-    FastMathFlagForbidden,
-    UnsafeFpAttrForbidden,
     OutOfMemory,
 };
-
-pub const Mode = enum { precise, fast };
 
 pub const SourceLoc = struct {
     file: S = "<unknown>",
     line: u32 = 0,
     column: u32 = 0,
-};
-
-pub const Diagnostic = struct {
-    function: S = "",
-    instruction: S = "",
-    flag: S = "",
-    loc: SourceLoc = .{},
 };
 
 pub const Instruction = struct {
@@ -56,35 +45,8 @@ pub const Function = struct {
     stop: usize,
 };
 
-const FORBIDDEN_FMF = [_]S{ "fast", "contract", "reassoc", "afn", "arcp", "nnan", "ninf", "nsz" };
-const FORBIDDEN_FN_ATTRS = [_]S{
-    "\"unsafe-fp-math\"=\"true\"",
-    "\"approx-func-fp-math\"=\"true\"",
-    "\"no-infs-fp-math\"=\"true\"",
-    "\"no-nans-fp-math\"=\"true\"",
-    "\"no-signed-zeros-fp-math\"=\"true\"",
-};
-const FP_OPCODES = [_]S{ "fadd", "fsub", "fmul", "fdiv", "frem", "fcmp", "fneg", "select" };
-const FP_TYPES = [_]S{ " float", " bfloat", " half", " double" };
-
 fn eq(a: S, b: S) bool {
     return std.mem.eql(u8, a, b);
-}
-
-fn isIdentByte(c: u8) bool {
-    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_' or c == '.';
-}
-
-fn hasWordToken(haystack: S, word: S) bool {
-    var pos: usize = 0;
-    while (std.mem.indexOfPos(u8, haystack, pos, word)) |idx| {
-        const before_ok = idx == 0 or !isIdentByte(haystack[idx - 1]);
-        const end = idx + word.len;
-        const after_ok = end == haystack.len or !isIdentByte(haystack[end]);
-        if (before_ok and after_ok) return true;
-        pos = idx + 1;
-    }
-    return false;
 }
 
 pub fn stripCallPrefix(rhs: S) S {
@@ -314,104 +276,7 @@ pub const Module = struct {
         mod.functions = try fns.toOwnedSlice(a);
         return mod;
     }
-
-    /// Exact name match only.
-    pub fn findFunction(self: *const Module, name: S) ?*const Function {
-        for (self.functions) |*f| {
-            if (eq(f.name, name)) return f;
-        }
-        return null;
-    }
 };
-
-fn findFirstFpType(rhs: S) ?usize {
-    var best: ?usize = null;
-    for (FP_TYPES) |ty| {
-        if (std.mem.indexOf(u8, rhs, ty)) |idx| {
-            if (best == null or idx < best.?) best = idx;
-        }
-    }
-    return best;
-}
-
-pub fn auditFunctionFastMath(
-    mod: *const Module,
-    func: *const Function,
-    mode: Mode,
-    out_diag: ?*Diagnostic,
-) ExtractError!void {
-    if (mode == .fast) return;
-
-    const attr_sources = [_]S{
-        func.header,
-        if (func.attr_group.len > 0) (mod.attr_groups.get(func.attr_group) orelse "") else "",
-    };
-    for (attr_sources) |attrs| {
-        for (FORBIDDEN_FN_ATTRS) |bad| {
-            if (std.mem.indexOf(u8, attrs, bad) != null) {
-                if (out_diag) |d| {
-                    d.* = .{
-                        .function = func.name,
-                        .instruction = func.header,
-                        .flag = bad,
-                        .loc = func.loc,
-                    };
-                }
-                return ExtractError.UnsafeFpAttrForbidden;
-            }
-        }
-    }
-
-    for (func.insts) |inst| {
-        const rhs = stripCallPrefix(inst.rhs);
-        var is_fp = false;
-        for (FP_OPCODES) |op| {
-            if (eq(inst.opcode, op)) {
-                is_fp = true;
-                break;
-            }
-        }
-        const fp_ty_idx = findFirstFpType(rhs);
-        if (!is_fp and (eq(inst.opcode, "call") or eq(inst.opcode, "invoke"))) {
-            is_fp = fp_ty_idx != null;
-        }
-        if (!is_fp) continue;
-
-        var cut = fp_ty_idx orelse rhs.len;
-        if (std.mem.indexOfScalar(u8, rhs, '@')) |at_idx| {
-            if (at_idx < cut) cut = at_idx;
-        }
-        const flag_region = rhs[0..cut];
-        for (FORBIDDEN_FMF) |fmf| {
-            if (hasWordToken(flag_region, fmf)) {
-                if (out_diag) |d| {
-                    d.* = .{
-                        .function = func.name,
-                        .instruction = inst.raw,
-                        .flag = fmf,
-                        .loc = inst.loc,
-                    };
-                }
-                return ExtractError.FastMathFlagForbidden;
-            }
-        }
-    }
-}
-
-pub fn auditModuleFastMath(
-    mod: *const Module,
-    fn_filter: ?S,
-    mode: Mode,
-    out_diag: ?*Diagnostic,
-) ExtractError!void {
-    if (fn_filter) |name| {
-        const func = mod.findFunction(name) orelse return ExtractError.FunctionNotFound;
-        return auditFunctionFastMath(mod, func, mode, out_diag);
-    }
-    for (mod.functions) |*f| {
-        try auditFunctionFastMath(mod, f, mode, out_diag);
-    }
-}
 
 pub fn emitInventory(w: *std.Io.Writer, path: S, mod: *const Module) !void {
     for (mod.functions) |f| {

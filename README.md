@@ -21,10 +21,10 @@ The translation is exact or it fails. Each accepted LLVM construct prints as one
   - Apple primitives and `fmuladd` are opaque operations of the model.
   - Errors carry the thread and the `InstLoc`.
   - A run fails instead of guessing on any of these: poison stored, branched on or used as an address; an out-of-bounds or misaligned access; a read of uninitialized threadgroup memory; a data race; a barrier or simdgroup collective that is not reached uniformly.
-- **`root.zig`**: module scanner, `!dbg` locations, and the standalone fast-math auditor.
+- **`root.zig`**: module scanner and `!dbg` locations.
 - **`extract.zig`**: the CLI:
   - `--lean <ir.ll> <function> <lean-def-name>`;
-  - `--audit [--mode precise|fast] [--fn NAME] <ir.ll>...`;
+  - `--audit [--fn NAME] <ir.ll>...`: passes only if every function (or the named one) translates. It is the translator, so there is one gate on what the IR may contain;
   - `--inventory <ir.ll>...`.
 - **`dump.sh`**, **`mutate.sh`**, **`category.rb`**: IR emission, mutation fixtures, and the instruction classifier.
 - **`testdata/rms`**: RMSNorm kernels (QS `qs_rms_norm_mlx_bf16`; MLX `rms_single_row` and `rms_looped` for bf16), lowered by clang 22.1.8 through a Metal-subset shim at `-O2`. This is not AIR.
