@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-//! CLI for llvmlean: whole-function LLVM IR / AIR -> Lean translation (`--lean`), the same
-//! translation as a pass/fail check (`--audit`), and instruction inventory (`--inventory`).
+//! CLI for llvmlean: whole-function AIR -> Lean translation (`--lean`), the same translation as
+//! a pass/fail check (`--audit`), and instruction inventory (`--inventory`). `--lean` and
+//! `--audit` read only admitted inputs (`gate.zig`).
 
 const std = @import("std");
 const llvmlean = @import("root.zig");
 const module = llvmlean.module;
 const translate = llvmlean.translate;
+const gate = llvmlean.gate;
 const S = []const u8;
 
 fn eq(a: S, b: S) bool {
@@ -16,10 +18,21 @@ fn read(io: std.Io, a: std.mem.Allocator, path: S) !S {
     return std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(128 * 1024 * 1024));
 }
 
-/// Parses `path`, or prints the failure and exits 1.
-fn parseOrExit(io: std.Io, a: std.mem.Allocator, path: S) !module.Module {
+/// Reads `path` once and parses those bytes only if the admission manifest admits them, or
+/// prints the failure and exits 1.
+fn parseAdmittedOrExit(io: std.Io, a: std.mem.Allocator, path: S) !module.Module {
+    const bytes = try read(io, a, path);
+    gate.require(gate.MANIFEST, bytes) catch |err| {
+        std.debug.print("llvmlean: {s}: {s} is not an admitted input (admission/manifest.tsv)\n", .{ @errorName(err), path });
+        std.process.exit(1);
+    };
+    return parseOrExit(a, bytes, path);
+}
+
+/// Parses `bytes` (read from `path`), or prints the failure and exits 1.
+fn parseOrExit(a: std.mem.Allocator, bytes: S, path: S) !module.Module {
     var fail: module.Failure = .{};
-    return module.parse(a, try read(io, a, path), &fail) catch |err| {
+    return module.parse(a, bytes, &fail) catch |err| {
         std.debug.print("llvmlean: {s}: {s} at {s}:{d}:{d}\n", .{ @errorName(err), fail.reason, path, fail.line, fail.col });
         std.process.exit(1);
     };
@@ -36,9 +49,9 @@ fn translateOrExit(a: std.mem.Allocator, mod: *const module.Module, path: S, fn_
     };
 }
 
-/// `--audit [--fn NAME] <ir.ll>...`: passes only if every file parses, defines at least one
-/// function, and every defined function (or the named one) translates. It is the translator
-/// itself, so the audit and the translation cannot disagree.
+/// `--audit [--fn NAME] <ir.ll>...`: passes only if every file is admitted, parses, defines at
+/// least one function, and every defined function (or the named one) translates. It is the
+/// translator itself, so the audit and the translation cannot disagree.
 fn runAudit(a: std.mem.Allocator, io: std.Io, args: []const S) !void {
     var fn_filter: ?S = null;
     var i: usize = 2;
@@ -48,7 +61,7 @@ fn runAudit(a: std.mem.Allocator, io: std.Io, args: []const S) !void {
     }
     if (i >= args.len) return error.ExpectedIrPaths;
     for (args[i..]) |path| {
-        const mod = try parseOrExit(io, a, path);
+        const mod = try parseAdmittedOrExit(io, a, path);
         var defined: usize = 0;
         for (mod.functions) |f| {
             if (f.defined) defined += 1;
@@ -73,18 +86,18 @@ fn runInventory(io: std.Io, a: std.mem.Allocator, args: []const S) !void {
     var stream = std.Io.File.stdout().writer(io, &buf);
     const out = &stream.interface;
     for (args[2..]) |path| {
-        const mod = try parseOrExit(io, a, path);
+        const mod = try parseOrExit(a, try read(io, a, path), path);
         try llvmlean.emitInventory(out, path, &mod);
     }
     try out.flush();
 }
 
 /// `--lean <ir.ll> <function> <lean-def-name>`: print the whole function as a Lean `Llvmlean.Func`.
-/// `<function>` is an LLVM name without the `@` (`k`, `"k k"`).
+/// `<function>` is an LLVM name without the `@` (`k`, `"k k"`). The input must be admitted.
 fn runLean(io: std.Io, a: std.mem.Allocator, args: []const S) !void {
     if (args.len != 5) return error.ExpectedIrFunctionAndDefName;
     const path = args[2];
-    const mod = try parseOrExit(io, a, path);
+    const mod = try parseAdmittedOrExit(io, a, path);
     var out = std.Io.Writer.Allocating.init(a);
     translateOrExit(a, &mod, path, args[3], args[4], &out.writer);
     var buf: [65536]u8 = undefined;

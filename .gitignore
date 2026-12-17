@@ -1,0 +1,2 @@
+# The pinned LLVM 16.0.4 release (see admission/llvm-16.0.4.txt).
+/.llvm-cache/

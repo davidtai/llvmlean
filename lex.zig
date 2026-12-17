@@ -225,7 +225,17 @@ pub fn lex(a: Allocator, src: S, fail: *Failure) Error![]Tok {
 /// `quoted` includes the quotes.
 pub fn unescape(a: Allocator, quoted: S) Error!S {
     if (quoted.len < 2 or quoted[0] != '"' or quoted[quoted.len - 1] != '"') return error.BadToken;
-    const body = quoted[1 .. quoted.len - 1];
+    return unescapeBody(a, quoted[1 .. quoted.len - 1]);
+}
+
+/// The name a metadata name token (`!air.kernel`, `!\61ir.kernel`, `!dbg`) denotes: its bytes
+/// after `!`, unescaped as LLVM unescapes them. Two spellings of one name are one name.
+pub fn metaName(a: Allocator, t: Tok) Error!S {
+    if (t.kind != .meta or t.text.len < 2 or std.ascii.isDigit(t.text[1])) return error.BadToken;
+    return unescapeBody(a, t.text[1..]);
+}
+
+fn unescapeBody(a: Allocator, body: S) Error!S {
     var out: std.ArrayList(u8) = .empty;
     var i: usize = 0;
     while (i < body.len) {

@@ -143,9 +143,10 @@ def nearestAbove (tbl : List (Nat × Nat)) (w : Nat) : Option Nat :=
 
 namespace Layout
 
+mutual
 /-- ABI alignment in bytes, by LLVM's rules: an exact entry; for integers otherwise the next
     larger integer entry, else the largest; for vectors otherwise the size rounded up to a power
-    of two. Floats need an exact entry. -/
+    of two. Floats need an exact entry. A (non-packed) struct takes its largest field's. -/
 def align (L : Layout) : Ty → Option Nat
   | .int w => match L.ints.find? (·.1 == w) with
     | some (_, a) => some a
@@ -156,16 +157,37 @@ def align (L : Layout) : Ty → Option Nat
   | .vec n t => (Ty.size (.vec n t)).map fun bytes =>
     ((L.vecs.find? (·.1 == 8 * bytes)).map (·.2)).getD (nextPow2 bytes)
   | .arr _ t => L.align t
+  | .struct fs => L.alignList fs
 
+def alignList (L : Layout) : List Ty → Option Nat
+  | [] => some 1
+  | t :: ts => do pure (max (← L.align t) (← L.alignList ts))
+end
+
+mutual
 /-- LLVM's alloc size: the store size rounded up to the ABI alignment; arrays are `n` elements of
-    the element's alloc size. This is the stride of `getelementptr` and the size of a global. -/
+    the element's alloc size; a struct is its fields, each at its ABI alignment, padded to the
+    struct's alignment. This is the stride of `getelementptr` and the size of a global. -/
 def allocSize (L : Layout) : Ty → Option Nat
   | .arr n t => (L.allocSize t).map (n * ·)
   | .ptr s => ((L.ptrs.find? (·.1 == s)).orElse fun _ => L.ptrs.find? (·.1 == 0)).map (·.2.1)
+  | .struct fs => do pure (roundUp (← L.layoutEnd fs 0) (← L.alignList fs))
   | t => do
     let s ← t.size
     let a ← L.align t
     pure (roundUp s a)
+
+/-- End offset of fields `fs` laid out from byte `off`. -/
+def layoutEnd (L : Layout) : List Ty → Nat → Option Nat
+  | [], off => some off
+  | t :: ts, off => do L.layoutEnd ts (roundUp off (← L.align t) + (← L.allocSize t))
+end
+
+/-- Byte offset and type of field `k` of a struct with fields `fs`, laid out from `off`. -/
+def fieldOffset (L : Layout) : List Ty → Nat → Nat → Option (Nat × Ty)
+  | [], _, _ => none
+  | t :: _, 0, off => do pure (roundUp off (← L.align t), t)
+  | t :: ts, k + 1, off => do L.fieldOffset ts k (roundUp off (← L.align t) + (← L.allocSize t))
 
 /-- LLVM's default data layout, which a module's `target datalayout` overrides. -/
 def llvmDefault : Layout where
@@ -228,7 +250,7 @@ def evalIBin (op : IBin) (fl : IntFlags) (w a b : Nat) : Except String (Val F) :
   | .lshr => if b ≥ w then pure .poison else res (fl.exact && a % 2 ^ b != 0) (a / 2 ^ b)
   | .ashr => if b ≥ w then pure .poison else res (fl.exact && a % 2 ^ b != 0) (wrap w (Int.ediv sa (2 ^ b : Nat)))
   | .and => res false (a &&& b)
-  | .or => res (fl.disjoint && a &&& b != 0) (a ||| b)
+  | .or => res false (a ||| b)
   | .xor => res false (a ^^^ b)
   | .udiv => if b == 0 then throw "udiv by zero" else res (fl.exact && a % b != 0) (a / b)
   | .urem => if b == 0 then throw "urem by zero" else res false (a % b)
@@ -239,8 +261,7 @@ def evalIBin (op : IBin) (fl : IntFlags) (w a b : Nat) : Except String (Val F) :
     if b == 0 || (sb == -1 && !inSigned w (-sa)) then throw "srem by zero or overflow"
     else res false (wrap w (Int.tmod sa sb))
 
-def evalICmp (p : IPred) (fl : IntFlags) (w a b : Nat) : Val F :=
-  if fl.samesign && (decide (a < 2 ^ (w - 1)) != decide (b < 2 ^ (w - 1))) then .poison else
+def evalICmp (p : IPred) (w a b : Nat) : Val F :=
   let r : Bool := match p with
     | .eq => a == b
     | .ne => a != b
@@ -273,6 +294,8 @@ structure Region (F : Type) where
   base : Nat
   cells : Array (Cell F)
   readonly : Bool
+  /-- A `writeonly` parameter: loads fail. -/
+  writeonly : Bool := false
   /-- `ptrtoint` is refused (threadgroup memory, or a `captures(none)` parameter). -/
   noAddr : Bool
   /-- Per value start byte, in the current phase: the writing thread and the reading threads. -/
@@ -337,6 +360,7 @@ def access (mem : Mem F) (p : Val F) (size align : Nat) : Except String (Nat × 
 def load (mem : Mem F) (tid : Nat) (t : Ty) (p : Val F) (align : Nat) : Except String (Mem F × Val F) := do
   let some size := t.size | throw "load of an unsized type"
   let (r, reg, o) ← access mem p size align
+  if reg.writeonly then throw s!"load from write-only region {r}"
   let parts ← cellsOf t
   let mut reg := reg
   let mut vals : List (Val F) := []
@@ -384,7 +408,7 @@ def store (mem : Mem F) (tid : Nat) (t : Ty) (v p : Val F) (align : Nat) : Excep
 
 /-- Byte offset added by a `getelementptr`, or `none` for poison. Strides are LLVM alloc sizes
     under the module's data layout (so `<3 x float>` steps by 16, not 12). -/
-def gepOffset (L : Layout) (src : Ty) (nuw : Bool) (idx : List (Ty × Val F)) : Except String (Option Int) := do
+def gepOffset (L : Layout) (src : Ty) (idx : List (Ty × Val F)) : Except String (Option Int) := do
   let mut ty := src
   let mut total : Int := 0
   let mut first := true
@@ -395,13 +419,19 @@ def gepOffset (L : Layout) (src : Ty) (nuw : Bool) (idx : List (Ty × Val F)) : 
       | .poison => pure none
       | _ => throw "non-integer getelementptr index"
     let some i := i | return none
-    if nuw && i < 0 then return none
-    let elem ← if first then pure ty else match ty with
-      | .arr _ e | .vec _ e => pure e
-      | _ => throw "getelementptr into a non-aggregate"
-    let some s := L.allocSize elem | throw "getelementptr over a type the data layout does not size"
-    total := total + i * s
-    ty := elem
+    match first, ty with
+    | false, .struct fs =>
+      -- A struct field: its offset under the data layout.
+      let some (off, fty) := (if i < 0 then none else L.fieldOffset fs i.toNat 0) | throw "struct field index out of range"
+      total := total + off
+      ty := fty
+    | _, _ =>
+      let elem ← if first then pure ty else match ty with
+        | .arr _ e | .vec _ e => pure e
+        | _ => throw "getelementptr into a non-aggregate"
+      let some s := L.allocSize elem | throw "getelementptr over a type the data layout does not size"
+      total := total + i * s
+      ty := elem
     first := false
   pure (some total)
 
@@ -455,8 +485,9 @@ def evalOpnd (c : Ctx) (regs : Array (Option (Val F))) : Opnd → ExceptT String
   | .flt t b => do pure (.flt t (← M.lit t b))
   | .zero t => zeroOf M t
   | .poison t => pure (poisonOf t)
+  | .undef t => pure (poisonOf t)
 
-def evalCast (mem : Mem F) (loc : InstLoc) (op : CastOp) (fl : IntFlags) (src dst : Ty) (v : Val F) :
+def evalCast (mem : Mem F) (loc : InstLoc) (op : CastOp) (src dst : Ty) (v : Val F) :
     ExceptT String m (Val F) :=
   if !v.hasTy src then throw "cast operand does not have the source type" else
   match v with
@@ -465,23 +496,24 @@ def evalCast (mem : Mem F) (loc : InstLoc) (op : CastOp) (fl : IntFlags) (src ds
   match op, src, dst, v with
   | .zext, .int w1, .int w2, .int _ a =>
     if w2 ≤ w1 then throw "zext must widen"
-    else pure (if fl.nneg && a ≥ 2 ^ (w1 - 1) then .poison else .int w2 a)
+    else pure (.int w2 a)
   | .sext, .int w1, .int w2, .int _ a =>
     if w2 ≤ w1 then throw "sext must widen" else pure (.int w2 (wrap w2 (sgn w1 a)))
   | .trunc, .int w1, .int w2, .int _ a =>
     if w2 ≥ w1 then throw "trunc must narrow" else
-    let r := a % 2 ^ w2
-    pure (if (fl.nuw && a ≥ 2 ^ w2) || (fl.nsw && sgn w2 r != sgn w1 a) then .poison else .int w2 r)
+    pure (.int w2 (a % 2 ^ w2))
   | .fpext, .bf16, .f32, .flt .bf16 x => do pure (.flt .f32 (← M.ext loc .bf16 .f32 x))
   | .fptrunc, .f32, .bf16, .flt .f32 x => do pure (.flt .bf16 (← M.trunc loc .f32 .bf16 x))
   | .uitofp, .int w, d, .int _ a =>
     match d.fty with
-    | some t => if fl.nneg && a ≥ 2 ^ (w - 1) then pure .poison else do pure (.flt t (← M.ofUInt loc t w a))
+    | some t => do pure (.flt t (← M.ofUInt loc t w a))
     | none => throw "uitofp to a non-float type"
   | .sitofp, .int w, d, .int _ a =>
     match d.fty with
     | some t => do pure (.flt t (← M.ofSInt loc t w a))
     | none => throw "sitofp to a non-float type"
+  | .bitcast, .ptr s1, .ptr s2, .ptr r off =>
+    if s1 == s2 then pure (.ptr r off) else throw "bitcast across address spaces"
   | .ptrtoint, .ptr _, .int w, .ptr r off =>
     match mem[r]? with
     | some reg =>
@@ -541,9 +573,9 @@ def execInst (c : Ctx) (mem : Mem F) (th : Thread F) (d : Option Nat) (i : Inst)
       | _ => next .poison
     | .poison, _ => next .poison
     | _, _ => throw "integer operation on non-integers"
-  | .icmp p fl t a b =>
+  | .icmp p t a b =>
     match t, ← ev a, ← ev b with
-    | .int w, .int w1 x, .int w2 y => if w1 == w && w2 == w then next (evalICmp p fl w x y) else throw "icmp width mismatch"
+    | .int w, .int w1 x, .int w2 y => if w1 == w && w2 == w then next (evalICmp p w x y) else throw "icmp width mismatch"
     | _, .poison, _ | _, _, .poison => next .poison
     | _, _, _ => throw "icmp on non-integers"
   | .fbin op t a b =>
@@ -556,7 +588,7 @@ def execInst (c : Ctx) (mem : Mem F) (th : Thread F) (d : Option Nat) (i : Inst)
     | .flt t1 x => if t1 == t then next (.flt t (← M.neg loc t x)) else throw "float format mismatch"
     | .poison => next .poison
     | _ => throw "fneg of a non-float"
-  | .cast op fl src dst a => next (← evalCast M mem loc op fl src dst (← ev a))
+  | .cast op src dst a => next (← evalCast M mem loc op src dst (← ev a))
   | .select t cnd a b =>
     let x ← ev a
     let y ← ev b
@@ -573,11 +605,11 @@ def execInst (c : Ctx) (mem : Mem F) (th : Thread F) (d : Option Nat) (i : Inst)
   | .store t v p al =>
     let mem ← liftE (store mem th.tid t (← ev v) (← ev p) al)
     pure (mem, { th with pc := th.pc + 1 })
-  | .gep inb nuw src base idx =>
+  | .gep inb src base idx =>
     let idxv ← idx.mapM fun (t, o) => do pure (t, ← ev o)
     match ← ev base with
     | .ptr r off =>
-      match ← liftE (gepOffset c.f.layout src nuw idxv) with
+      match ← liftE (gepOffset c.f.layout src idxv) with
       | none => next .poison
       | some delta =>
         let off' := off + delta
@@ -608,17 +640,38 @@ def execInst (c : Ctx) (mem : Mem F) (th : Thread F) (d : Option Nat) (i : Inst)
     | .fmuladd t, [x, y, z] =>
       let xs ← liftE ([x, y, z].mapM (needFloat t))
       next (.flt t (← M.call loc p xs))
+    | .convertF32U32, [.int 32 n] => next (.flt .f32 (← M.ofUInt loc .f32 32 n))
+    | .convertF32U32, [.poison] => next .poison
+    | .lifetimeStart, [.int 64 _, .ptr r 0] | .lifetimeEnd, [.int 64 _, .ptr r 0] =>
+      -- Before start and after end the object has no value: its cells become uninitialized.
+      match mem[r]? with
+      | some reg =>
+        if reg.space != 0 then throw "lifetime marker on a non-private object"
+        else pure (mem.set! r { reg with cells := reg.cells.map fun _ => .empty }, { th with pc := th.pc + 1 })
+      | none => throw "lifetime marker on a dangling pointer"
     -- Threads meet at a barrier or collective by dynamic instance. Counting arrivals per site
     -- cannot tell a lane that skipped one loop iteration's collective (inactive there under SIMT)
     -- from one that reached it, so a site reached twice by one thread fails instead.
-    | .wgBarrier, [.int 32 _] | .simdSum _, [_] | .simdBroadcast _, [_, _] =>
+    | .wgBarrier, _ | .simdSum _, [_] | .simdBroadcast _, [_, _] =>
       let site := (th.blk, th.pc)
       if th.arrivals.contains site then throw "barrier or collective reached twice by one thread (inside a loop): not modelled"
       let th := { th with arrivals := site :: th.arrivals }
       match p, vs with
-      | .wgBarrier, [.int 32 flags] => pure (mem, { th with status := .bar flags })
+      -- The only barrier form observed in AIR: threadgroup memory flags (2), scope arguments (5, 1).
+      | .wgBarrier, [.int 32 2, .int 32 5, .int 32 1] => pure (mem, { th with status := .bar 2 })
+      | .wgBarrier, _ => throw "barrier arguments other than (2, 5, 1) are not modelled"
       | _, _ => pure (mem, { th with status := .coll d p vs })
     | _, _ => throw "primitive called with the wrong arguments"
+  | .freeze t a =>
+    let v ← ev a
+    if !v.hasTy t then throw "freeze operand does not have its type"
+    if v.hasPoison then throw "freeze of poison is not modelled"
+    next v
+  | .alloca t al =>
+    let some size := c.f.layout.allocSize t | throw "alloca of a type the data layout does not size"
+    if al == 0 then throw "alloca without alignment"
+    let reg : Region F := { Region.new 0 0 (Array.replicate size .empty) with noAddr := true }
+    pure (mem.push reg, { th.set d (.ptr mem.size 0) with pc := th.pc + 1 })
 
 def execTerm (c : Ctx) (th : Thread F) : Term → ExceptT String m (Thread F)
   | .br b => enterBlock M c th b
@@ -744,38 +797,35 @@ def runGroup (c : Ctx) (fuel : Nat) : Nat → Mem F → Array (Thread F) → Exc
 
 end
 
-/-- What a kernel parameter is bound to. -/
-inductive Arg where
-  /-- A pointer to byte 0 of launch region `r`. -/
-  | buf (r : Nat)
-  | tgid
-  | tid
-  | lsize
-  | lane
-  | sgi
-  deriving Repr
-
 structure Launch (F : Type) where
   lsize : Nat
   tgid : Nat
+  /-- The buffer bound at each `[[buffer(slot)]]`, indexed by slot. -/
   regions : Array (Region F)
-  args : Array Arg
 
-/-- Runs one threadgroup and returns the final memory: launch regions first, then globals. -/
+/-- Runs one threadgroup and returns the final memory: launch regions first, then globals.
+    Parameters are bound from `f.binds` (the `!air.kernel` metadata). -/
 def run {m : Type → Type} [Monad m] {F : Type} (M : FloatModel m F) (f : Func) (l : Launch F)
     (fuel : Nat := 1000000) (rounds : Nat := 1000) : ExceptT Err m (Mem F) := do
   let bad (msg : String) : Err := { msg }
-  if f.params.size != l.args.size then throw (bad "parameter count does not match the launch")
+  if f.params.size != f.binds.size then throw (bad "parameter count does not match the kernel metadata")
   let mut regions := l.regions
-  for (p, a) in f.params.toList.zip l.args.toList do
-    match a, p.ty with
-    | .buf r, .ptr s =>
-      let some reg := regions[r]? | throw (bad s!"unknown region {r}")
-      if reg.space != s then throw (bad s!"region {r} is not in address space {s}")
-      if let some al := p.align then if reg.base % al != 0 then throw (bad s!"region {r} breaks the align attribute")
-      if let some n := p.deref then if reg.cells.size < n then throw (bad s!"region {r} breaks the dereferenceable attribute")
-      regions := regions.set! r { reg with readonly := reg.readonly || p.readonly || s == 2, noAddr := reg.noAddr || p.nocapture }
-    | .buf _, _ => throw (bad "buffer bound to a non-pointer parameter")
+  let mut used : List Nat := []
+  for (p, b) in f.params.toList.zip f.binds.toList do
+    match b, p.ty with
+    | .buffer slot space access, .ptr s =>
+      let some reg := regions[slot]? | throw (bad s!"no buffer bound at slot {slot}")
+      if used.contains slot then throw (bad s!"two parameters bound to slot {slot}")
+      used := slot :: used
+      if space != s || reg.space != s then throw (bad s!"buffer at slot {slot} is not in address space {s}")
+      if access == .write then throw (bad s!"write-only buffer at slot {slot} is not modelled")
+      if let some al := p.align then if reg.base % al != 0 then throw (bad s!"buffer at slot {slot} breaks the align attribute")
+      if let some n := p.deref then if reg.cells.size < n then throw (bad s!"buffer at slot {slot} breaks the dereferenceable attribute")
+      regions := regions.set! slot { reg with
+        readonly := reg.readonly || p.readonly || s == 2 || access == .read,
+        writeonly := reg.writeonly || p.writeonly,
+        noAddr := reg.noAddr || p.nocapture }
+    | .buffer .., _ => throw (bad "buffer bound to a non-pointer parameter")
     | _, .int 32 => pure ()
     | _, _ => throw (bad "builtin bound to a non-i32 parameter")
   let globBase := regions.size
@@ -784,8 +834,8 @@ def run {m : Type → Type} [Monad m] {F : Type} (M : FloatModel m F) (f : Func)
     let some size := f.layout.allocSize g.ty | throw (bad "global of a type the data layout does not size")
     regions := regions.push { Region.new 3 0 (Array.replicate size .empty) with noAddr := true }
   let c : Ctx := { f, globBase }
-  let argVal (tid : Nat) : Arg → Val F
-    | .buf r => .ptr r 0
+  let argVal (tid : Nat) : Bind → Val F
+    | .buffer slot _ _ => .ptr slot 0
     | .tgid => .int 32 l.tgid
     | .tid => .int 32 tid
     | .lsize => .int 32 l.lsize
@@ -793,7 +843,7 @@ def run {m : Type → Type} [Monad m] {F : Type} (M : FloatModel m F) (f : Func)
     | .sgi => .int 32 (tid / 32)
   let nregs := f.regNames.size
   let ths := (Array.range l.lsize).map fun tid =>
-    let regs : Array (Option (Val F)) := (Array.range nregs).map fun i => (l.args[i]?).map (argVal tid)
+    let regs : Array (Option (Val F)) := (Array.range nregs).map fun i => (f.binds[i]?).map (argVal tid)
     { tid, blk := 0, pc := 0, regs, status := .run : Thread F }
   runGroup M c fuel rounds regions ths
 

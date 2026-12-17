@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The parser: tokens to a module, with one symbol table per namespace under LLVM's rules.
+//! The parser of AIR (LLVM 16's grammar): tokens to a module, with one symbol table per
+//! namespace under LLVM's rules, and the meaning table.
 //!
-//! Only this file and `lex.zig` read IR text. Functions and global variables share one module
-//! namespace; a second definition, or a `declare` plus a `define`, is an error. In a function,
-//! arguments, values and labels share one namespace, and unnamed values are numbered in order.
-//! Repeated `attributes #N` lines merge (a repeated string key takes the last value), metadata
-//! ids are defined once, and repeated named-metadata lines append. Everything else in llvmlean
-//! reads only what this file builds.
+//! Only this file and `lex.zig` read IR text. Every name compares by its unescaped bytes.
+//! Functions and global variables share one module namespace; a second definition, or a
+//! `declare` plus a `define`, is an error. In a function, arguments, values and labels share one
+//! namespace, and unnamed values are numbered in order without gaps. Repeated `attributes #N`
+//! lines merge (a repeated string key takes the last value), metadata ids are defined once,
+//! uniqued metadata nodes with equal contents are one node, and repeated named-metadata lines
+//! append. Validity is LLVM's (admission); the checks here keep the parse fail-closed. Everything
+//! else in llvmlean reads only what this file builds.
 
 const std = @import("std");
 const lex = @import("lex.zig");
@@ -131,6 +134,7 @@ pub const Attr = struct {
 
 /// A metadata attachment such as `!dbg !12`.
 pub const Attach = struct {
+    /// The unescaped kind name, without `!` (`dbg` for `!dbg` and `!\64bg`).
     kind: S,
     node: Tok,
 };
@@ -219,8 +223,11 @@ pub const GlobalVar = struct {
     prefix: []const Tok,
     /// The address space, `addrspace(N)`.
     space: u32,
+    externally_initialized: bool,
     constant: bool,
     ty: []const Tok,
+    /// The value type, parsed.
+    vtype: Type,
     /// The initializer; empty for an `external` or `extern_weak` declaration.
     init: []const Tok,
     alignment: ?u64,
@@ -235,8 +242,9 @@ pub const DataLayout = struct {
     ints: []const [2]u32 = &.{},
     floats: []const [2]u32 = &.{},
     vecs: []const [2]u32 = &.{},
-    /// `p[AS]:size:abi[:pref[:idx]]`: (address space, size in bytes, ABI alignment in bytes).
-    ptrs: []const [3]u32 = &.{},
+    /// `p[AS]:size:abi[:pref[:idx]]`: (address space, size in bytes, ABI alignment in bytes,
+    /// index size in bytes; the pointer size when not given).
+    ptrs: []const [4]u32 = &.{},
     /// The first spec that sets more than alignments, sizes or endianness (`A`, `P`, `G`, `ni`).
     other: ?S = null,
 };
@@ -246,15 +254,31 @@ pub const Symbol = union(enum) {
     global: u32,
 };
 
+/// The dialect of a module, from its `target triple`. llvmlean reads one dialect, Apple AIR
+/// (`air64*`), whose grammar is LLVM 16's. This is the one place that decides it.
+pub const Dialect = enum { air, unknown };
+
+pub fn dialectOf(triple: ?S) Dialect {
+    const t = triple orelse return .unknown;
+    return if (std.mem.startsWith(u8, t, "air64")) .air else .unknown;
+}
+
 pub const Module = struct {
     toks: []const Tok,
     layout: ?DataLayout = null,
     triple: ?S = null,
+    dialect: Dialect = .unknown,
+    /// Named types (`%T = type ...`) by name key.
+    types: std.StringHashMapUnmanaged(Type) = .empty,
     functions: []const Function = &.{},
     globals: []const GlobalVar = &.{},
     symbols: std.StringHashMapUnmanaged(Symbol) = .empty,
     attr_groups: std.AutoHashMapUnmanaged(u32, []const Attr) = .empty,
     md: std.AutoHashMapUnmanaged(u32, MdNode) = .empty,
+    /// The node each metadata id denotes after LLVM's uniquing: structurally equal uniqued nodes
+    /// are one node, named by the smallest id; a `distinct` node is only itself.
+    md_canonical: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    /// Named metadata by unescaped name (`!\61ir.kernel` is `air.kernel`).
     named_md: std.StringHashMapUnmanaged([]const Tok) = .empty,
 
     /// The function or global a `@name` token denotes.
@@ -264,16 +288,21 @@ pub const Module = struct {
 
     /// The metadata node a `!N` token denotes.
     pub fn node(self: *const Module, t: Tok) ?MdNode {
+        return self.md.get(self.nodeId(t) orelse return null);
+    }
+
+    /// The id of the node a `!N` token denotes, after uniquing (`md_canonical`).
+    pub fn nodeId(self: *const Module, t: Tok) ?u32 {
         if (t.kind != .meta) return null;
         const id = std.fmt.parseInt(u32, t.text[1..], 10) catch return null;
-        return self.md.get(id);
+        return self.md_canonical.get(id);
     }
 
     /// The source location of a `!dbg` attachment, through the parsed `DILocation` fields and
     /// its scope chain to a `DIFile`.
     pub fn location(self: *const Module, a: Allocator, attach: []const Attach) SourceLoc {
         for (attach) |at| {
-            if (!std.mem.eql(u8, at.kind, "!dbg")) continue;
+            if (!std.mem.eql(u8, at.kind, "dbg")) continue;
             const loc = self.node(at.node) orelse return .{};
             var out: SourceLoc = .{ .line = fieldInt(loc, "line"), .column = fieldInt(loc, "column") };
             var scope: ?MdNode = loc;
@@ -307,28 +336,26 @@ const LINKAGE = [_]S{
     "default",
 };
 
-/// Words that may come before `addrspace`/`global`/`constant` in a global variable.
-const GLOBAL_PREFIX = LINKAGE ++ [_]S{ "unnamed_addr", "local_unnamed_addr", "externally_initialized", "dllimport", "dllexport", "dso_preemptable" };
+/// Words that may come before `addrspace` in a global variable.
+const GLOBAL_PREFIX = LINKAGE ++ [_]S{ "unnamed_addr", "local_unnamed_addr", "dllimport", "dllexport", "dso_preemptable" };
 
-/// Return attributes and calling conventions before a function's return type.
+/// Return attributes and calling conventions before a function's return type (LLVM 16).
 const RET_WORDS = [_]S{
-    "noundef",    "zeroext",          "signext",   "inreg",   "noalias",  "nonnull",          "dereferenceable",  "dereferenceable_or_null",
-    "align",      "range",            "nofpclass", "noext",   "ccc",      "fastcc",           "coldcc",           "cc",
-    "swiftcc",    "swifttailcc",      "tailcc",    "ghccc",   "anyregcc", "preserve_mostcc",  "preserve_allcc",   "preserve_nonecc",
-    "dllimport",  "dllexport",        "spir_func", "spir_kernel",
+    "noundef",   "zeroext",    "signext",         "inreg",          "noalias",     "nonnull", "dereferenceable", "dereferenceable_or_null",
+    "align",     "ccc",        "fastcc",          "coldcc",         "cc",          "swiftcc", "swifttailcc",     "tailcc",
+    "ghccc",     "anyregcc",   "preserve_mostcc", "preserve_allcc", "dllimport",   "dllexport", "spir_func",     "spir_kernel",
 };
 
-/// Parameter attributes after a parameter's type.
+/// Parameter attributes after a parameter's type (LLVM 16).
 const PARAM_WORDS = [_]S{
-    "noundef",        "zeroext",    "signext",    "inreg",          "noalias",     "nonnull",       "readonly",      "readnone",
-    "writeonly",      "nocapture",  "captures",   "align",          "dereferenceable", "dereferenceable_or_null", "byval", "byref",
-    "sret",           "inalloca",   "preallocated", "elementtype",  "immarg",      "returned",      "swiftself",     "swifterror",
-    "swiftasync",     "nofree",     "nest",       "range",          "initializes", "nofpclass",     "dead_on_unwind", "writable",
-    "noext",          "allocalign", "allocptr",   "dead_on_return",
+    "noundef",   "zeroext",   "signext",    "inreg",        "noalias",     "nonnull",  "readonly",   "readnone",
+    "writeonly", "nocapture", "align",      "dereferenceable", "dereferenceable_or_null", "byval", "byref", "sret",
+    "inalloca",  "preallocated", "elementtype", "immarg",   "returned",    "swiftself", "swifterror", "swiftasync",
+    "nofree",    "nest",      "allocalign", "allocptr",
 };
 
 /// Attribute words that take a parenthesized argument.
-const PAREN_WORDS = [_]S{ "dereferenceable", "dereferenceable_or_null", "captures", "byval", "byref", "sret", "inalloca", "preallocated", "elementtype", "range", "initializes", "nofpclass" };
+const PAREN_WORDS = [_]S{ "dereferenceable", "dereferenceable_or_null", "byval", "byref", "sret", "inalloca", "preallocated", "elementtype" };
 
 /// Debug-info node kinds the front end knows; another is outside the subset.
 const DI_NODES = [_]S{
@@ -369,7 +396,7 @@ fn inList(w: S, list: []const S) bool {
 fn isTopStart(c: *const Cur) bool {
     const t = c.peek() orelse return true;
     if (t.kind == .word) return inList(t.text, &.{ "define", "declare", "attributes", "target", "source_filename" });
-    if (t.kind == .global or t.kind == .meta) {
+    if (t.kind == .global or t.kind == .meta or t.kind == .local) {
         const n = c.peekAt(1) orelse return false;
         return n.kind == .punct and n.text[0] == '=';
     }
@@ -383,31 +410,29 @@ pub const Type = union(enum) {
     int: u32,
     /// One of `FLOAT_TYPES`.
     float: S,
-    /// The address space.
-    ptr: u32,
     array: Agg,
     vector: Agg,
     structure: Struct,
-    /// `void`, `label`, `metadata`, `token`, `x86_amx`.
+    /// `void`, `label`, `metadata`, `token`, `x86_amx`, `opaque` (a named type's body only).
     other: S,
+    /// A typed pointer `T addrspace(N)*`.
+    typed_ptr: TypedPtr,
+    /// A function type `R (P, ...)`.
+    function: Fn,
+    /// A named type `%T`, by name key; named types are equal only to themselves.
+    named: S,
 
     pub const Agg = struct { n: u64, elem: *const Type };
     pub const Struct = struct { fields: []const Type, packed_: bool = false };
-
-    pub fn eql(x: Type, y: Type) bool {
-        return switch (x) {
-            .int => |w| y == .int and y.int == w,
-            .float => |k| y == .float and std.mem.eql(u8, k, y.float),
-            .ptr => |s| y == .ptr and y.ptr == s,
-            .array => |g| y == .array and g.n == y.array.n and g.elem.eql(y.array.elem.*),
-            .vector => |g| y == .vector and g.n == y.vector.n and g.elem.eql(y.vector.elem.*),
-            .structure => |s| y == .structure and s.packed_ == y.structure.packed_ and s.fields.len == y.structure.fields.len and for (s.fields, y.structure.fields) |f, g| {
-                if (!f.eql(g)) break false;
-            } else true,
-            .other => |o| y == .other and std.mem.eql(u8, o, y.other),
-        };
-    }
+    pub const TypedPtr = struct { space: u32, pointee: *const Type };
+    pub const Fn = struct { ret: *const Type, params: []const Type, varargs: bool };
 };
+
+/// Type identity. It has one definition: two types are the same type when their
+/// `typeKey`s are equal.
+pub fn sameType(a: Allocator, x: Type, y: Type) Allocator.Error!bool {
+    return std.mem.eql(u8, try typeKey(a, x), try typeKey(a, y));
+}
 
 /// What a float literal token denotes for a float type: its bits (for `half`, `bfloat`,
 /// `float` and `double`; 0 for the wider types, whose bits llvmlean does not use), a NaN, a
@@ -471,7 +496,7 @@ pub fn alignValue(t: Tok) ?u64 {
 }
 
 /// A word that LLVM's lexer reads as a type: `iN` (decimal N, 1 to 2^23) or a type keyword.
-fn isTypeWord(w: S) bool {
+pub fn isTypeWord(w: S) bool {
     if (w.len > 1 and w[0] == 'i') {
         for (w[1..]) |c| if (!std.ascii.isDigit(c)) return false;
         const n = std.fmt.parseInt(u32, w[1..], 10) catch return false;
@@ -499,6 +524,273 @@ const NO_VALUE = [_]S{ "store", "fence", "ret", "br", "switch", "indirectbr", "r
 /// Terminators.
 pub const TERMINATORS = [_]S{ "br", "ret", "unreachable", "switch", "indirectbr", "invoke", "resume", "callbr", "cleanupret", "catchret", "catchswitch" };
 
+// THE MEANING TABLE
+//
+// llvmlean gives a meaning only to the forms listed below, exactly as listed. A form that is not
+// listed is `Unsupported`. The table does not decide validity: LLVM 16.0.4 admits every input
+// module (`admission/manifest.tsv`). The translator reads these rows and adds no rule of its own.
+// Spellings are the ones Apple's Metal compiler prints (`readnone`, not `memory(none)`).
+
+/// How an instruction's operands and result are typed.
+pub const Rule = enum { int_binary, icmp, float_binary, float_neg, cast, select, freeze, alloca, phi, load, store, gep, extractelement, insertelement, call, br, ret, unreachable_ };
+
+/// The type relation of a cast: source and destination kinds, and for integers the width order.
+pub const CastRule = enum { none, int_ext, int_trunc, bf16_to_f32, f32_to_bf16, int_to_float, ptr_to_int, ptr_to_ptr };
+
+pub const OpRow = struct {
+    op: S,
+    rule: Rule,
+    /// The flags the opcode may carry, each at most once.
+    flags: []const S = &.{},
+    cast: CastRule = .none,
+};
+
+/// Every instruction llvmlean translates. Integer operands are `iN` up to 64 bits, float operands
+/// `bfloat` or `float`, pointers typed pointers in address spaces 0-3.
+pub const OPS = [_]OpRow{
+    .{ .op = "add", .rule = .int_binary, .flags = &.{ "nuw", "nsw" } },
+    .{ .op = "sub", .rule = .int_binary, .flags = &.{ "nuw", "nsw" } },
+    .{ .op = "mul", .rule = .int_binary, .flags = &.{ "nuw", "nsw" } },
+    .{ .op = "shl", .rule = .int_binary, .flags = &.{ "nuw", "nsw" } },
+    .{ .op = "udiv", .rule = .int_binary, .flags = &.{"exact"} },
+    .{ .op = "sdiv", .rule = .int_binary, .flags = &.{"exact"} },
+    .{ .op = "lshr", .rule = .int_binary, .flags = &.{"exact"} },
+    .{ .op = "ashr", .rule = .int_binary, .flags = &.{"exact"} },
+    .{ .op = "urem", .rule = .int_binary },
+    .{ .op = "srem", .rule = .int_binary },
+    .{ .op = "and", .rule = .int_binary },
+    .{ .op = "or", .rule = .int_binary },
+    .{ .op = "xor", .rule = .int_binary },
+    .{ .op = "icmp", .rule = .icmp },
+    .{ .op = "fadd", .rule = .float_binary },
+    .{ .op = "fsub", .rule = .float_binary },
+    .{ .op = "fmul", .rule = .float_binary },
+    .{ .op = "fdiv", .rule = .float_binary },
+    .{ .op = "fneg", .rule = .float_neg },
+    .{ .op = "zext", .rule = .cast, .cast = .int_ext },
+    .{ .op = "sext", .rule = .cast, .cast = .int_ext },
+    .{ .op = "trunc", .rule = .cast, .cast = .int_trunc },
+    .{ .op = "fpext", .rule = .cast, .cast = .bf16_to_f32 },
+    .{ .op = "fptrunc", .rule = .cast, .cast = .f32_to_bf16 },
+    .{ .op = "uitofp", .rule = .cast, .cast = .int_to_float },
+    .{ .op = "sitofp", .rule = .cast, .cast = .int_to_float },
+    .{ .op = "ptrtoint", .rule = .cast, .cast = .ptr_to_int },
+    .{ .op = "bitcast", .rule = .cast, .cast = .ptr_to_ptr },
+    .{ .op = "select", .rule = .select },
+    .{ .op = "freeze", .rule = .freeze },
+    .{ .op = "alloca", .rule = .alloca },
+    .{ .op = "phi", .rule = .phi },
+    .{ .op = "load", .rule = .load },
+    .{ .op = "store", .rule = .store },
+    .{ .op = "getelementptr", .rule = .gep, .flags = &.{"inbounds"} },
+    .{ .op = "extractelement", .rule = .extractelement },
+    .{ .op = "insertelement", .rule = .insertelement },
+    .{ .op = "call", .rule = .call },
+    .{ .op = "br", .rule = .br },
+    .{ .op = "ret", .rule = .ret },
+    .{ .op = "unreachable", .rule = .unreachable_ },
+};
+
+pub fn opRow(op: S) ?OpRow {
+    for (OPS) |r| if (std.mem.eql(u8, r.op, op)) return r;
+    return null;
+}
+
+/// Fast-math flags: no row lists one, and the translator names them in its error.
+pub const FAST_MATH_FLAGS = [_]S{ "fast", "contract", "reassoc", "afn", "arcp", "nnan", "ninf", "nsz" };
+
+/// `icmp` predicates.
+pub const ICMP_PREDICATES = [_]S{ "eq", "ne", "ugt", "uge", "ult", "ule", "sgt", "sge", "slt", "sle" };
+
+/// Instruction attachments that do not change the value of any listed instruction: `dbg`
+/// (locations), `tbaa` (every memory cell has one exact type, and a load of another type
+/// fails), `llvm.loop` (loop hints; a run that does not end fails on fuel), `alias.scope` and
+/// `noalias` (no-alias claims; buffers are disjoint by the launch precondition, and a private
+/// object cannot escape).
+pub const ATTACHMENTS = [_]S{ "dbg", "tbaa", "llvm.loop", "alias.scope", "noalias" };
+
+/// One parameter of a primitive: its type, and its exact attributes at the declaration and at
+/// a call site.
+pub const PrimParam = struct { ty: S, decl: []const S = &.{}, call: []const S = &.{} };
+
+/// A primitive callee. The translator gives a call its Lean primitive only if the module declares
+/// (does not define) `name` with no linkage, calling convention or return attribute, with
+/// exactly these parameters, `unnamed_addr` word and attribute set, and the call site has exactly
+/// this `tail` marker and attribute set. Each attribute set is the merge of every `#N` group and
+/// inline attribute, listed once each.
+pub const Primitive = struct {
+    name: S,
+    lean: S,
+    ret: S,
+    params: []const PrimParam,
+    unnamed_addr: S,
+    decl: []const S,
+    tail: bool,
+    call: []const S,
+};
+
+/// A pure operation: reads no memory, does not synchronize.
+const PURE_DECL = [_]S{ "mustprogress", "nofree", "nosync", "nounwind", "readnone", "willreturn" };
+const PURE_CALL = [_]S{ "nounwind", "readnone", "willreturn" };
+/// A threadgroup or simdgroup collective: `convergent`, and no `nosync` or memory attribute, so
+/// LLVM reads a synchronizing operation that may touch memory, which is how Lean models it.
+const COLLECTIVE_DECL = [_]S{ "convergent", "mustprogress", "nounwind", "willreturn" };
+const COLLECTIVE_CALL = [_]S{ "convergent", "nounwind", "willreturn" };
+
+pub const PRIMITIVES = [_]Primitive{
+    .{ .name = "air.rsqrt.f32", .lean = "(.rsqrt .f32)", .ret = "float", .params = &.{.{ .ty = "float" }}, .unnamed_addr = "local_unnamed_addr", .decl = &PURE_DECL, .tail = true, .call = &PURE_CALL },
+    .{ .name = "air.convert.f.f32.u.i32", .lean = ".convertF32U32", .ret = "float", .params = &.{.{ .ty = "i32" }}, .unnamed_addr = "local_unnamed_addr", .decl = &PURE_DECL, .tail = true, .call = &PURE_CALL },
+    .{ .name = "air.simd_sum.f32", .lean = "(.simdSum .f32)", .ret = "float", .params = &.{.{ .ty = "float" }}, .unnamed_addr = "local_unnamed_addr", .decl = &COLLECTIVE_DECL, .tail = true, .call = &COLLECTIVE_CALL },
+    .{ .name = "air.simd_broadcast.f32", .lean = "(.simdBroadcast .f32)", .ret = "float", .params = &.{ .{ .ty = "float" }, .{ .ty = "i16" } }, .unnamed_addr = "local_unnamed_addr", .decl = &COLLECTIVE_DECL, .tail = true, .call = &COLLECTIVE_CALL },
+    .{ .name = "air.wg.barrier", .lean = ".wgBarrier", .ret = "void", .params = &.{ .{ .ty = "i32" }, .{ .ty = "i32" }, .{ .ty = "i32" } }, .unnamed_addr = "local_unnamed_addr", .decl = &COLLECTIVE_DECL, .tail = true, .call = &COLLECTIVE_CALL },
+    // Its own opaque operation: the compiler may fuse it or not.
+    .{ .name = "llvm.fmuladd.f32", .lean = "(.fmuladd .f32)", .ret = "float", .params = &.{ .{ .ty = "float" }, .{ .ty = "float" }, .{ .ty = "float" } }, .unnamed_addr = "", .decl = &.{ "mustprogress", "nocallback", "nofree", "nosync", "nounwind", "readnone", "speculatable", "willreturn" }, .tail = true, .call = &.{} },
+    .{ .name = "llvm.lifetime.start.p0i8", .lean = ".lifetimeStart", .ret = "void", .params = &.{ .{ .ty = "i64", .decl = &.{"immarg"} }, .{ .ty = "i8*", .decl = &.{"nocapture"}, .call = &.{"nonnull"} } }, .unnamed_addr = "", .decl = &.{ "argmemonly", "mustprogress", "nocallback", "nofree", "nosync", "nounwind", "willreturn" }, .tail = false, .call = &.{"nounwind"} },
+    .{ .name = "llvm.lifetime.end.p0i8", .lean = ".lifetimeEnd", .ret = "void", .params = &.{ .{ .ty = "i64", .decl = &.{"immarg"} }, .{ .ty = "i8*", .decl = &.{"nocapture"}, .call = &.{"nonnull"} } }, .unnamed_addr = "", .decl = &.{ "argmemonly", "mustprogress", "nocallback", "nofree", "nosync", "nounwind", "willreturn" }, .tail = false, .call = &.{"nounwind"} },
+};
+
+pub fn primitive(name: Name) ?Primitive {
+    if (name.numbered) return null;
+    for (PRIMITIVES) |p| if (std.mem.eql(u8, p.name, name.bytes)) return p;
+    return null;
+}
+
+/// The translated function: no linkage, `void`, `local_unnamed_addr`, and exactly this
+/// attribute set. `convergent` and the string attributes do not change a single run;
+/// `no-builtins` only stops the optimizer from treating calls as library calls, and every
+/// translated call is a listed primitive.
+pub const KERNEL_UNNAMED_ADDR = "local_unnamed_addr";
+pub const KERNEL_ATTRS = [_]S{ "\"frame-pointer\"=\"all\"", "\"min-legal-vector-width\"=\"0\"", "\"no-builtins\"", "\"no-trapping-math\"=\"true\"", "\"stack-protector-buffer-size\"=\"8\"", "convergent", "mustprogress", "nounwind" };
+
+/// A kernel parameter's attributes, each at most once. Pointers: `align N` and
+/// `dereferenceable(N)` (N > 0), `readonly` or `writeonly`, `nocapture` go into the Lean
+/// parameter; `noundef` (launch inputs are concrete values) and `"air-buffer-no-alias"` (buffers
+/// are disjoint by the launch precondition) have no effect. Integers: `noundef` only.
+pub const KERNEL_PTR_PARAM_ATTRS = [_]S{ "align", "dereferenceable", "readonly", "writeonly", "nocapture", "noundef", "\"air-buffer-no-alias\"" };
+pub const KERNEL_INT_PARAM_ATTRS = [_]S{"noundef"};
+
+/// A threadgroup variable: `internal unnamed_addr addrspace(3) global T undef, align N` and
+/// nothing else. Threadgroup memory starts uninitialized; Lean fails on a read before a write,
+/// where LLVM reads `undef`.
+pub const THREADGROUP_GLOBAL_PREFIX = [_]S{ "internal", "unnamed_addr" };
+
+/// Module named metadata. `air.kernel` gives the binding (`AIR_BUILTINS`, `AIR_BUFFER_KEYS`).
+/// `air.compile_options` must be exactly `AIR_COMPILE_OPTIONS`: denormals flushed and fast math
+/// off in every translated module, so two terms are always read under the same float mode. The
+/// others do not reach a term: module flags state limits and ABI facts; versions, the source
+/// name and the compiler name are labels; function constants are read only through
+/// `addrspace(2)` globals, which are outside the subset. A module with any other named
+/// metadata is not translated.
+pub const NAMED_METADATA = [_]S{ "air.kernel", "air.compile_options", "llvm.module.flags", "llvm.ident", "air.version", "air.language_version", "air.source_file_name", "air.function_constants" };
+pub const AIR_COMPILE_OPTIONS = [_]S{ "air.compile.denorms_disable", "air.compile.fast_math_disable", "air.compile.framebuffer_fetch_enable" };
+
+/// `!air.kernel` argument kinds that bind a scalar `uint` builtin, and their Lean binding. The
+/// launch is one-dimensional, so the `uint` form is the only one.
+pub const AIR_BUILTINS = [_][2]S{
+    .{ "air.threadgroup_position_in_grid", ".tgid" },
+    .{ "air.thread_index_in_threadgroup", ".tid" },
+    .{ "air.thread_position_in_threadgroup", ".tid" },
+    .{ "air.threads_per_threadgroup", ".lsize" },
+    .{ "air.thread_index_in_simdgroup", ".lane" },
+    .{ "air.simdgroup_index_in_threadgroup", ".sgi" },
+};
+
+/// The keys of a builtin argument and how many values each takes; `air.arg_type_name` must be
+/// `"uint"`.
+pub const AIR_BUILTIN_KEYS = [_]struct { S, u8 }{ .{ "air.arg_type_name", 1 }, .{ "air.arg_name", 1 }, .{ "air.arg_unused", 0 } };
+
+/// A kernel entry is `!{fn, !{}, !{args...}, extra...}`; each extra field is one of these
+/// `!{!"key", value}` pairs. The launch size is an input of the run, so the limit does not
+/// change a term.
+pub const AIR_KERNEL_FIELDS = [_]S{"air.max_work_group_size"};
+
+/// The keys of an `air.buffer` argument and how many values each takes. `location_index`,
+/// `address_space` and the access mode go into the binding; the sizes and names are checked
+/// for form only: the IR's own types give the layout.
+pub const AIR_BUFFER_KEYS = [_]struct { S, u8 }{
+    .{ "air.location_index", 2 },     .{ "air.address_space", 1 }, .{ "air.read", 0 },             .{ "air.write", 0 },
+    .{ "air.read_write", 0 },         .{ "air.buffer_size", 1 },   .{ "air.arg_type_size", 1 },    .{ "air.arg_type_align_size", 1 },
+    .{ "air.arg_type_name", 1 },      .{ "air.arg_name", 1 },      .{ "air.struct_type_info", 1 },
+};
+
+/// The canonical spelling of an attribute in a set: `word`, `word(args)`, `align N` as
+/// `align`, `"key"` or `"key"="value"` (unescaped, then printed with quotes).
+fn attrSpelling(a: Allocator, at: Attr) Error!S {
+    if (at.is_string) return if (at.value) |v| std.fmt.allocPrint(a, "\"{s}\"=\"{s}\"", .{ at.key, v }) else std.fmt.allocPrint(a, "\"{s}\"", .{at.key});
+    if (at.args.len == 0) return at.key;
+    var b: std.ArrayList(u8) = .empty;
+    try b.appendSlice(a, at.key);
+    try b.append(a, '(');
+    for (at.args, 0..) |t, i| {
+        if (i > 0) try b.append(a, ' ');
+        try b.appendSlice(a, t.text);
+    }
+    try b.append(a, ')');
+    return b.items;
+}
+
+/// The attribute set of a function header or a call site: the attributes of every `#N` group
+/// in `toks` and every inline attribute, merged, with the non-attribute words (`unnamed_addr`,
+/// `local_unnamed_addr`) returned apart. An attribute given twice, in one place or two, is an
+/// error: no row lists a repeated attribute.
+pub const AttrSet = struct { attrs: []const S, words: []const S };
+
+pub fn attrSet(a: Allocator, m: *const Module, toks: []const Tok) Error!AttrSet {
+    var attrs: std.ArrayList(S) = .empty;
+    var words: std.ArrayList(S) = .empty;
+    var c: Cur = .{ .toks = toks };
+    while (c.peek()) |t| {
+        c.i += 1;
+        switch (t.kind) {
+            .attr => {
+                const id = std.fmt.parseInt(u32, t.text[1..], 10) catch return error.Syntax;
+                for (m.attr_groups.get(id) orelse return error.Undefined) |at| try attrs.append(a, try attrSpelling(a, at));
+            },
+            .word => if (inList(t.text, &.{ "unnamed_addr", "local_unnamed_addr" })) {
+                try words.append(a, t.text);
+            } else {
+                var at: Attr = .{ .key = t.text, .is_string = false };
+                if (c.eatPunct('(')) {
+                    const start = c.i;
+                    _ = c.until(struct {
+                        fn f(_: Tok) bool {
+                            return false;
+                        }
+                    }.f) catch return error.Syntax;
+                    at.args = toks[start..c.i];
+                    c.expectPunct(')') catch return error.Syntax;
+                }
+                try attrs.append(a, try attrSpelling(a, at));
+            },
+            .string => {
+                var at: Attr = .{ .key = lex.unescape(a, t.text) catch return error.BadToken, .is_string = true };
+                if (c.eatPunct('=')) {
+                    const v = c.expectKind(.string) catch return error.Syntax;
+                    at.value = lex.unescape(a, v.text) catch return error.BadToken;
+                }
+                try attrs.append(a, try attrSpelling(a, at));
+            },
+            else => return error.Unsupported,
+        }
+    }
+    std.mem.sort(S, attrs.items, {}, lessThan);
+    if (attrs.items.len > 1) for (attrs.items[1..], attrs.items[0 .. attrs.items.len - 1]) |x, y| if (std.mem.eql(u8, x, y)) return error.Unsupported;
+    return .{ .attrs = attrs.items, .words = words.items };
+}
+
+fn lessThan(_: void, x: S, y: S) bool {
+    return std.mem.lessThan(u8, x, y);
+}
+
+/// True if `got` (sorted, as `attrSet` returns it) is exactly the set `want`.
+pub fn sameSet(a: Allocator, got: []const S, want: []const S) Allocator.Error!bool {
+    if (got.len != want.len) return false;
+    const sorted = try a.dupe(S, want);
+    std.mem.sort(S, sorted, {}, lessThan);
+    for (got, sorted) |x, y| if (!std.mem.eql(u8, x, y)) return false;
+    return true;
+}
+
 const Parser = struct {
     a: Allocator,
     c: Cur,
@@ -511,7 +803,9 @@ const Parser = struct {
     named_lists: std.StringHashMapUnmanaged(std.ArrayList(Tok)) = .empty,
     /// `@name` constants in global initializers, with the address space their type states;
     /// checked once every global is known.
-    global_refs: std.ArrayList(struct { Tok, u32 }) = .empty,
+    global_refs: std.ArrayList(struct { Tok, Type }) = .empty,
+    /// Uses of named types, checked against the definitions once the module is parsed.
+    type_refs: std.ArrayList(Tok) = .empty,
 
     fn reject(self: *Parser, err: Error, at: ?Tok, reason: S) Error {
         if (self.fail.reason.len == 0) {
@@ -564,6 +858,8 @@ const Parser = struct {
                 try self.parseGlobal();
             } else if (t.kind == .meta) {
                 try self.parseMetadata();
+            } else if (t.kind == .local and self.c.peekAt(1) != null and self.c.peekAt(1).?.is(.punct, "=") and self.c.peekAt(2) != null and self.c.peekAt(2).?.is(.word, "type")) {
+                try self.parseTypeDef();
             } else return self.reject(error.Unsupported, t, "top-level entity");
         }
         var it = self.attr_lists.iterator();
@@ -572,6 +868,17 @@ const Parser = struct {
         while (nit.next()) |e| try self.m.named_md.put(self.a, e.key_ptr.*, e.value_ptr.items);
         self.m.functions = self.functions.items;
         self.m.globals = self.globals.items;
+    }
+
+    /// `%T = type BODY` with BODY a type or `opaque`; named types have their own namespace.
+    fn parseTypeDef(self: *Parser) Error!void {
+        const name = self.c.next() catch unreachable;
+        self.c.i += 2;
+        const key = try (lex.name(self.a, name) catch return self.reject(error.BadToken, name, "bad name")).key(self.a);
+        if (self.m.types.contains(key)) return self.reject(error.Redefinition, name, "named type defined twice");
+        const body: Type = if (self.c.eatWord("opaque")) .{ .other = "opaque" } else try self.parseType();
+        if (!isTopStart(&self.c)) return self.syntax("unexpected token after a type definition");
+        try self.m.types.put(self.a, key, body);
     }
 
     fn parseGlobal(self: *Parser) Error!void {
@@ -589,11 +896,13 @@ const Parser = struct {
         const prefix = self.c.toks[prefix_start..self.c.i];
         var space: u32 = 0;
         if (self.c.eatWord("addrspace")) space = try self.parenUint();
+        const externally_initialized = self.c.eatWord("externally_initialized");
         const constant = self.c.eatWord("constant");
         if (!constant) self.c.expectWord("global") catch return self.syntax("expected 'global' or 'constant'");
         const ty_start = self.c.i;
         const gty = try self.parseType();
-        if (gty == .other) return self.reject(error.Syntax, self.c.toks[ty_start], "global variable of a type without values");
+        const body: Type = if (gty == .named) self.m.types.get(gty.named) orelse gty else gty;
+        if (body == .other) return self.reject(error.Syntax, self.c.toks[ty_start], "global variable of a type without values");
         const ty = self.c.toks[ty_start..self.c.i];
         // LLVM reads an initializer exactly when the linkage is not a declaration linkage.
         const init_start = self.c.i;
@@ -626,8 +935,10 @@ const Parser = struct {
             .ident = lex.name(self.a, name) catch unreachable,
             .prefix = prefix,
             .space = space,
+            .externally_initialized = externally_initialized,
             .constant = constant,
             .ty = ty,
+            .vtype = gty,
             .init = init,
             .alignment = alignment,
             .extra = extra.items,
@@ -646,9 +957,16 @@ const Parser = struct {
         if (self.c.peek()) |t| return self.reject(error.Syntax, t, "unexpected token after a type");
     }
 
-    /// Attribute words: `w`, `w(...)` for `PAREN_WORDS`, `align N`, `cc N`.
+    /// Attributes: `w`, `w(...)` for `PAREN_WORDS`, `align N`, `cc N`, and string attributes
+    /// `"key"` or `"key"="value"`.
     fn attributeWords(self: *Parser, words: []const S) Error!void {
         while (self.c.peek()) |t| {
+            if (t.kind == .string) {
+                self.c.i += 1;
+                _ = lex.unescape(self.a, t.text) catch return self.reject(error.BadToken, t, "bad string");
+                if (self.c.eatPunct('=')) _ = try self.stringValue();
+                continue;
+            }
             if (t.kind != .word or isTypeWord(t.text)) return;
             if (!inList(t.text, words)) return self.reject(error.Unsupported, t, "attribute or calling convention");
             self.c.i += 1;
@@ -675,7 +993,7 @@ const Parser = struct {
         var ints: std.ArrayList([2]u32) = .empty;
         var floats: std.ArrayList([2]u32) = .empty;
         var vecs: std.ArrayList([2]u32) = .empty;
-        var ptrs: std.ArrayList([3]u32) = .empty;
+        var ptrs: std.ArrayList([4]u32) = .empty;
         if (s.len == 0) return dl;
         var specs = std.mem.splitScalar(u8, s, '-');
         while (specs.next()) |spec| {
@@ -715,9 +1033,11 @@ const Parser = struct {
                     if (size % 8 != 0) return self.reject(error.Syntax, at, "target datalayout: pointer size must be whole bytes");
                     const abi = try self.dlAlign(parts.next(), at, false);
                     if (parts.next()) |pref| if (try self.dlAlign(pref, at, false) < abi) return self.reject(error.Syntax, at, "target datalayout: preferred alignment below the ABI alignment");
-                    if (parts.next()) |idx| if (try self.dlNumber(idx, at, 1, 1 << 24) > size) return self.reject(error.Syntax, at, "target datalayout: index size above the pointer size");
+                    var idx = size;
+                    if (parts.next()) |n| idx = try self.dlNumber(n, at, 1, 1 << 24);
+                    if (idx > size) return self.reject(error.Syntax, at, "target datalayout: index size above the pointer size");
                     if (parts.next() != null) return self.reject(error.Syntax, at, "target datalayout: too many fields");
-                    try ptrs.append(self.a, .{ space, size / 8, abi / 8 });
+                    try ptrs.append(self.a, .{ space, size / 8, abi / 8, idx / 8 });
                 },
                 'n' => if (std.mem.startsWith(u8, spec, "ni:")) {
                     var as_it = std.mem.splitScalar(u8, spec[3..], ':');
@@ -772,19 +1092,69 @@ const Parser = struct {
         return std.math.cast(u32, n) orelse self.syntax("number too large");
     }
 
-    /// A type: a type word (`ptr` with an optional address space), `[N x T]`, `<N x T>`,
-    /// `<vscale x N x T>`, `{ T, ... }` or `<{ T, ... }>`. Named types are outside the subset.
+    /// A type, then typed-pointer suffixes `[addrspace(N)] *`. The opaque `ptr` (LLVM 16 reads it
+    /// too) is outside the subset: AIR spells every pointer as a typed pointer.
     fn parseType(self: *Parser) Error!Type {
+        var ty = try self.parseBaseType();
+        while (true) {
+            var space: u32 = 0;
+            const at = self.c.peek() orelse break;
+            if (at.is(.punct, "(")) {
+                // A function type `R (P, ...)`.
+                self.c.i += 1;
+                var params: std.ArrayList(Type) = .empty;
+                var varargs = false;
+                if (!self.c.eatPunct(')')) while (true) {
+                    if (self.c.peek()) |e| if (e.kind == .ellipsis) {
+                        self.c.i += 1;
+                        varargs = true;
+                        self.c.expectPunct(')') catch return self.syntax("expected ')' after '...'");
+                        break;
+                    };
+                    try params.append(self.a, try self.parseType());
+                    if (self.c.eatPunct(')')) break;
+                    self.c.expectPunct(',') catch return self.syntax("expected ',' or ')' in a function type");
+                };
+                const ret = try self.a.create(Type);
+                ret.* = ty;
+                ty = .{ .function = .{ .ret = ret, .params = params.items, .varargs = varargs } };
+                continue;
+            }
+            if (at.is(.word, "addrspace") and self.c.peekAt(1) != null and self.c.peekAt(1).?.is(.punct, "(")) {
+                const save = self.c.i;
+                self.c.i += 1;
+                space = try self.parenUint();
+                if (!self.c.isPunct('*')) {
+                    self.c.i = save;
+                    break;
+                }
+            } else if (!at.is(.punct, "*")) break;
+            self.c.i += 1;
+            const pointee = try self.a.create(Type);
+            pointee.* = ty;
+            ty = .{ .typed_ptr = .{ .space = space, .pointee = pointee } };
+        }
+        return ty;
+    }
+
+    /// A type without pointer suffixes: a type word (`ptr` with an optional address space),
+    /// `[N x T]`, `<N x T>`, `<vscale x N x T>`, `{ T, ... }`, `<{ T, ... }>` or a named type `%T`.
+    fn parseBaseType(self: *Parser) Error!Type {
         const t = self.c.next() catch return self.syntax("expected a type");
         switch (t.kind) {
             .word => {
                 if (!isTypeWord(t.text)) return self.reject(error.Syntax, t, "expected a type");
                 if (t.text[0] == 'i' and t.text.len > 1 and std.ascii.isDigit(t.text[1])) return .{ .int = std.fmt.parseInt(u32, t.text[1..], 10) catch unreachable };
-                if (t.is(.word, "ptr")) return .{ .ptr = if (self.c.eatWord("addrspace")) try self.parenUint() else 0 };
+                if (t.is(.word, "ptr")) return self.reject(error.Unsupported, t, "opaque pointer");
                 if (inList(t.text, &FLOAT_TYPES)) return .{ .float = t.text };
                 return .{ .other = t.text };
             },
-            .local => return self.reject(error.Unsupported, t, "named type"),
+            .local => {
+                // A named type, possibly defined later; checked once the module is parsed.
+                const key = try (lex.name(self.a, t) catch return self.reject(error.BadToken, t, "bad name")).key(self.a);
+                try self.type_refs.append(self.a, t);
+                return .{ .named = key };
+            },
             .punct => switch (t.text[0]) {
                 '[', '<' => {
                     if (t.text[0] == '<' and self.c.isPunct('{')) {
@@ -818,10 +1188,12 @@ const Parser = struct {
     }
 
     /// A constant of type `ty`: a literal of that type, a global, `zeroinitializer`/`undef`/
-    /// `poison`, `null` (pointers), `true`/`false` (`i1`), `c"..."` (`[N x i8]`), `splat`, or an
-    /// aggregate of typed constants matching `ty`. Constant expressions are outside the subset.
-    fn parseConstant(self: *Parser, ty: Type) Error!void {
+    /// `poison`, `null` (pointers), `true`/`false` (`i1`), `c"..."` (`[N x i8]`), or an aggregate
+    /// of typed constants matching `ty`. Constant expressions are outside the subset.
+    fn parseConstant(self: *Parser, declared: Type) Error!void {
         const t = self.c.next() catch return self.syntax("expected a constant");
+        // A named type's constants are those of its body (defined earlier in the module).
+        const ty: Type = if (declared == .named) self.m.types.get(declared.named) orelse return self.reject(error.Unsupported, t, "constant of a named type defined later") else declared;
         switch (t.kind) {
             .int => if (ty != .int) return self.reject(error.Syntax, t, "integer constant for a non-integer type"),
             .float => {
@@ -829,8 +1201,8 @@ const Parser = struct {
                 if (floatLiteral(t, ty.float) == .invalid) return self.reject(error.Syntax, t, "float constant invalid for its type");
             },
             .global => {
-                if (ty != .ptr) return self.reject(error.Syntax, t, "global reference of a non-pointer type");
-                try self.global_refs.append(self.a, .{ t, ty.ptr });
+                if (ty != .typed_ptr) return self.reject(error.Syntax, t, "global reference of a non-pointer type");
+                try self.global_refs.append(self.a, .{ t, ty });
             },
             .word => {
                 if (inList(t.text, &.{ "zeroinitializer", "undef", "poison" })) return;
@@ -839,7 +1211,7 @@ const Parser = struct {
                     return;
                 }
                 if (t.is(.word, "null")) {
-                    if (ty != .ptr) return self.reject(error.Syntax, t, "null of a non-pointer type");
+                    if (ty != .typed_ptr) return self.reject(error.Syntax, t, "null of a non-pointer type");
                     return;
                 }
                 if (t.is(.word, "c")) {
@@ -848,13 +1220,6 @@ const Parser = struct {
                     self.c.i += 1;
                     const bytes = lex.unescape(self.a, s.text) catch return self.reject(error.BadToken, s, "bad string");
                     if (!(ty == .array and ty.array.elem.* == .int and ty.array.elem.int == 8 and ty.array.n == bytes.len)) return self.reject(error.Syntax, s, "string constant of another type");
-                    return;
-                }
-                if (t.is(.word, "splat")) {
-                    if (ty != .vector) return self.reject(error.Syntax, t, "splat of a non-vector type");
-                    self.c.expectPunct('(') catch return self.syntax("expected '('");
-                    try self.typedConstant(ty.vector.elem.*);
-                    self.c.expectPunct(')') catch return self.syntax("expected ')'");
                     return;
                 }
                 // LLVM type-checks constant expressions; llvmlean does not parse them.
@@ -899,7 +1264,7 @@ const Parser = struct {
     fn typedConstant(self: *Parser, want: Type) Error!void {
         const at = self.c.peek();
         const got = try self.parseType();
-        if (!got.eql(want)) return self.reject(error.Syntax, at, "element of another type");
+        if (!try sameType(self.a, got, want)) return self.reject(error.Syntax, at, "element of another type");
         try self.parseConstant(got);
     }
 
@@ -959,11 +1324,12 @@ const Parser = struct {
             try self.m.md.put(self.a, id, n);
             return;
         }
-        // Named metadata: `!name = !{!1, !2}`; repeated lines append.
+        // Named metadata: `!name = !{!1, !2}`, keyed by the unescaped name; repeated lines append.
+        const key = lex.metaName(self.a, name) catch return self.reject(error.BadToken, name, "bad metadata name");
         if (self.c.peek() == null or self.c.peek().?.kind != .exclaim) return self.syntax("expected !{");
         self.c.i += 1;
         self.c.expectPunct('{') catch return self.syntax("expected !{");
-        const gop = try self.named_lists.getOrPut(self.a, label);
+        const gop = try self.named_lists.getOrPut(self.a, key);
         if (!gop.found_existing) gop.value_ptr.* = .empty;
         if (!self.c.eatPunct('}')) while (true) {
             const r = self.c.next() catch return self.syntax("unterminated named metadata");
@@ -1102,8 +1468,13 @@ const Parser = struct {
         while (self.c.peek()) |t| {
             if (t.kind != .meta or std.ascii.isDigit(t.text[1])) break;
             self.c.i += 1;
-            try out.append(self.a, .{ .kind = t.text, .node = try self.attachmentNode() });
+            try out.append(self.a, .{ .kind = try self.kindName(t), .node = try self.attachmentNode() });
         }
+    }
+
+    /// The unescaped kind name of an attachment token (`!\64bg` is `dbg`).
+    fn kindName(self: *Parser, t: Tok) Error!S {
+        return lex.metaName(self.a, t) catch self.reject(error.BadToken, t, "bad metadata kind name");
     }
 
     /// The node of an attachment: `!N`, or an inline node (`!{...}`, `!DIName(...)`), whose
@@ -1163,7 +1534,7 @@ const Parser = struct {
                 p.name = piece[piece.len - 1];
                 p.ty = piece[0 .. piece.len - 1];
             } else if (defined) return self.reject(error.Unsupported, piece[0], "unnamed parameter in a definition");
-            for (p.ty) |t| if (t.kind == .local) return self.reject(error.Syntax, t, "expected ',' between parameters");
+            // The type, then attributes; a stray name after them is a syntax error.
             try self.checkTyped(p.ty, &PARAM_WORDS, false);
             try params.append(self.a, p);
             if (self.c.eatPunct(')')) break;
@@ -1252,9 +1623,9 @@ const Parser = struct {
     fn defineLocal(self: *Parser, f: *Function, t: Tok, what: Local, counter: *u32) Error!void {
         const n = lex.name(self.a, t) catch return self.reject(error.BadToken, t, "bad name");
         if (n.numbered) {
-            // Numbers increase in definition order; LLVM 22 (the oracle) allows gaps.
+            // Numbers follow definition order without gaps (LLVM 16).
             const v = std.fmt.parseInt(u32, n.bytes, 10) catch return self.reject(error.Syntax, t, "bad number");
-            if (v < counter.*) return self.reject(error.Syntax, t, "unnamed value numbered out of order");
+            if (v != counter.*) return self.reject(error.Syntax, t, "unnamed value numbered out of order");
             counter.* = std.math.add(u32, v, 1) catch return self.reject(error.Syntax, t, "bad number");
         }
         const key = try n.key(self.a);
@@ -1347,7 +1718,7 @@ const Parser = struct {
                         self.c.expectPunct(',') catch return self.syntax("metadata attachment");
                         const kind = self.c.next() catch return self.syntax("metadata attachment");
                         if (kind.kind != .meta or std.ascii.isDigit(kind.text[1])) return self.reject(error.Syntax, kind, "metadata attachment");
-                        try attach.append(self.a, .{ .kind = kind.text, .node = try self.attachmentNode() });
+                        try attach.append(self.a, .{ .kind = try self.kindName(kind), .node = try self.attachmentNode() });
                     }
                     self.c = saved;
                     toks = toks[0..cut];
@@ -1369,12 +1740,6 @@ const Parser = struct {
         }
         f.blocks = blocks.items;
         f.nregs = reg;
-        // Every local name used in the body is defined in it (forward references included).
-        for (f.blocks) |b| for (b.insts) |inst| for (inst.toks) |t| {
-            if (t.kind != .local) continue;
-            const key = try (lex.name(self.a, t) catch return self.reject(error.BadToken, t, "bad name")).key(self.a);
-            if (!f.locals.contains(key)) return self.reject(error.Undefined, t, "use of an undefined local name");
-        };
     }
 
     /// Every `@name`, `!N` and `#N` reference resolves to a definition in the module. An undefined
@@ -1396,16 +1761,143 @@ const Parser = struct {
             },
             else => {},
         };
-        // A global's address in a constant has its address space (functions are in space 0).
+        // A global's address in a constant has its address space (functions are in space 0) and,
+        // as a typed pointer, its value type.
         for (self.global_refs.items) |r| {
-            const space: u32 = switch (self.m.symbols.get(try (try lex.name(self.a, r[0])).key(self.a)).?) {
-                .global => |g| self.globals.items[g].space,
-                .function => 0,
-            };
-            if (space != r[1]) return self.reject(error.Syntax, r[0], "global reference of another address space");
+            const p = r[1].typed_ptr;
+            switch (self.m.symbols.get(try (try lex.name(self.a, r[0])).key(self.a)).?) {
+                .global => |g| {
+                    if (self.globals.items[g].space != p.space) return self.reject(error.Syntax, r[0], "global reference of another address space");
+                    if (!try sameType(self.a, p.pointee.*, self.globals.items[g].vtype)) return self.reject(error.Syntax, r[0], "global reference of another pointee type");
+                },
+                .function => if (p.space != 0 or p.pointee.* != .function) return self.reject(error.Syntax, r[0], "function reference of another type"),
+            }
+        }
+        // Every `%name` in a body is a local of its function (forward references included) or,
+        // in a type position, a named type.
+        for (self.functions.items) |*f| for (f.blocks) |b| for (b.insts) |inst| for (inst.toks) |t| {
+            if (t.kind != .local) continue;
+            const key = try (lex.name(self.a, t) catch return self.reject(error.BadToken, t, "bad name")).key(self.a);
+            if (!f.locals.contains(key) and !self.m.types.contains(key)) return self.reject(error.Undefined, t, "use of an undefined local name");
+        };
+        // Every named type used is defined.
+        for (self.type_refs.items) |t| {
+            const key = try (try lex.name(self.a, t)).key(self.a);
+            if (!self.m.types.contains(key)) return self.reject(error.Undefined, t, "use of an undefined named type");
         }
     }
 };
+
+/// Parses a type at `c` under module `m`'s grammar (its dialect and named types), advancing
+/// `c`. The translator uses it, so the type grammar has one owner.
+pub fn parseTypeAt(a: Allocator, m: *const Module, c: *Cur, fail: *Failure) Error!Type {
+    var p: Parser = .{ .a = a, .c = c.*, .fail = fail, .m = m.* };
+    const ty = try p.parseType();
+    c.* = p.c;
+    return ty;
+}
+
+/// A canonical spelling of a type, used as its identity: two types are the same exactly when
+/// their keys are equal (named types by name).
+pub fn typeKey(a: Allocator, t: Type) Allocator.Error!S {
+    return switch (t) {
+        .int => |w| std.fmt.allocPrint(a, "i{d}", .{w}),
+        .float, .other => |k| k,
+        .typed_ptr => |p| if (p.space == 0)
+            std.fmt.allocPrint(a, "{s}*", .{try typeKey(a, p.pointee.*)})
+        else
+            std.fmt.allocPrint(a, "{s} addrspace({d})*", .{ try typeKey(a, p.pointee.*), p.space }),
+        .array => |g| std.fmt.allocPrint(a, "[{d} x {s}]", .{ g.n, try typeKey(a, g.elem.*) }),
+        .vector => |g| std.fmt.allocPrint(a, "<{d} x {s}>", .{ g.n, try typeKey(a, g.elem.*) }),
+        .structure => |s| blk: {
+            var b: std.ArrayList(u8) = .empty;
+            try b.appendSlice(a, if (s.packed_) "<{" else "{");
+            for (s.fields, 0..) |f, i| {
+                if (i > 0) try b.appendSlice(a, ", ");
+                try b.appendSlice(a, try typeKey(a, f));
+            }
+            try b.appendSlice(a, if (s.packed_) "}>" else "}");
+            break :blk b.items;
+        },
+        .named => |n| std.fmt.allocPrint(a, "%{s}", .{n}),
+        .function => |f| blk: {
+            var b: std.ArrayList(u8) = .empty;
+            try b.appendSlice(a, try typeKey(a, f.ret.*));
+            try b.appendSlice(a, " (");
+            for (f.params, 0..) |p, i| {
+                if (i > 0) try b.appendSlice(a, ", ");
+                try b.appendSlice(a, try typeKey(a, p));
+            }
+            if (f.varargs) try b.appendSlice(a, if (f.params.len > 0) ", ..." else "...");
+            try b.append(a, ')');
+            break :blk b.items;
+        },
+    };
+}
+
+/// LLVM's uniquing rule: a uniqued (not `distinct`) node is the same node as every uniqued node
+/// with the same kind and the same operands, where operand nodes compare by this same rule,
+/// strings by their unescaped bytes and integers by value. Starting from "every id is its own
+/// node", ids merge while their keys agree, so nodes on a uniqued cycle stay apart unless their
+/// keys already agree; that is fail-closed, as a consumer then sees two nodes.
+fn uniqueMetadata(a: Allocator, m: *Module) Error!void {
+    var it = m.md.keyIterator();
+    while (it.next()) |id| try m.md_canonical.put(a, id.*, id.*);
+    while (true) {
+        var by_key: std.StringHashMapUnmanaged(u32) = .empty;
+        var next: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+        var nit = m.md.iterator();
+        while (nit.next()) |e| {
+            const k = try nodeKey(a, m, e.key_ptr.*, e.value_ptr.*);
+            const gop = try by_key.getOrPut(a, k);
+            if (!gop.found_existing or e.key_ptr.* < gop.value_ptr.*) gop.value_ptr.* = e.key_ptr.*;
+        }
+        nit = m.md.iterator();
+        var changed = false;
+        while (nit.next()) |e| {
+            const c = by_key.get(try nodeKey(a, m, e.key_ptr.*, e.value_ptr.*)).?;
+            if (c != m.md_canonical.get(e.key_ptr.*).?) changed = true;
+            try next.put(a, e.key_ptr.*, c);
+        }
+        m.md_canonical = next;
+        if (!changed) return;
+    }
+}
+
+/// The uniquing key of node `id` under the current `md_canonical`.
+fn nodeKey(a: Allocator, m: *const Module, id: u32, n: MdNode) Error!S {
+    var b: std.ArrayList(u8) = .empty;
+    if (n.distinct) return std.fmt.allocPrint(a, "distinct {d}", .{id});
+    try b.appendSlice(a, n.di);
+    try b.append(a, '(');
+    for (n.elems) |e| {
+        try appendOperand(a, m, &b, e);
+        try b.append(a, ',');
+    }
+    for (n.fields) |f| {
+        try b.appendSlice(a, f.key);
+        try b.append(a, ':');
+        try appendOperand(a, m, &b, f.value);
+        try b.append(a, ',');
+    }
+    try b.append(a, ')');
+    return b.items;
+}
+
+fn appendOperand(a: Allocator, m: *const Module, b: *std.ArrayList(u8), toks: []const Tok) Error!void {
+    for (toks) |t| {
+        switch (t.kind) {
+            .meta => if (std.ascii.isDigit(t.text[1])) {
+                const id = std.fmt.parseInt(u32, t.text[1..], 10) catch unreachable;
+                try b.print(a, "!{d}", .{m.md_canonical.get(id).?});
+            } else try b.appendSlice(a, t.text),
+            .string => try b.print(a, "\"{x}\"", .{try lex.unescape(a, t.text)}),
+            .int => if (std.fmt.parseInt(i128, t.text, 10)) |v| try b.print(a, "{d}", .{v}) else |_| try b.appendSlice(a, t.text),
+            else => try b.appendSlice(a, t.text),
+        }
+        try b.append(a, ' ');
+    }
+}
 
 /// Lexes and parses `src`. On failure, `fail` holds the position and reason.
 pub fn parse(a: Allocator, src: S, fail: *Failure) Error!Module {
@@ -1415,8 +1907,16 @@ pub fn parse(a: Allocator, src: S, fail: *Failure) Error!Module {
         return err;
     };
     var p: Parser = .{ .a = a, .c = .{ .toks = toks }, .fail = fail, .m = .{ .toks = toks } };
+    // The dialect is known before any entity is parsed: the triple may come after them.
+    for (toks, 0..) |t, i| {
+        if (i + 3 < toks.len and t.is(.word, "target") and toks[i + 1].is(.word, "triple") and toks[i + 2].is(.punct, "=") and toks[i + 3].kind == .string) {
+            p.m.dialect = dialectOf(lex.unescape(a, toks[i + 3].text) catch null);
+            break;
+        }
+    }
     try p.parseModule();
     try p.checkReferences();
+    try uniqueMetadata(a, &p.m);
     // Locations need the whole metadata graph, so they are resolved last.
     for (p.functions.items) |*f| {
         f.loc = p.m.location(a, f.attach);

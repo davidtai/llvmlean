@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-//! llvmlean: whole-function LLVM IR / Apple AIR to Lean. `lex.zig` and `module.zig` own the IR
-//! text (tokens, grammar, symbol tables); `translate.zig` prints one function as Lean.
+//! llvmlean: whole-function Apple AIR to Lean. `gate.zig` admits inputs (LLVM 16.0.4's recorded
+//! verdict); `lex.zig` and `module.zig` own the IR text (tokens, grammar, symbol tables, the
+//! meaning table); `translate.zig` prints one function as Lean.
 
 const std = @import("std");
+pub const gate = @import("gate.zig");
 pub const lex = @import("lex.zig");
 pub const module = @import("module.zig");
 pub const translate = @import("translate.zig");

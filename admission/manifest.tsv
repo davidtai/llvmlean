@@ -1,0 +1,26 @@
+# Inputs judged by LLVM 16.0.4 (admission.sh). One row per input:
+# sha256	verdict (pass or fail)	path	EXPECTED (for a fail row, a part of LLVM's error; - otherwise)
+# A pass row is a whole module as Apple's Metal compiler wrote it (admission/air/README.md); only
+# those are proof inputs. Fail rows are the invalid-IR cases (admission/reject/), which show that
+# the run path refuses what LLVM rejects.
+c0534e39600ffad9151c03bf509f61286beeff23a956f2effede4729bf5623ea	pass	admission/air/mlx_rms_norm.mlxflags.ll	-
+2a177f576f3b110946428f51db4c01dc19a69ba3455fc5ab0c902cf272534659	pass	admission/air/mlx_rms_norm.qsflags.ll	-
+82acbfe03b76d0889bce04ec67787864682186fde9c6d3163a284e56c298ac69	pass	admission/air/qs_ops.mlxflags.ll	-
+b373bbd0c93b921c6c2e5ab51830286f71b6e98222c888de25d387283c2b7bb7	pass	admission/air/qs_ops.qsflags.ll	-
+942bec021c52c2f2dcd977838b336261623337c95cbf65fcaf0f608a38e8ba16	fail	admission/reject/A2-unreferenced-group.ll	unterminated attribute group
+e35602732053533c3880e529a56162fbb9e1b02558bdd91dd9d46b9af3e4355c	fail	admission/reject/A4-parameter-attribute.ll	Attribute 'align 4' applied to incompatible type!
+46e4435e57f50960321f5ce5e8421dc4df0fb4762094b66cddebb10057e6c4aa	fail	admission/reject/A6-captures.ll	expected ')' at end of argument list
+8681beb323d00e4f88bb13ae2517ca62d9d496ac7b91d9d5affe8f1d4afeb7a5	fail	admission/reject/C5-metadata-element.ll	floating point constant invalid for type
+d7d29c563d6df0ef634fa78d610badb1924f6cac9b27c97cefc7864e41b99e22	fail	admission/reject/D3-dbg-node-kind.ll	invalid !dbg metadata attachment
+f37b30ecb11e47b83e8dd02d64e586980bb92573b506d1058eb05dd7eddac12c	fail	admission/reject/D3-dbg-without-version.ll	ignoring debug info with an invalid version
+10790de8d1ba6a5a54309c0898d0c5a53c2508c7933cf0a0c72fee513996bdb0	fail	admission/reject/I13-gep-indices.ll	invalid getelementptr indices
+f69fd3320c53ffe656f40ce16a3d88158698d4e2b9b5359e200764238af118c3	fail	admission/reject/I18-dominance.ll	Instruction does not dominate all uses!
+d82bbbd7fd28c2abffa336ee2e0d32fb55eadbd440b3f1bae38e70680414917e	fail	admission/reject/I2-repeated-flag.ll	expected type
+eb4a0e59ca97e219852e38f4daed865957ea1adbe39eb279e66686ece299353b	fail	admission/reject/I8-cast-types.ll	invalid cast opcode for cast from 'i32' to 'i16'
+c0b3abb9a9331c8393c1e1360f40e72ccad2e8f31159909e3382939c9b9b0136	fail	admission/reject/K5-call-argument-attribute.ll	Attribute 'zeroext' applied to incompatible type!
+e5c1e17105972b0f4e2a74be16dd24d40576692d82296c8a73faf3b06e39fe81	fail	admission/reject/K6-declaration-parameter-attribute.ll	Attribute 'readnone' applied to incompatible type!
+067f819a94357378c0179d6d4e1d0d2607d103c8526655b6e778fd368548986e	fail	admission/reject/M8-other-function.ll	floating point constant invalid for type
+9f8a23db060ef1dab14bda7ad447aafdcda84f73f61d47fcc00f74ce253f7c7d	fail	admission/reject/S1-gep-nuw.ll	expected type
+b823ce725c75f10b1d863755aee3403f50d041a9cb18d7971f9a9aa43509f225	fail	admission/reject/T1-zero-vector.ll	zero element vector is illegal
+94acb0abb2c1c077fa248b6988df9bf6bc859445964502a8f838852fa7920783	fail	admission/reject/T2-void-value.ll	void type only allowed for function results
+a01fcc8ef2bd32d81e60c9cd9962a87251f9f338e33bc00af15a718db36b09a8	fail	admission/reject/V1-linkage-visibility.ll	symbol with local linkage must have default visibility

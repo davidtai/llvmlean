@@ -1,14 +1,13 @@
 package:
   name: llvmlean
-  version: 0.2.0
+  version: 0.3.0
   kind: lib
   license: Apache-2.0
-  description: Whole-function LLVM IR and Apple AIR to Lean translator, Lean interpreter, and fast-math auditor
+  description: Whole-function Apple AIR to Lean translator for admitted inputs, with a Lean interpreter
 scripts:
   test: zig test tests.zig && ruby test-category.rb && bash test-cli.sh
   lean-test: bash test-lean.sh
   coverage: ruby coverage.rb
-  oracle: bash test-oracle.sh
+  admission-check: bash admission/admission.sh check
+  admit: bash admission/admission.sh admit
   extract: zig run extract.zig --
-  dump: bash dump.sh
-  mutate: bash mutate.sh

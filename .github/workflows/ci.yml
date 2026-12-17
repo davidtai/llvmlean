@@ -33,7 +33,10 @@ jobs:
       - run: ruby coverage.rb
       - run: bash test-cli.sh
       - run: ruby test-category.rb
-      - run: bash test-oracle.sh
+      - name: Fetch LLVM 16.0.4 and check its pinned sha256
+        run: bash admission/llvm16.sh --fetch
+      - name: Admission (LLVM 16.0.4 re-checks every manifest row)
+        run: bash admission/admission.sh check
       - name: Install Lean 4.32.2
         run: |
           pin=$(cat lean/lean-toolchain)

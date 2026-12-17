@@ -1,0 +1,9 @@
+# LLVM 16.0.4, the validity owner of every llvmlean input (AIR follows LLVM 16's grammar).
+# `llvm-as` from this release decides admission; it never runs in the translation path.
+#
+# llvm16.sh fetches the tarball into .llvm-cache/ (gitignored) and checks it against this sha256.
+# LLVM publishes no checksum for its binaries: the sha256 was computed at the first download,
+# over HTTPS from the llvm/llvm-project GitHub release.
+url https://github.com/llvm/llvm-project/releases/download/llvmorg-16.0.4/clang+llvm-16.0.4-arm64-apple-darwin22.0.tar.xz
+sha256 429b8061d620108fee636313df55a0602ea0d14458c6d3873989e6b130a074bd
+downloaded 2026-12-17
