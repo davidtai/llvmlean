@@ -75,7 +75,7 @@ Dir.mktmpdir do |d|
         entry:
           %a = load float, ptr addrspace(1) %in, align 4, !dbg !10
           %q = fdiv float %a, %a, !dbg !10
-          %r = call float @"\01air.rsqrt.f32"(float %q), !dbg !11
+          %r = call float @air.rsqrt.f32(float %q), !dbg !11
           store float %r, ptr addrspace(1) %out, align 4, !dbg !12
           ret void
         }

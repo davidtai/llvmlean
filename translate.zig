@@ -36,24 +36,30 @@ pub const Failure = struct {
 const FAST_MATH_FLAGS = [_]S{ "fast", "contract", "reassoc", "afn", "arcp", "nnan", "ninf", "nsz" };
 
 /// Function attributes with no effect on the modelled semantics. Any other attribute fails.
-const FN_ATTR_WORDS = [_]S{ "mustprogress", "nounwind", "uwtable", "willreturn", "norecurse", "nosync", "nofree", "convergent" };
-const FN_ATTR_KEYS = [_]S{ "frame-pointer", "stack-protector-buffer-size", "target-cpu", "target-features", "min-legal-vector-width" };
+const FN_ATTR_WORDS = [_]S{ "mustprogress", "nounwind", "uwtable", "willreturn", "norecurse", "nosync", "nofree", "convergent", "readnone" };
+const FN_ATTR_KEYS = [_]S{ "frame-pointer", "stack-protector-buffer-size", "target-cpu", "target-features", "min-legal-vector-width", "no-builtins" };
 
 /// Metadata kinds that do not change the value of any instruction in the accepted subset:
 /// `dbg` (locations), `tbaa` (every memory cell already has one exact LLVM type, and a load of
-/// another type fails), `llvm.loop` (loop hints; a non-terminating run fails on fuel).
-const MD_KINDS = [_]S{ "!dbg", "!tbaa", "!llvm.loop" };
+/// another type fails), `llvm.loop` (loop hints; a non-terminating run fails on fuel),
+/// `alias.scope`/`noalias` (no-alias claims; buffers are disjoint regions by the launch
+/// precondition, and a private object cannot escape).
+const MD_KINDS = [_]S{ "!dbg", "!tbaa", "!llvm.loop", "!alias.scope", "!noalias" };
 
 const LINKAGE = [_]S{ "internal", "private", "linkonce_odr", "weak_odr", "dso_local", "hidden", "protected", "external" };
 
 /// The only callees: exact names, with their Lean primitive and signature.
 const Callee = struct { name: S, prim: S, ret: S, args: []const S };
+/// Names and signatures as Apple's metal compiler emits them.
 const CALLEES = [_]Callee{
-    .{ .name = "@\"\\01air.simd_sum.f32\"", .prim = "(.simdSum .f32)", .ret = ".f32", .args = &.{".f32"} },
-    .{ .name = "@\"\\01air.simd_broadcast.f32\"", .prim = "(.simdBroadcast .f32)", .ret = ".f32", .args = &.{ ".f32", "(.int 16)" } },
-    .{ .name = "@\"\\01air.rsqrt.f32\"", .prim = "(.rsqrt .f32)", .ret = ".f32", .args = &.{".f32"} },
-    .{ .name = "@\"\\01air.wg.barrier\"", .prim = ".wgBarrier", .ret = "void", .args = &.{"(.int 32)"} },
+    .{ .name = "@air.simd_sum.f32", .prim = "(.simdSum .f32)", .ret = ".f32", .args = &.{".f32"} },
+    .{ .name = "@air.simd_broadcast.f32", .prim = "(.simdBroadcast .f32)", .ret = ".f32", .args = &.{ ".f32", "(.int 16)" } },
+    .{ .name = "@air.rsqrt.f32", .prim = "(.rsqrt .f32)", .ret = ".f32", .args = &.{".f32"} },
+    .{ .name = "@air.wg.barrier", .prim = ".wgBarrier", .ret = "void", .args = &.{ "(.int 32)", "(.int 32)", "(.int 32)" } },
+    .{ .name = "@air.convert.f.f32.u.i32", .prim = ".convertF32U32", .ret = ".f32", .args = &.{"(.int 32)"} },
     .{ .name = "@llvm.fmuladd.f32", .prim = "(.fmuladd .f32)", .ret = ".f32", .args = &.{ ".f32", ".f32", ".f32" } },
+    .{ .name = "@llvm.lifetime.start.p0i8", .prim = ".lifetimeStart", .ret = "void", .args = &.{ "(.int 64)", "(.ptr 0)" } },
+    .{ .name = "@llvm.lifetime.end.p0i8", .prim = ".lifetimeEnd", .ret = "void", .args = &.{ "(.int 64)", "(.ptr 0)" } },
 };
 
 fn eq(a: S, b: S) bool {
@@ -107,6 +113,11 @@ const Lex = struct {
             self.i = close + 1;
             return self.s[start..self.i];
         }
+        if (self.i < self.s.len and self.s[self.i] == '"') {
+            const close = std.mem.indexOfScalarPos(u8, self.s, self.i + 1, '"') orelse return error.Malformed;
+            self.i = close + 1;
+            return self.s[start..self.i];
+        }
         while (self.i < self.s.len and !isDelim(self.s[self.i])) self.i += 1;
         if (self.i == start) return error.Malformed;
         return self.s[start..self.i];
@@ -138,7 +149,7 @@ const Lex = struct {
     }
 };
 
-const Kind = enum { int, bf16, f32, ptr, vec, arr, void_ };
+const Kind = enum { int, bf16, f32, ptr, vec, arr, struct_, void_ };
 
 const Ty = struct {
     kind: Kind,
@@ -172,7 +183,33 @@ pub const Translator = struct {
         return std.fmt.allocPrint(self.a, fmt, args);
     }
 
+    /// A type, including the typed-pointer forms `T*` and `T addrspace(N)*`. The pointee type is
+    /// dropped: memory cells carry their own types, and accesses state theirs.
     fn parseTy(self: *Translator, lx: *Lex) Error!Ty {
+        var ty = try self.parseBaseTy(lx);
+        while (true) {
+            var space: u32 = 0;
+            const save = lx.i;
+            if (lx.eatWord("addrspace")) {
+                try lx.expect('(');
+                space = @intCast(try lx.number());
+                try lx.expect(')');
+            }
+            if (!lx.eat('*')) {
+                lx.i = save;
+                return ty;
+            }
+            if (ty.kind == .void_) return self.reject(error.Unsupported, "function pointer");
+            if (space > 3) return self.reject(error.Unsupported, "address space other than 0-3");
+            ty = .{ .kind = .ptr, .width = space, .lean = try self.print("(.ptr {d})", .{space}) };
+        }
+    }
+
+    fn parseBaseTy(self: *Translator, lx: *Lex) Error!Ty {
+        if (lx.peekWord()) |w| if (w[0] == '%') {
+            _ = try lx.word();
+            return self.namedStruct(w);
+        };
         if (lx.eat('<')) {
             const n = try lx.number();
             try lx.expectWord("x");
@@ -211,6 +248,30 @@ pub const Translator = struct {
         return self.reject(error.Unsupported, "unknown type");
     }
 
+    /// `%name = type { T, ... }`, printed inline as `.struct [...]`. Packed and opaque structs fail.
+    fn namedStruct(self: *Translator, name: S) Error!Ty {
+        const prefix = try self.print("{s} = type ", .{name});
+        var it = std.mem.splitScalar(u8, self.mod.ir, '\n');
+        while (it.next()) |raw| {
+            const line = std.mem.trim(u8, raw, " \t\r");
+            if (!std.mem.startsWith(u8, line, prefix)) continue;
+            var lx: Lex = .{ .s = line[prefix.len..] };
+            if (!lx.eat('{')) return self.reject(error.Unsupported, "packed or opaque struct");
+            var fields: std.ArrayList(u8) = .empty;
+            if (!lx.eat('}')) while (true) {
+                const f = try self.parseTy(&lx);
+                if (f.kind == .void_) return error.Malformed;
+                if (fields.items.len > 0) try fields.appendSlice(self.a, ", ");
+                try fields.appendSlice(self.a, f.lean);
+                if (lx.eat('}')) break;
+                try lx.expect(',');
+            };
+            if (!lx.atEnd()) return self.reject(error.Unsupported, "struct type attribute");
+            return .{ .kind = .struct_, .lean = try self.print("(.struct [{s}])", .{fields.items}) };
+        }
+        return self.reject(error.Unsupported, "undefined named type");
+    }
+
     fn parseValue(self: *Translator, lx: *Lex, ty: Ty) Error!S {
         const w = try lx.word();
         if (w[0] == '%') {
@@ -220,6 +281,7 @@ pub const Translator = struct {
         if (w[0] == '@') return self.print("(.glob {d})", .{try self.globalIndex(w)});
         if (eq(w, "zeroinitializer")) return self.print("(.zero {s})", .{ty.lean});
         if (eq(w, "poison")) return self.print("(.poison {s})", .{ty.lean});
+        if (eq(w, "undef")) return self.print("(.undef {s})", .{ty.lean});
         switch (ty.kind) {
             .int => {
                 if (ty.width == 1 and eq(w, "true")) return "(.int 1 1)";
@@ -410,6 +472,21 @@ pub const Translator = struct {
             const ty = try self.parseTy(&lx);
             try self.scalarFloat(ty);
             break :blk try self.print(".fneg {s} {s}", .{ ty.lean, try self.parseValue(&lx, ty) });
+        } else if (eq(op, "bitcast")) blk: {
+            const src = try self.parseTy(&lx);
+            const v = try self.parseValue(&lx, src);
+            try lx.expectWord("to");
+            const dst = try self.parseTy(&lx);
+            if (src.kind != .ptr or dst.kind != .ptr or src.width != dst.width) return self.reject(error.Unsupported, "bitcast other than pointer to pointer");
+            break :blk try self.print(".cast .bitcast {{}} {s} {s} {s}", .{ src.lean, dst.lean, v });
+        } else if (eq(op, "freeze")) blk: {
+            const ty = try self.parseTy(&lx);
+            break :blk try self.print(".freeze {s} {s}", .{ ty.lean, try self.parseValue(&lx, ty) });
+        } else if (eq(op, "alloca")) blk: {
+            const ty = try self.parseTy(&lx);
+            try lx.expect(',');
+            try lx.expectWord("align");
+            break :blk try self.print(".alloca {s} {d}", .{ ty.lean, try lx.number() });
         } else if (inList(op, &.{ "zext", "sext", "trunc", "fpext", "fptrunc", "uitofp", "sitofp", "ptrtoint" })) blk: {
             try self.rejectFastMath(&lx);
             const allowed: []const S = if (eq(op, "zext") or eq(op, "uitofp")) &.{"nneg"} else if (eq(op, "trunc")) &.{ "nuw", "nsw" } else &.{};
@@ -534,7 +611,7 @@ pub const Translator = struct {
                 const ty = try self.parseTy(lx);
                 if (n >= callee.args.len or !eq(ty.lean, callee.args[n])) return self.reject(error.Malformed, "callee argument type");
                 while (lx.peekWord()) |w| {
-                    if (!eq(w, "noundef") and !eq(w, "zeroext") and !eq(w, "signext")) break;
+                    if (!eq(w, "noundef") and !eq(w, "zeroext") and !eq(w, "signext") and !eq(w, "nonnull")) break;
                     _ = try lx.word();
                 }
                 if (args.items.len > 0) try args.appendSlice(self.a, ", ");
@@ -614,9 +691,16 @@ pub const Translator = struct {
                     try lx.expectWord("none");
                     try lx.expect(')');
                     try attrs.appendSlice(self.a, ", nocapture := true");
+                } else if (eq(w, "nocapture")) {
+                    try attrs.appendSlice(self.a, ", nocapture := true");
                 } else if (eq(w, "readonly")) {
                     try attrs.appendSlice(self.a, ", readonly := true");
-                } else if (!eq(w, "noundef")) return self.reject(error.Unsupported, "parameter attribute");
+                } else if (eq(w, "writeonly")) {
+                    try attrs.appendSlice(self.a, ", writeonly := true");
+                } else if (!eq(w, "noundef") and !eq(w, "\"air-buffer-no-alias\"")) {
+                    // "air-buffer-no-alias": buffers are disjoint regions by the launch precondition.
+                    return self.reject(error.Unsupported, "parameter attribute");
+                }
             }
             const name = try lx.word();
             if (std.fmt.parseInt(u32, name[1..], 10)) |_| {
@@ -749,13 +833,18 @@ pub const Translator = struct {
             }
             return self.reject(error.Unsupported, "no !air.kernel metadata");
         };
-        const want = try self.print("ptr @{s}", .{self.func.name});
-        const want_quoted = try self.print("ptr @\"{s}\"", .{self.func.name});
+        // Field 0 is `ptr @fn` (opaque pointers) or `void (<params>)* @fn` (typed pointers).
+        const want = try self.print(" @{s}", .{self.func.name});
+        const want_quoted = try self.print(" @\"{s}\"", .{self.func.name});
         var entry: ?[]const S = null;
         for (try self.node(named)) |ref| {
             const fields = try self.node(ref);
             if (fields.len < 3) return self.reject(error.Malformed, "!air.kernel entry with fewer than 3 fields");
-            if (!eq(fields[0], want) and !eq(fields[0], want_quoted)) continue;
+            const f0 = fields[0];
+            if (!std.mem.endsWith(u8, f0, want) and !std.mem.endsWith(u8, f0, want_quoted)) continue;
+            const ty = f0[0 .. f0.len - (if (std.mem.endsWith(u8, f0, want)) want.len else want_quoted.len)];
+            if (!eq(ty, "ptr") and !(std.mem.startsWith(u8, ty, "void (") and std.mem.endsWith(u8, ty, ")*")))
+                return self.reject(error.Malformed, "!air.kernel entry does not start with the function");
             if (entry != null) return self.reject(error.Malformed, "two !air.kernel entries for one function");
             entry = fields;
         }
@@ -843,6 +932,9 @@ pub const Translator = struct {
                 i += 2;
             } else if ((eq(k, "!\"air.arg_type_name\"") or eq(k, "!\"air.arg_name\"")) and i + 1 < f.len) {
                 i += 2;
+            } else if (eq(k, "!\"air.struct_type_info\"") and i + 1 < f.len and f[i + 1].len > 0 and f[i + 1][0] == '!') {
+                // Field names and offsets of a struct buffer; the IR's own struct type gives the layout.
+                i += 2;
             } else return self.reject(error.Unsupported, "argument metadata key");
         }
         const s = slot orelse return self.reject(error.Malformed, "buffer without air.location_index");
@@ -859,7 +951,8 @@ pub const Translator = struct {
     }
 };
 
-/// Splits the inside of a metadata tuple at top-level commas (not inside `!{...}` or quotes).
+/// Splits the inside of a metadata tuple at top-level commas (not inside `!{...}`, a function
+/// type's `(...)`, or quotes).
 fn splitFields(a: Allocator, inner: S) Error![]const S {
     var out: std.ArrayList(S) = .empty;
     var depth: usize = 0;
@@ -868,8 +961,8 @@ fn splitFields(a: Allocator, inner: S) Error![]const S {
     for (inner, 0..) |c, i| {
         if (c == '"') quoted = !quoted;
         if (quoted) continue;
-        if (c == '{') depth += 1;
-        if (c == '}') depth -|= 1;
+        if (c == '{' or c == '(') depth += 1;
+        if (c == '}' or c == ')') depth -|= 1;
         if (c == ',' and depth == 0) {
             try out.append(a, std.mem.trim(u8, inner[start..i], " \t"));
             start = i + 1;

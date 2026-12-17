@@ -115,14 +115,51 @@ def Ty.fty : Ty → Option FTy
   | .f32 => some .f32
   | _ => none
 
-/-- Allocation size in bytes. Vectors and arrays of these scalars are packed. -/
+def roundUp (x a : Nat) : Nat := if a == 0 then x else (x + a - 1) / a * a
+
+mutual
+/-- ABI alignment in bytes: natural for scalars, the size for vectors, the largest field for structs. -/
+def Ty.align : Ty → Nat
+  | .int w => w / 8
+  | .bf16 => 2
+  | .f32 => 4
+  | .ptr _ => 8
+  | .vec n t => n * t.align
+  | .arr _ t => t.align
+  | .struct fs => Ty.alignList fs
+
+def Ty.alignList : List Ty → Nat
+  | [] => 1
+  | t :: ts => max t.align (Ty.alignList ts)
+end
+
+mutual
+/-- Allocation size in bytes. Vectors (power-of-two lengths only) and arrays are packed; structs
+    are laid out with natural alignment and padded to their alignment. -/
 def Ty.size : Ty → Option Nat
   | .int w => if w % 8 == 0 && w > 0 then some (w / 8) else none
   | .bf16 => some 2
   | .f32 => some 4
   | .ptr _ => some 8
-  | .vec n t => t.size.map (n * ·)
+  | .vec n t => if n > 0 && n &&& (n - 1) == 0 then t.size.map (n * ·) else none
   | .arr n t => t.size.map (n * ·)
+  | .struct fs => (Ty.layoutEnd fs 0).map fun e => roundUp e (Ty.alignList fs)
+
+/-- End offset of `fs` laid out from byte `off`. -/
+def Ty.layoutEnd : List Ty → Nat → Option Nat
+  | [], off => some off
+  | t :: ts, off => match t.size with
+    | some s => Ty.layoutEnd ts (roundUp off t.align + s)
+    | none => none
+end
+
+/-- Byte offset and type of field `k` of a struct with fields `fs`, laid out from `off`. -/
+def fieldOffset : List Ty → Nat → Nat → Option (Nat × Ty)
+  | [], _, _ => none
+  | t :: _, 0, off => some (roundUp off t.align, t)
+  | t :: ts, k + 1, off => match t.size with
+    | some s => fieldOffset ts k (roundUp off t.align + s)
+    | none => none
 
 section
 variable {F : Type}
@@ -221,6 +258,8 @@ structure Region (F : Type) where
   base : Nat
   cells : Array (Cell F)
   readonly : Bool
+  /-- A `writeonly` parameter: loads fail. -/
+  writeonly : Bool := false
   /-- `ptrtoint` is refused (threadgroup memory, or a `captures(none)` parameter). -/
   noAddr : Bool
   /-- Per value start byte, in the current phase: the writing thread and the reading threads. -/
@@ -285,6 +324,7 @@ def access (mem : Mem F) (p : Val F) (size align : Nat) : Except String (Nat × 
 def load (mem : Mem F) (tid : Nat) (t : Ty) (p : Val F) (align : Nat) : Except String (Mem F × Val F) := do
   let some size := t.size | throw "load of an unsized type"
   let (r, reg, o) ← access mem p size align
+  if reg.writeonly then throw s!"load from write-only region {r}"
   let parts ← cellsOf t
   let mut reg := reg
   let mut vals : List (Val F) := []
@@ -343,12 +383,18 @@ def gepOffset (src : Ty) (nuw : Bool) (idx : List (Ty × Val F)) : Except String
       | _ => throw "non-integer getelementptr index"
     let some i := i | return none
     if nuw && i < 0 then return none
-    let elem ← if first then pure ty else match ty with
-      | .arr _ e | .vec _ e => pure e
-      | _ => throw "getelementptr into a non-aggregate"
-    let some s := elem.size | throw "getelementptr over an unsized type"
-    total := total + i * s
-    ty := elem
+    match first, ty with
+    | false, .struct fs =>
+      let some (off, fty) := (if i < 0 then none else fieldOffset fs i.toNat 0) | throw "struct field index out of range"
+      total := total + off
+      ty := fty
+    | _, _ =>
+      let elem ← if first then pure ty else match ty with
+        | .arr _ e | .vec _ e => pure e
+        | _ => throw "getelementptr into a non-aggregate"
+      let some s := elem.size | throw "getelementptr over an unsized type"
+      total := total + i * s
+      ty := elem
     first := false
   pure (some total)
 
@@ -400,6 +446,7 @@ def evalOpnd (c : Ctx) (regs : Array (Option (Val F))) : Opnd → ExceptT String
   | .flt t b => do pure (.flt t (← M.lit t b))
   | .zero t => zeroOf M t
   | .poison t => pure (poisonOf t)
+  | .undef t => pure (poisonOf t)
 
 def evalCast (mem : Mem F) (loc : InstLoc) (op : CastOp) (fl : IntFlags) (src dst : Ty) (v : Val F) :
     ExceptT String m (Val F) :=
@@ -427,6 +474,8 @@ def evalCast (mem : Mem F) (loc : InstLoc) (op : CastOp) (fl : IntFlags) (src ds
     match d.fty with
     | some t => do pure (.flt t (← M.ofSInt loc t w a))
     | none => throw "sitofp to a non-float type"
+  | .bitcast, .ptr s1, .ptr s2, .ptr r off =>
+    if s1 == s2 then pure (.ptr r off) else throw "bitcast across address spaces"
   | .ptrtoint, .ptr _, .int w, .ptr r off =>
     match mem[r]? with
     | some reg =>
@@ -553,9 +602,30 @@ def execInst (c : Ctx) (mem : Mem F) (th : Thread F) (d : Option Nat) (i : Inst)
     | .fmuladd t, [x, y, z] =>
       let xs ← liftE ([x, y, z].mapM (needFloat t))
       next (.flt t (← M.call loc p xs))
-    | .wgBarrier, [.int 32 flags] => pure (mem, { th with status := .bar flags })
+    | .convertF32U32, [.int 32 n] => next (.flt .f32 (← M.ofUInt loc .f32 32 n))
+    | .convertF32U32, [.poison] => next .poison
+    -- The only barrier form observed in AIR: threadgroup memory flags (2), scope arguments (5, 1).
+    | .wgBarrier, [.int 32 2, .int 32 5, .int 32 1] => pure (mem, { th with status := .bar 2 })
+    | .wgBarrier, _ => throw "barrier arguments other than (2, 5, 1) are not modelled"
+    | .lifetimeStart, [.int 64 _, .ptr r 0] | .lifetimeEnd, [.int 64 _, .ptr r 0] =>
+      -- Before start and after end the object has no value: its cells become uninitialized.
+      match mem[r]? with
+      | some reg =>
+        if reg.space != 0 then throw "lifetime marker on a non-private object"
+        else pure (mem.set! r { reg with cells := reg.cells.map fun _ => .empty }, { th with pc := th.pc + 1 })
+      | none => throw "lifetime marker on a dangling pointer"
     | .simdSum _, [_] | .simdBroadcast _, [_, _] => pure (mem, { th with status := .coll d p vs })
     | _, _ => throw "primitive called with the wrong arguments"
+  | .freeze t a =>
+    let v ← ev a
+    if !v.hasTy t then throw "freeze operand does not have its type"
+    if v.hasPoison then throw "freeze of poison is not modelled"
+    next v
+  | .alloca t al =>
+    let some size := t.size | throw "alloca of an unsized type"
+    if al == 0 then throw "alloca without alignment"
+    let reg : Region F := { Region.new 0 0 (Array.replicate size .empty) with noAddr := true }
+    pure (mem.push reg, { th.set d (.ptr mem.size 0) with pc := th.pc + 1 })
 
 def execTerm (c : Ctx) (th : Thread F) : Term → ExceptT String m (Thread F)
   | .br b => enterBlock M c th b
@@ -707,6 +777,7 @@ def run {m : Type → Type} [Monad m] {F : Type} (M : FloatModel m F) (f : Func)
       if let some n := p.deref then if reg.cells.size < n then throw (bad s!"buffer at slot {slot} breaks the dereferenceable attribute")
       regions := regions.set! slot { reg with
         readonly := reg.readonly || p.readonly || s == 2 || access == .read,
+        writeonly := reg.writeonly || p.writeonly,
         noAddr := reg.noAddr || p.nocapture }
     | .buffer .., _ => throw (bad "buffer bound to a non-pointer parameter")
     | _, .int 32 => pure ()

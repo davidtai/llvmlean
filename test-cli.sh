@@ -10,12 +10,13 @@ zig build-exe "$dir/extract.zig" -O Debug -femit-bin="$work/llvmlean-extract"
 x=$work/llvmlean-extract
 
 # 1. --audit is the translator: it passes exactly when every function translates.
-#    Both contraction settings of the fixtures pass (llvm.fmuladd is an opaque primitive);
-#    an approximate callee or Clang -ffast-math IR fails.
-for f in "$dir"/testdata/rms/*.ll; do
+#    Every AIR fixture passes (llvm.fmuladd is an opaque primitive); an approximate callee or
+#    Clang -ffast-math IR fails.
+for f in "$dir"/testdata/air/*.ll; do
     "$x" --audit "$f"
 done
-bash "$dir/mutate.sh" "$dir/testdata/rms/qs_rms_bf16.contract-on.ll" "@llvm.fmuladd.f32" "@llvm.fma.f32" "$work/fma.ll"
+qs=$dir/testdata/air/qs_rms_norm.mlxflags.ll
+bash "$dir/mutate.sh" "$qs" "@llvm.fmuladd.f32" "@llvm.fma.f32" "$work/fma.ll"
 if "$x" --audit "$work/fma.ll" >"$work/fma.log" 2>&1; then
     echo "expected --audit to reject llvm.fma" >&2
     exit 1
@@ -31,9 +32,8 @@ if "$x" --audit "$work/fast.ll" >"$work/audit.log" 2>&1; then
     exit 1
 fi
 
-# 2. --lean on the QS RMSNorm fixture; each mutation of the IR must change the Lean term.
-qs=$dir/testdata/rms/qs_rms_bf16.contract-off.ll
-fn=_Z20qs_rms_norm_mlx_bf16PU3AS1Ku6__bf16S0_PU3AS1u6__bf16RU3AS215QsRmsNormParamsjjjjj
+# 2. --lean on the QS RMSNorm AIR; each mutation of the IR must change the Lean term.
+fn=qs_rms_norm_mlx_bf16
 "$x" --lean "$qs" "$fn" qs > "$work/base.lean"
 grep -Fq "def qs : Llvmlean.Func where" "$work/base.lean"
 mutation() {
@@ -44,15 +44,16 @@ mutation() {
         exit 1
     fi
 }
-mutation "%50 = fmul float %49, %49" "%50 = fmul float %49, %52"
-mutation "%54 = fadd float %50, %53" "%54 = fadd float %53, %50"
-mutation "%166 = fptrunc float %165 to bfloat" "%166 = fptrunc float %164 to bfloat"
-mutation "%99 = or disjoint i64 %69, 3" "%99 = or disjoint i64 %69, 2"
-mutation "%116 = icmp ult i32 %6, 33" "%116 = icmp ult i32 %6, 32"
-mutation "tail call void @\"\\01air.wg.barrier\"(i32 noundef 2) #2" "tail call void @\"\\01air.wg.barrier\"(i32 noundef 1) #2"
+mutation "%141 = fmul float %122, %140" "%141 = fmul float %140, %122"
+mutation "%57 = tail call float @llvm.fmuladd.f32(float %56, float %56, float %53)" "%57 = tail call float @llvm.fmuladd.f32(float %56, float %53, float %56)"
+mutation "%142 = fptrunc float %141 to bfloat" "%142 = fptrunc float %140 to bfloat"
+mutation "%59 = icmp eq i32 %58, 4" "%59 = icmp eq i32 %58, 3"
+mutation "%86 = icmp ult i32 %6, 33" "%86 = icmp ult i32 %6, 32"
+mutation "%55 = extractelement <4 x bfloat> %51, i32 %54" "%55 = extractelement <4 x bfloat> %51, i32 0"
+mutation "@air.wg.barrier(i32 2, i32 5, i32 1)" "@air.wg.barrier(i32 1, i32 5, i32 1)"
 
 # 3. A fast-math flag or an unknown callee anywhere in the function fails translation.
-bash "$dir/mutate.sh" "$qs" "%120 = fdiv float %115, %119" "%120 = fdiv arcp float %115, %119" "$work/arcp.ll"
+bash "$dir/mutate.sh" "$qs" "%89 = fdiv float %85, %88" "%89 = fdiv arcp float %85, %88" "$work/arcp.ll"
 if "$x" --lean "$work/arcp.ll" "$fn" qs >/dev/null 2>"$work/arcp.log"; then
     echo "expected arcp to be rejected" >&2
     exit 1

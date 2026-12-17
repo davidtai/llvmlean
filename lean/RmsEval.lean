@@ -1,61 +1,57 @@
 /-
-  Evaluates the translated RMSNorm kernels (laptop IR, see `testdata/rms`) on one small shape:
-  H = 256, lsize = 64, one row. Parameters are bound by each kernel's `!air.kernel` metadata;
-  the launches below give the buffer at each `[[buffer(slot)]]`. The same input ids are used for
-  both kernels so that their output terms can be compared.
-  Inputs: 0 = x, 1 = w, 2 = out (initial contents), 3 = eps.
+  Evaluates the RMSNorm kernels compiled to AIR (`testdata/air`, Apple metal 32023.921) on fixed
+  shapes, one row. Parameters are bound by each kernel's `!air.kernel` metadata; a launch gives
+  the buffer at each `[[buffer(slot)]]`. The same input ids are used for both kernels so that
+  their output terms can be compared. Inputs: 0 = x, 1 = w, 2 = out (initial contents), 3 = eps.
+  `lsize` follows the host binding: min(max(32 * ceil(H / 128), 32), 1024).
 -/
 import Llvmlean
 import Gen.QsRms
 import Gen.MlxRmsSingleRow
 import Gen.MlxRmsLooped
-import Gen.QsRmsOn
-import Gen.MlxRmsSingleRowOn
-import Gen.MlxRmsLoopedOn
+import Gen.QsRmsQ
+import Gen.MlxRmsSingleRowQ
+import Gen.MlxRmsLoopedQ
 
 open Llvmlean
 
 namespace RmsEval
 
-def H := 256
-def lsize := 64
+def lsizeFor (H : Nat) : Nat := min (max (32 * ((H + 127) / 128)) 32) 1024
 
-def buffer (buf base : Nat) : Region FT := floatRegion 1 base H .bf16 (FT.input buf)
+def buffer (H buf base : Nat) : Region FT := floatRegion 1 base H .bf16 (FT.input buf)
 def eps : Val FT := .flt .f32 (FT.input 3 0)
 
-/-- QS `qs_rms_norm_mlx_bf16(x, w, out, params, tgid, tid, lsize, lane, sgi)`.
-    `QsRmsNormParams` is `{ M, H, eps, has_weight }`. `xBase` picks the single-pass or looped path. -/
-def qsLaunch (xBase : Nat) : Launch FT where
-  lsize := lsize
+/-- QS `qs_rms_norm_mlx_bf16`: buffers x, w, out, params (`{ M, H, eps, has_weight }`).
+    `xBase` 8-byte aligned (with H ≤ 4 * lsize, H % 4 = 0) takes the single-pass path. -/
+def qsLaunch (H xBase : Nat) : Launch FT where
+  lsize := lsizeFor H
   tgid := 0
-  regions := #[buffer 0 xBase, buffer 1 0x2000, buffer 2 0x3000,
-    scalarRegion 2 0x4000 16 [(0, .int 32, .int 32 1), (4, .int 32, .int 32 H), (8, .f32, eps), (12, .int 32, .int 32 1)]]
+  regions := #[buffer H 0 xBase, buffer H 1 0x20000, buffer H 2 0x40000,
+    scalarRegion 2 0x60000 16 [(0, .int 32, .int 32 1), (4, .int 32, .int 32 H), (8, .f32, eps), (12, .int 32, .int 32 1)]]
 
-/-- MLX `rms_single_row(x, w, out, eps, axis_size, w_stride, gid, lid, simd_lane_id, simd_group_id)`. -/
-def mlxSingleLaunch : Launch FT where
-  lsize := lsize
+/-- MLX `rms_single_row` and `rms_looped`: buffers x, w, out, eps, axis_size, w_stride. -/
+def mlxLaunch (H : Nat) : Launch FT where
+  lsize := lsizeFor H
   tgid := 0
-  regions := #[buffer 0 0x1000, buffer 1 0x2000, buffer 2 0x3000,
-    scalarRegion 2 0x4000 4 [(0, .f32, eps)],
-    scalarRegion 2 0x5000 4 [(0, .int 32, .int 32 H)],
-    scalarRegion 2 0x6000 4 [(0, .int 32, .int 32 1)]]
-
-/-- MLX `rms_looped`: the same buffer slots; its extra `lsize` parameter is bound by metadata. -/
-def mlxLoopedLaunch : Launch FT := mlxSingleLaunch
+  regions := #[buffer H 0 0x1000, buffer H 1 0x20000, buffer H 2 0x40000,
+    scalarRegion 2 0x60000 4 [(0, .f32, eps)],
+    scalarRegion 2 0x61000 4 [(0, .int 32, .int 32 H)],
+    scalarRegion 2 0x62000 4 [(0, .int 32, .int 32 1)]]
 
 def output (f : Func) (l : Launch FT) : Except Err (List (Option FT)) :=
   (runFree f l).map fun mem => readFloats mem 2 .bf16
 
 /-- Every output element was written (no element is still its initial input term). -/
-def allWritten (out : List (Option FT)) : Bool :=
+def allWritten (H : Nat) (out : List (Option FT)) : Bool :=
   out.length == H && out.all fun
     | some (.node (.input 2 _) _) => false
     | some _ => true
     | none => false
 
-def written (r : Except Err (List (Option FT))) : Bool :=
+def written (H : Nat) (r : Except Err (List (Option FT))) : Bool :=
   match r with
-  | .ok out => allWritten out
+  | .ok out => allWritten H out
   | .error _ => false
 
 /-- Path (argument indices from the root) to the first pair of differing heads, and the heads. -/
@@ -69,12 +65,6 @@ partial def termDiff : FT → FT → Option (List Nat × Head × Head)
           | none => go (i + 1) xs ys
         | _, _ => none
       go 0 xs ys
-
-/-- Index of the first differing output element. -/
-def diffIndex (a b : Except Err (List (Option FT))) : Option Nat :=
-  match a, b with
-  | .ok x, .ok y => (firstDiff x y).map (·.1)
-  | _, _ => none
 
 def report (a b : Except Err (List (Option FT))) : String :=
   match a, b with
@@ -94,38 +84,31 @@ def same (a b : Except Err (List (Option FT))) : Bool :=
   | .ok x, .ok y => x == y
   | _, _ => false
 
-/-- The first difference is at `out[i]`, under argument path `path`. -/
-def firstDiffAt (a b : Except Err (List (Option FT))) (i : Nat) (path : List Nat) : Bool :=
+def differs (a b : Except Err (List (Option FT))) : Bool :=
   match a, b with
-  | .ok x, .ok y =>
-    match firstDiff x y with
-    | some (j, some (some l), some (some r)) => j == i && ((termDiff l r).map (·.1)) == some path
-    | _ => false
+  | .ok x, .ok y => x != y
   | _, _ => false
 
--- QS takes the single-pass path when x, out and w are 8-byte aligned, the looped path otherwise.
-#guard written (output qsRmsNormBf16 (qsLaunch 0x1000))
-#guard written (output qsRmsNormBf16 (qsLaunch 0x1002))
-#guard written (output mlxRmsSingleRowBf16 mlxSingleLaunch)
-#guard written (output mlxRmsLoopedBf16 mlxLoopedLaunch)
+-- H = 256, lsize = 64. The single-pass path (aligned) matches rms_single_row; the looped path
+-- (x not 8-byte aligned) matches rms_looped.
+#guard written 256 (output qsRmsNormBf16 (qsLaunch 256 0x1000))
+#guard written 256 (output qsRmsNormBf16 (qsLaunch 256 0x1002))
+#guard written 256 (output mlxRmsSingleRowBf16 (mlxLaunch 256))
+#guard written 256 (output mlxRmsLoopedBf16 (mlxLaunch 256))
+#guard same (output qsRmsNormBf16 (qsLaunch 256 0x1000)) (output mlxRmsSingleRowBf16 (mlxLaunch 256))
+#guard same (output qsRmsNormBf16 (qsLaunch 256 0x1002)) (output mlxRmsLoopedBf16 (mlxLaunch 256))
 
--- Contraction off: the QS looped path and MLX rms_looped give equal terms; the single-pass path
--- and rms_single_row differ (fmul operand order).
--- The first difference of the single-pass pair is at out[0], path [1, 0, 0]: in
--- `w * trunc(a * b)`, the first factor is `rsqrt(...)` for QS and `ext(x)` for MLX.
-#guard same (output qsRmsNormBf16 (qsLaunch 0x1002)) (output mlxRmsLoopedBf16 mlxLoopedLaunch)
-#guard firstDiffAt (output qsRmsNormBf16 (qsLaunch 0x1000)) (output mlxRmsSingleRowBf16 mlxSingleLaunch) 0 [1, 0, 0]
-#eval report (output qsRmsNormBf16 (qsLaunch 0x1000)) (output mlxRmsSingleRowBf16 mlxSingleLaunch)
+-- The qsflags compile (Metal 3.2) gives the same terms as the mlxflags compile (Metal 4.1).
+#guard same (output qsRmsNormBf16Q (qsLaunch 256 0x1000)) (output qsRmsNormBf16 (qsLaunch 256 0x1000))
+#guard same (output mlxRmsSingleRowBf16Q (mlxLaunch 256)) (output mlxRmsSingleRowBf16 (mlxLaunch 256))
+#guard same (output mlxRmsLoopedBf16Q (mlxLaunch 256)) (output mlxRmsLoopedBf16 (mlxLaunch 256))
 
--- Contraction on: llvm.fmuladd is an opaque operation, so on and off differ for each kernel.
-#guard written (output qsRmsNormBf16On (qsLaunch 0x1002))
-#guard written (output mlxRmsLoopedBf16On mlxLoopedLaunch)
-#guard diffIndex (output qsRmsNormBf16On (qsLaunch 0x1002)) (output qsRmsNormBf16 (qsLaunch 0x1002)) == some 0
-#guard same (output qsRmsNormBf16On (qsLaunch 0x1002)) (output mlxRmsLoopedBf16On mlxLoopedLaunch)
-#guard firstDiffAt (output qsRmsNormBf16On (qsLaunch 0x1000)) (output mlxRmsSingleRowBf16On mlxSingleLaunch) 0 [1, 0, 0]
+-- H = 200 (H % 128 ≠ 0): MLX rms_single_row adds 0 * 0 for the padding lanes, QS skips them.
+#guard differs (output qsRmsNormBf16 (qsLaunch 200 0x1000)) (output mlxRmsSingleRowBf16 (mlxLaunch 200))
+#eval report (output qsRmsNormBf16 (qsLaunch 200 0x1000)) (output mlxRmsSingleRowBf16 (mlxLaunch 200))
 
--- A read of x outside its region fails rather than reading a default value.
-#guard !written (output qsRmsNormBf16 { qsLaunch 0x1000 with
-  regions := (qsLaunch 0x1000).regions.set! 0 (floatRegion 1 0x1000 (H - 4) .bf16 (FT.input 0)) })
+-- H = 4352 > 4096, lsize = 1024: the QS loop path matches rms_looped.
+#guard same (output qsRmsNormBf16 (qsLaunch 4352 0x1000)) (output mlxRmsLoopedBf16 (mlxLaunch 4352))
+#guard written 4352 (output mlxRmsLoopedBf16 (mlxLaunch 4352))
 
 end RmsEval

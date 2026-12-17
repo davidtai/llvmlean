@@ -103,12 +103,13 @@ test "fast-math flags and unsafe FP function attributes fail translation, with t
 
 // Translation tests. Each rule: IR in, expected Lean text out, and a mutation of the IR that must
 // change the text. Registers: %p = 0, %n = 1, %x = 2, %b = 3, %v = 4; the first result is 5.
-// %x, %b and %v are loads from %p. The body starts on line 9.
+// %x, %b and %v are loads from %p. The body starts on line 10.
 const PRELUDE =
     \\@tg = internal addrspace(3) global [4 x float] zeroinitializer, align 4
     \\@cst = internal addrspace(2) global i32 0, align 4
     \\@tginit = internal addrspace(3) global float 1.000000e+00, align 4
     \\@tgzero = internal addrspace(3) global bfloat 0xR0000, align 2
+    \\%struct.P = type { i32, float, [2 x bfloat] }
     \\define void @k(ptr addrspace(1) noundef %p, i32 noundef %n) local_unnamed_addr #0 {
     \\  %x = load float, ptr addrspace(1) %p, align 4
     \\  %b = load bfloat, ptr addrspace(1) %p, align 2
@@ -189,9 +190,17 @@ test "every translation rule: expected Lean term, and a mutation changes it" {
         .{ "  store float %x, ptr addrspace(3) @tg, align 4", "(none, .store .f32 (.reg 2) (.glob 0) 4)", "  store float 0.000000e+00, ptr addrspace(3) @tg, align 4" },
         .{ "  %r = extractelement <4 x bfloat> %v, i64 2", ".extract (.vec 4 .bf16) (.reg 4) (.int 64 2)", "  %r = extractelement <4 x bfloat> %v, i64 3" },
         .{ "  %r = insertelement <4 x bfloat> poison, bfloat %b, i64 0", ".insert (.vec 4 .bf16) (.poison (.vec 4 .bf16)) (.reg 3) (.int 64 0)", "  %r = insertelement <4 x bfloat> zeroinitializer, bfloat %b, i64 0" },
-        .{ "  %r = tail call noundef float @\"\\01air.simd_sum.f32\"(float noundef %x) #1", ".call (.simdSum .f32) [(.reg 2)]", "  %r = tail call noundef float @\"\\01air.rsqrt.f32\"(float noundef %x) #1" },
-        .{ "  %r = call float @\"\\01air.simd_broadcast.f32\"(float %x, i16 noundef zeroext 0)", ".call (.simdBroadcast .f32) [(.reg 2), (.int 16 0)]", "  %r = call float @\"\\01air.simd_broadcast.f32\"(float %x, i16 1)" },
-        .{ "  call void @\"\\01air.wg.barrier\"(i32 2)", "(none, .call .wgBarrier [(.int 32 2)])", "  call void @\"\\01air.wg.barrier\"(i32 1)" },
+        .{ "  %r = tail call noundef float @air.simd_sum.f32(float noundef %x) #1", ".call (.simdSum .f32) [(.reg 2)]", "  %r = tail call noundef float @air.rsqrt.f32(float noundef %x) #1" },
+        .{ "  %r = call float @air.simd_broadcast.f32(float %x, i16 noundef zeroext 0)", ".call (.simdBroadcast .f32) [(.reg 2), (.int 16 0)]", "  %r = call float @air.simd_broadcast.f32(float %x, i16 1)" },
+        .{ "  call void @air.wg.barrier(i32 2, i32 5, i32 1)", "(none, .call .wgBarrier [(.int 32 2), (.int 32 5), (.int 32 1)])", "  call void @air.wg.barrier(i32 1, i32 5, i32 1)" },
+        .{ "  %r = tail call float @air.convert.f.f32.u.i32(i32 %n) #1", ".call .convertF32U32 [(.reg 1)]", "  %r = tail call float @air.convert.f.f32.u.i32(i32 0) #1" },
+        // Typed-pointer IR: pointer types, bitcast, struct GEP, alloca, lifetime, freeze, undef.
+        .{ "  %r = bitcast float addrspace(1)* %p to <4 x bfloat> addrspace(1)*", ".cast .bitcast {} (.ptr 1) (.ptr 1) (.reg 0)", "  %r = bitcast float addrspace(1)* %p to i8 addrspace(1)*\n  %s = add i32 0, 0" },
+        .{ "  %r = getelementptr inbounds %struct.P, %struct.P addrspace(1)* %p, i64 0, i32 2", ".gep true false (.struct [(.int 32), .f32, (.arr 2 .bf16)]) (.reg 0) [((.int 64), (.int 64 0)), ((.int 32), (.int 32 2))]", "  %r = getelementptr inbounds %struct.P, %struct.P addrspace(1)* %p, i64 0, i32 1" },
+        .{ "  %r = alloca [4 x float], align 4", "(some 5, .alloca (.arr 4 .f32) 4)", "  %r = alloca [4 x float], align 16" },
+        .{ "  %r = alloca [4 x float], align 4\n  %q = bitcast [4 x float]* %r to i8*\n  call void @llvm.lifetime.start.p0i8(i64 16, i8* nonnull %q) #1", "(none, .call .lifetimeStart [(.int 64 16), (.reg 6)])", "  %r = alloca [4 x float], align 4\n  %q = bitcast [4 x float]* %r to i8*\n  call void @llvm.lifetime.end.p0i8(i64 16, i8* nonnull %q) #1" },
+        .{ "  %r = freeze float %x", ".freeze .f32 (.reg 2)", "  %r = freeze float 0.000000e+00" },
+        .{ "  %r = insertelement <4 x bfloat> undef, bfloat %b, i32 %n", ".insert (.vec 4 .bf16) (.undef (.vec 4 .bf16)) (.reg 3) (.reg 1)", "  %r = insertelement <4 x bfloat> poison, bfloat %b, i32 %n" },
         .{ "  %r = call float @llvm.fmuladd.f32(float %x, float 2.000000e+00, float %x)", ".call (.fmuladd .f32) [(.reg 2), (.flt .f32 1073741824), (.reg 2)]", "  %r = call float @llvm.fmuladd.f32(float 2.000000e+00, float %x, float %x)" },
     };
     for (rules) |r| try expectRule(a, r[0], r[1], r[2]);
@@ -265,7 +274,7 @@ test "anything outside the subset fails: no default leaf, no dropped construct" 
     for ([_][]const u8{ "fast", "contract", "reassoc", "afn", "arcp", "nnan", "ninf", "nsz" }) |f| {
         try expectReject(a, try std.fmt.allocPrint(a, "  %r = fadd {s} float %x, %x", .{f}), error.FastMathFlag);
         try expectReject(a, try std.fmt.allocPrint(a, "  %r = fptrunc {s} float %x to bfloat", .{f}), error.FastMathFlag);
-        try expectReject(a, try std.fmt.allocPrint(a, "  %r = call {s} float @\"\\01air.rsqrt.f32\"(float %x)", .{f}), error.FastMathFlag);
+        try expectReject(a, try std.fmt.allocPrint(a, "  %r = call {s} float @air.rsqrt.f32(float %x)", .{f}), error.FastMathFlag);
     }
     try expectReject(a, "  %r = select nnan i1 true, float %x, float %x", error.FastMathFlag);
     try expectReject(a, "  %r = phi nsz float [ %x, %0 ]", error.FastMathFlag);
@@ -276,27 +285,36 @@ test "anything outside the subset fails: no default leaf, no dropped construct" 
     try expectReject(a, "  %r = call float @llvm.fma.f32(float %x, float %x, float %x)", error.UnknownCallee);
     try expectReject(a, "  %r = call bfloat @llvm.fmuladd.bf16(bfloat %b, bfloat %b, bfloat %b)", error.UnknownCallee);
     try expectReject(a, "  %r = call float @air.fast_exp.f32(float %x)", error.UnknownCallee);
-    try expectReject(a, "  %r = call float @\"\\01air.fast_rsqrt.f32\"(float %x)", error.UnknownCallee);
-    try expectReject(a, "  %r = call float @\"\\01air.rsqrt.f32\"(float %x, float %x)", error.Malformed);
-    try expectReject(a, "  %r = call float @\"\\01air.rsqrt.f32\"()", error.Malformed);
-    try expectReject(a, "  %r = call float @\"\\01air.rsqrt.f32\"(bfloat %b)", error.Malformed);
-    try expectReject(a, "  %r = call bfloat @\"\\01air.rsqrt.f32\"(float %x)", error.Malformed);
-    try expectReject(a, "  %r = call float @\"\\01air.rsqrt.f32\"(float %x) nounwind", error.Unsupported);
-    try expectReject(a, "  %r = call float @\"\\01air.rsqrt.f32\"(float %x) #2", error.Unsupported);
-    try expectReject(a, "  %r = musttail call float @\"\\01air.rsqrt.f32\"(float %x)", error.Unsupported);
+    try expectReject(a, "  %r = call float @air.fast_rsqrt.f32(float %x)", error.UnknownCallee);
+    // The laptop shim's spelling is not an AIR callee.
+    try expectReject(a, "  %r = call float @\"\\01air.rsqrt.f32\"(float %x)", error.UnknownCallee);
+    // Only the AIR barrier arity, and only pointer-to-pointer bitcasts in one address space.
+    try expectReject(a, "  call void @air.wg.barrier(i32 2)", error.Malformed);
+    try expectReject(a, "  %r = bitcast float %x to i32", error.Unsupported);
+    try expectReject(a, "  %r = bitcast float addrspace(1)* %p to float addrspace(3)*", error.Unsupported);
+    try expectReject(a, "  %r = alloca i32, i32 4, align 4", error.Malformed);
+    try expectReject(a, "  %r = load i32, i32 addrspace(1)* %p, align 4\n  %s = load %struct.nope, %struct.nope* %r, align 4", error.Unsupported);
+    try expectReject(a, "  %r = load i32, void addrspace(1)* %p, align 4", error.Unsupported);
+    try expectReject(a, "  %r = call float @air.rsqrt.f32(float %x, float %x)", error.Malformed);
+    try expectReject(a, "  %r = call float @air.rsqrt.f32()", error.Malformed);
+    try expectReject(a, "  %r = call float @air.rsqrt.f32(bfloat %b)", error.Malformed);
+    try expectReject(a, "  %r = call bfloat @air.rsqrt.f32(float %x)", error.Malformed);
+    try expectReject(a, "  %r = call float @air.rsqrt.f32(float %x) nounwind", error.Unsupported);
+    try expectReject(a, "  %r = call float @air.rsqrt.f32(float %x) #2", error.Unsupported);
+    try expectReject(a, "  %r = musttail call float @air.rsqrt.f32(float %x)", error.Unsupported);
 
     // Unknown instructions have no translation (llvmlean#1 finding: default opaque leaf).
     try expectReject(a, "  %r = fcmp olt float %x, %x", error.Unsupported);
-    try expectReject(a, "  %r = freeze i32 %n", error.Unsupported);
+    try expectReject(a, "  %r = atomicrmw add i32 addrspace(1)* %p, i32 1 seq_cst", error.Unsupported);
     try expectReject(a, "  %r = frem float %x, %x", error.Unsupported);
-    try expectReject(a, "  %r = alloca i32, align 4", error.Unsupported);
+    try expectReject(a, "  %r = alloca i32, align 4, addrspace(5)", error.Unsupported);
     try expectReject(a, "  switch i32 %n, label %d [ i32 0, label %d ]\nd:", error.Unsupported);
     try expectReject(a, "  %r = add i32 %n, 1, !range !3", error.Unsupported);
     try expectReject(a, "  %r = add i32 %n, 1 extra", error.Unsupported);
     try expectReject(a, "  ret i32 %n\nx:", error.Malformed);
 
     // Constants and values.
-    try expectReject(a, "  %r = add i32 %n, undef", error.BadLiteral);
+    try expectReject(a, "  %r = add i32 %n, null", error.BadLiteral);
     try expectReject(a, "  %r = add i32 %n, 4294967296", error.BadLiteral);
     try expectReject(a, "  %r = add i32 %n, %missing", error.UnknownValue);
     try expectReject(a, "  %r = fadd float %x, 1.000000e-50", error.BadLiteral);
@@ -415,7 +433,7 @@ test "function selection, signature and attributes" {
         .{ .meta = "!{ptr @f, !{}, !{!B, !{i32 1, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read\", !\"air.address_space\", i32 2}}}", .err = error.Malformed },
         .{ .meta = "!{ptr @f, !{}, !{!B, !{i32 1, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read\", !\"air.write\", !\"air.address_space\", i32 1}}}", .err = error.Malformed },
         .{ .meta = "!{ptr @f, !{}, !{!B, !{i32 1, !\"air.buffer\", !\"air.location_index\", i32 0, i32 4, !\"air.read\", !\"air.address_space\", i32 1}}}", .err = error.Unsupported },
-        .{ .meta = "!{ptr @f, !{}, !{!B, !{i32 1, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read\", !\"air.address_space\", i32 1, !\"air.struct_type_info\", !{}}}}", .err = error.Unsupported },
+        .{ .meta = "!{ptr @f, !{}, !{!B, !{i32 1, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read\", !\"air.address_space\", i32 1, !\"air.raster_order_group\", i32 0}}}", .err = error.Unsupported },
         .{ .meta = "!{ptr @f, !{}, !{!{i32 0, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read\", !\"air.address_space\", i32 1}, !{i32 1, !\"air.buffer\"}}}", .err = error.Malformed },
         .{ .meta = "!{ptr @f, !{}, !{!B, !{i32 x, !\"air.buffer\"}}}", .err = error.Malformed },
         // entry shape: outputs, unknown extra, too few fields, not a tuple, undefined node, two entries
@@ -445,7 +463,7 @@ test "function selection, signature and attributes" {
     const full = try std.mem.concat(a, u8, &.{ PRELUDE, body, POSTLUDE });
     const m2 = try llvmlean.Module.parse(a, full);
     try testing.expectError(error.Unsupported, translate.translate(a, &m2, "k", "k", &out.writer, &fail));
-    try testing.expectEqual(@as(u32, 9), fail.line);
+    try testing.expectEqual(@as(u32, 10), fail.line);
     try testing.expectEqualStrings("%r = fcmp olt float %x, %x", fail.text);
     try testing.expectEqualStrings("instruction", fail.reason);
 }

@@ -87,7 +87,7 @@ def uninit : Func := { perThread with globals := tgGlobal, blocks := #[{ label :
 /-- Only thread 0 reaches the barrier. -/
 def divergentBarrier : Func := { perThread with blocks := #[
   { label := "%e", insts := #[(some 2, .icmp .eq {} (.int 32) (.reg 1) (.int 32 0))], term := .condbr (.reg 2) 1 2 },
-  { label := "%b", insts := #[(none, .call .wgBarrier [.int 32 2])], term := .br 2 },
+  { label := "%b", insts := #[(none, .call .wgBarrier [.int 32 2, .int 32 5, .int 32 1])], term := .br 2 },
   { label := "%r", insts := #[], term := .retVoid }] }
 
 #guard isErr (runFree divergentBarrier (launch 2))
@@ -101,7 +101,7 @@ def phased (withBarrier : Bool) : Func :=
     (some 3, .gep true true .f32 (.glob 0) [(.int 64, .reg 2)]),
     (some 4, .cast .uitofp {} (.int 32) .f32 (.reg 1)),
     (none, .store .f32 (.reg 4) (.reg 3) 4)]
-  let bar : Array (Option Nat × Inst) := if withBarrier then #[(none, .call .wgBarrier [.int 32 2])] else #[]
+  let bar : Array (Option Nat × Inst) := if withBarrier then #[(none, .call .wgBarrier [.int 32 2, .int 32 5, .int 32 1])] else #[]
   { perThread with
     globals := tgGlobal
     regNames := #["%0", "%1", "%2", "%3", "%4", "%5", "%6", "%7", "%8", "%9"]
@@ -187,6 +187,59 @@ def poisonDiv (y : Nat) : Func := { perThread with blocks := #[{ label := "%e", 
 #guard isErr (runFree (poisonDiv 0) (launch 1))
 #guard isErr (runFree (poisonDiv 0xFFFFFFFF) (launch 1))
 #guard !isErr (runFree (poisonDiv 2) (launch 1))
+
+/-- Runs `insts` in one thread of `perThread`'s signature (%0 = out f32 buffer, %1 = tid);
+    registers 2..9 are free. -/
+def body (insts : Array (Option Nat × Inst)) : Func :=
+  { perThread with
+    regNames := #["%0", "%1", "%2", "%3", "%4", "%5", "%6", "%7", "%8", "%9"]
+    blocks := #[{ label := "%e", term := .retVoid, insts }] }
+
+def out0 (f : Func) : Option (Option FT) :=
+  match runFree f (launch 1) with
+  | .ok mem => (readFloats mem 0 .f32).head?
+  | .error _ => none
+
+-- Private memory: an alloca is per thread; a dynamic-index store then load returns the value.
+#guard out0 (body #[
+  (some 2, .alloca (.arr 4 .f32) 4),
+  (some 3, .gep true false (.arr 4 .f32) (.reg 2) [(.int 64, .int 64 0), (.int 64, .int 64 3)]),
+  (some 4, .load .f32 (.reg 0) 4),
+  (none, .store .f32 (.reg 4) (.reg 3) 4),
+  (some 5, .load .f32 (.reg 3) 4),
+  (none, .store .f32 (.reg 5) (.reg 0) 4)]) == some (some (x 0))
+-- Reading an alloca slot never written, or after lifetime.end, fails.
+#guard out0 (body #[
+  (some 2, .alloca (.arr 4 .f32) 4),
+  (some 3, .load .f32 (.reg 2) 4)]) == none
+#guard out0 (body #[
+  (some 2, .alloca .f32 4),
+  (none, .store .f32 (.flt .f32 0) (.reg 2) 4),
+  (some 3, .cast .bitcast {} (.ptr 0) (.ptr 0) (.reg 2)),
+  (none, .call .lifetimeEnd [.int 64 4, .reg 3]),
+  (some 4, .load .f32 (.reg 2) 4)]) == none
+-- An alloca's address is not modelled (ptrtoint fails), so it cannot escape.
+#guard out0 (body #[
+  (some 2, .alloca .f32 4),
+  (some 3, .cast .ptrtoint {} (.ptr 0) (.int 64) (.reg 2))]) == none
+-- Struct GEP: field 2 of { i32, float, [2 x bfloat] } is at byte 8; a constant struct buffer.
+#guard (fieldOffset [.int 32, .f32, .arr 2 .bf16] 2 0).map (·.1) == some 8
+#guard Ty.size (.struct [.int 32, .bf16, .f32]) == some 12
+#guard Ty.size (.vec 3 .f32) == none
+-- A bitcast across address spaces fails; freeze of poison fails; freeze of a value is the value.
+#guard out0 (body #[(some 2, .cast .bitcast {} (.ptr 1) (.ptr 3) (.reg 0))]) == none
+#guard out0 (body #[(some 2, .freeze .f32 (.undef .f32))]) == none
+#guard out0 (body #[
+  (some 4, .load .f32 (.reg 0) 4),
+  (some 5, .freeze .f32 (.reg 4)),
+  (none, .store .f32 (.reg 5) (.reg 0) 4)]) == some (some (x 0))
+-- air.convert.f.f32.u.i32 is the same node as uitofp; only the (2, 5, 1) barrier is accepted.
+#guard out0 (body #[
+  (some 2, .call .convertF32U32 [.int 32 7]),
+  (none, .store .f32 (.reg 2) (.reg 0) 4)]) == some (some (.node (.ofUInt .f32 32 7) []))
+#guard out0 (body #[(none, .call .wgBarrier [.int 32 2])]) == none
+-- A writeonly parameter cannot be loaded.
+#guard isErr (runFree { perThread with params := #[{ ty := .ptr 1, writeonly := true }, { ty := .int 32 }] } (launch 1))
 
 -- Poison: a branch on poison and a store of poison fail.
 def branchPoison : Func := { perThread with blocks := #[
