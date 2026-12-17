@@ -823,6 +823,10 @@ test "module grammar: top-level entities, attribute groups, metadata" {
     // number. Unbalanced arguments fail.
     const post = try parse(a, "define void @f() addrspace(1) {\n  call float\n  ret void\n}\n");
     try testing.expect(post.functions[0].blocks[0].insts[0].implicit);
+    // A string attribute after the parameters, with or without a value (found by the oracle).
+    const strs = try parse(a, "define void @f() \"k\"=\"v\" \"w\" {\n  ret void\n}\ndeclare void @g() \"k\"=\"v\"\n");
+    try testing.expectEqual(@as(usize, 4), strs.functions[0].post.len);
+    try testing.expectError(error.Syntax, parse(a, "define void @f() \"k\"= {\n  ret void\n}\n"));
     try testing.expectError(error.Syntax, parse(a, "define void @f() foo( {}"));
     try testing.expectError(error.Syntax, parse(a, "define void @f() foo(x {}"));
     try testing.expectEqualStrings("{i32, void ()*, i8*}", try module.typeKey(a, mod.globals[0].vtype.array.elem.*));
@@ -1332,6 +1336,11 @@ test "admission: the run path translates only bytes the manifest admits with a p
     std.crypto.hash.sha2.Sha256.hash("x", &digest, .{});
     const row_x = try std.fmt.allocPrint(a, "{s}\tmaybe\tp\t-\n", .{std.fmt.bytesToHex(digest, .lower)});
     try testing.expectError(error.BadManifest, gate.require(row_x, "x"));
+    // Every row is read: a bad row after the matching one, and a second row for one sha256.
+    const pass_x = try std.fmt.allocPrint(a, "{s}\tpass\tp\t-\n", .{std.fmt.bytesToHex(digest, .lower)});
+    try gate.require(pass_x, "x");
+    try testing.expectError(error.BadManifest, gate.require(try std.mem.concat(a, u8, &.{ pass_x, "abc\tpass\n" }), "x"));
+    try testing.expectError(error.BadManifest, gate.require(try std.mem.concat(a, u8, &.{ pass_x, pass_x }), "x"));
 }
 
 test "full modules: the binding, and source changes that must change the term" {

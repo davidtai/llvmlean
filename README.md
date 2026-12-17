@@ -50,4 +50,21 @@ bash test-cli.sh                      # the CLI and its admission gate
 ruby test-category.rb
 bash test-lean.sh                     # translate the admitted RMSNorm kernels and evaluate them in Lean 4.32.2
 bash admission/admission.sh check     # LLVM 16.0.4 re-checks every manifest row
+bash test-oracle.sh [GROUP-PREFIX]    # llvmlean reads verified IR as LLVM 16.0.4 does
 ```
+
+`test-oracle.sh` is a test-only oracle; LLVM never enters the translator. `oracle.zig generate` writes the families, all from the meaning table:
+
+- each instruction row with each of its flags once and twice, each other flag and each fast-math flag;
+- each primitive with each declaration and call-site attribute dropped, added, repeated or moved between its group and an inline attribute, the group split, the other `tail` marker, a calling convention, the name quoted and the function type spelled out;
+- the kernel's attributes and parameter attributes the same way;
+- each attachment kind, named metadata, builtin and compile option, with escaped spellings;
+- escaped spellings in every namespace, comments with decoy text, and rejoins (one line, one token per line) of every admitted module.
+
+A table row without a family does not compile: the templates switch over every `Rule`, `CastRule` and attachment kind, and the other families loop over their tables. For each case:
+
+- the dialect is `module.dialectOf`'s; a non-AIR case must not translate;
+- if LLVM 16.0.4 rejects the case (exit code or stderr, as at admission), it is only counted: admission owns validity;
+- if LLVM accepts it, llvmlean accepts it or reports it outside the table, never as invalid IR;
+- if llvmlean accepts it, LLVM's re-print (typed pointers kept) translates to the same terms, or is outside the table: LLVM 16 prints `memory(none)` where Apple prints `readnone`. So the oracle cannot see a meaning gap that the re-print does not change; the exact table and its review cover those;
+- a `same-*` case keeps the program, so it must translate exactly as its group's base.

@@ -61,7 +61,13 @@ check)
     pass=0
     fail=0
     bad=0
-    while IFS=$'\t' read -r sha v file expect; do
+    while IFS=$'\t' read -r sha v file expect extra; do
+        # The same row form as the gate (gate.zig): four columns, a sha256, a verdict.
+        if [[ -n $extra || -z $expect || ! $sha =~ ^[0-9a-f]{64}$ || ! $v =~ ^(pass|fail)$ ]]; then
+            echo "check: malformed row for $file" >&2
+            bad=$((bad + 1))
+            continue
+        fi
         if [[ ! -f $dir/$file ]]; then
             echo "check: $file is missing" >&2
             bad=$((bad + 1))

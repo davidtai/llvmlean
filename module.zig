@@ -263,6 +263,16 @@ pub fn dialectOf(triple: ?S) Dialect {
     return if (std.mem.startsWith(u8, t, "air64")) .air else .unknown;
 }
 
+/// The dialect of a lexed module: `dialectOf` its first `target triple = "..."` line, wherever
+/// that line is. The parser and the test oracle both decide the dialect here.
+pub fn dialectOfTokens(a: Allocator, toks: []const Tok) Dialect {
+    for (toks, 0..) |t, i| {
+        if (i + 3 < toks.len and t.is(.word, "target") and toks[i + 1].is(.word, "triple") and toks[i + 2].is(.punct, "=") and toks[i + 3].kind == .string)
+            return dialectOf(lex.unescape(a, toks[i + 3].text) catch null);
+    }
+    return .unknown;
+}
+
 pub const Module = struct {
     toks: []const Tok,
     layout: ?DataLayout = null,
@@ -1557,9 +1567,11 @@ const Parser = struct {
                 }
                 continue;
             }
-            if (t.kind == .string and defined) {
-                // `section "..."`, `gc "..."`, `prefix`: string arguments of a preceding word.
+            if (t.kind == .string) {
+                // A string attribute `"key"` or `"key"="value"`, or the string argument of a
+                // preceding word (`section "..."`, `gc "..."`).
                 self.c.i += 1;
+                if (self.c.eatPunct('=')) _ = try self.stringValue();
                 continue;
             }
             break;
@@ -1908,12 +1920,7 @@ pub fn parse(a: Allocator, src: S, fail: *Failure) Error!Module {
     };
     var p: Parser = .{ .a = a, .c = .{ .toks = toks }, .fail = fail, .m = .{ .toks = toks } };
     // The dialect is known before any entity is parsed: the triple may come after them.
-    for (toks, 0..) |t, i| {
-        if (i + 3 < toks.len and t.is(.word, "target") and toks[i + 1].is(.word, "triple") and toks[i + 2].is(.punct, "=") and toks[i + 3].kind == .string) {
-            p.m.dialect = dialectOf(lex.unescape(a, toks[i + 3].text) catch null);
-            break;
-        }
-    }
+    p.m.dialect = dialectOfTokens(a, toks);
     try p.parseModule();
     try p.checkReferences();
     try uniqueMetadata(a, &p.m);
