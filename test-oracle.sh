@@ -9,13 +9,16 @@
 #   - LLVM 16.0.4 `llvm-as` judges it: pass = exit 0 and empty stderr, as at admission;
 #   - LLVM passes => llvmlean accepts it, or reports it outside the table (Unsupported,
 #     FastMathFlag, UnknownCallee), never as invalid IR;
-#   - llvmlean accepts => LLVM's re-print (`llvm-as | llvm-dis`, typed pointers kept) translates
-#     to the same terms, or is outside the table (LLVM 16 prints `memory(...)` where Apple
-#     prints `readnone`, so a re-printed primitive declaration is outside it);
-#   - a `same-*` case keeps the program, so it translates exactly as its group's base.
+#   - every function that translates must translate to the same term from LLVM's re-print
+#     (`llvm-as | llvm-dis`, typed pointers kept, LLVM 16's `memory(...)` mapped back to the
+#     older spelling Apple's compiler writes); any other result disagrees;
+#   - a `same-*` case keeps the program, so it translates exactly as its group's base; a case
+#     that changes the program and translates must give another term than its base;
+#   - every group with a case that translates has at least one function compared with its
+#     re-print, and on a full run every function that test-lean.sh evaluates was compared.
 #
 #   test-oracle.sh [GROUP-PREFIX]   runs the groups whose names start with GROUP-PREFIX (all
-#                                   by default); the counts must be non-zero only for a full run.
+#                                   by default); the totals must be non-zero only for a full run.
 set -euo pipefail
 shopt -s nullglob
 dir=$(cd -P "$(dirname "$0")" && pwd)
@@ -39,27 +42,32 @@ reprint() { # file out
     "$bin/llvm-as" -opaque-pointers=0 -o "$work/re.bc" "$1" && "$bin/llvm-dis" -opaque-pointers=0 -o "$2" "$work/re.bc"
 }
 
+mismatch() { # name message
+    echo "MISMATCH $1: $2" >&2
+    fail=$((fail + 1))
+}
+
 cases=0
 fail=0
 compared=0
-reprint_outside=0
+functions=0
 same=0
+differ=0
 rejected=0
 refused=0
+: >"$work/translated-groups"
+: >"$work/compared-groups"
+: >"$work/compared-functions"
 for f in "$work/gen/$prefix"*.ll; do
     name=$(basename "$f" .ll)
     group=${name%%__*}
+    case=${name#*__}
     cases=$((cases + 1))
     ours=$("$o" verdict "$f")
     dialect=${ours%% *}
     ours=${ours#* }
     if [[ $dialect != air ]]; then
-        if [[ $ours == accept ]]; then
-            echo "MISMATCH $name: a $dialect module translates" >&2
-            fail=$((fail + 1))
-        else
-            refused=$((refused + 1))
-        fi
+        if [[ $ours == accept ]]; then mismatch "$name" "a $dialect module translates"; else refused=$((refused + 1)); fi
         continue
     fi
     if ! llvm_pass "$f"; then
@@ -67,35 +75,60 @@ for f in "$work/gen/$prefix"*.ll; do
         continue
     fi
     case $ours in
-        accept)
-            reprint "$f" "$work/re.ll"
-            if [[ $("$o" verdict "$work/re.ll") == "air accept" ]]; then
-                if ! "$o" compare "$f" "$work/re.ll" >/dev/null; then
-                    echo "MISMATCH $name: LLVM's re-print translates differently" >&2
-                    fail=$((fail + 1))
-                    continue
-                fi
-                compared=$((compared + 1))
-            else
-                reprint_outside=$((reprint_outside + 1))
-            fi ;;
-        outside*) ;;
+        accept | outside*) ;;
         *)
-            echo "MISMATCH $name: LLVM 16.0.4 accepts it, llvmlean: $ours" >&2
-            fail=$((fail + 1))
+            mismatch "$name" "LLVM 16.0.4 accepts it, llvmlean: $ours"
             continue ;;
     esac
-    if [[ ${name#*__} == same-* ]]; then
-        if ! "$o" compare "$work/gen/${group}__base.ll" "$f" >/dev/null; then
-            echo "MISMATCH $name: a spelling that keeps the program changes the term" >&2
-            fail=$((fail + 1))
+    # Every function that translates, compared with LLVM's reading.
+    if ! reprint "$f" "$work/re.ll" 2>"$work/re.err"; then
+        mismatch "$name" "LLVM accepts it but does not re-print it: $(head -1 "$work/re.err")"
+        continue
+    fi
+    if ! res=$("$o" reprint-compare "$f" "$work/re.ll" 2>"$work/rc.err"); then
+        mismatch "$name" "$(head -1 "$work/rc.err")"
+        continue
+    fi
+    n=${res#compared }
+    n=${n%%:*}
+    if [[ $n -gt 0 ]]; then
+        echo "$group" >>"$work/translated-groups"
+        echo "$group" >>"$work/compared-groups"
+        compared=$((compared + 1))
+        functions=$((functions + n))
+        tr ' ' '\n' <<<"${res#*:}" >>"$work/compared-functions"
+    elif [[ $ours == accept ]]; then
+        echo "$group" >>"$work/translated-groups"
+    fi
+    base=$work/gen/${group}__base.ll
+    if [[ $case == same-* ]]; then
+        if ! "$o" compare "$base" "$f" >/dev/null 2>&1; then
+            mismatch "$name" "a spelling that keeps the program changes the term"
             continue
         fi
         same=$((same + 1))
+    elif [[ $case != base && $ours == accept ]]; then
+        # A change to the program that translates must change the term: nothing is dropped.
+        if "$o" compare "$base" "$f" >/dev/null 2>&1; then
+            mismatch "$name" "translates to its base's term, so a construct was dropped"
+            continue
+        fi
+        differ=$((differ + 1))
     fi
 done
 
-echo "oracle: $cases cases: $compared same terms after LLVM's re-print, $reprint_outside re-prints outside the table, $same same-program spellings equal to their base, $rejected rejected by LLVM 16.0.4, $refused non-AIR refused; $fail disagree"
+# Every group with a case that translates had a function compared with its re-print.
+for g in $(sort -u "$work/translated-groups"); do
+    grep -qx "$g" "$work/compared-groups" || mismatch "$g" "no function of the group was compared with LLVM's re-print"
+done
+# On a full run, every function test-lean.sh evaluates was compared.
+if [[ -z $prefix || $prefix == full* ]]; then
+    for fn in $(awk '$1 == "emit" { print $3 }' "$dir/test-lean.sh"); do
+        grep -qx "$fn" "$work/compared-functions" || mismatch "$fn" "a test-lean.sh function was never compared with LLVM's re-print"
+    done
+fi
+
+echo "oracle: $cases cases: $functions functions in $compared cases equal to LLVM's re-print, $same same-program spellings equal to their base, $differ changes with another term, $rejected rejected by LLVM 16.0.4, $refused non-AIR refused; $fail disagree"
 [[ $fail -eq 0 && $cases -gt 0 ]]
 # Not vacuous on a full run: each kind of check ran.
-[[ -n $prefix ]] || [[ $compared -gt 0 && $same -gt 0 && $rejected -gt 0 && $refused -gt 0 ]]
+[[ -n $prefix ]] || [[ $compared -gt 0 && $same -gt 0 && $differ -gt 0 && $rejected -gt 0 && $refused -gt 0 ]]

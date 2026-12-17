@@ -16,6 +16,10 @@
 //!   oracle compare A B          translates every defined function of A and of B and fails on
 //!                               any difference, translation errors included. Numbered names
 //!                               compare modulo LLVM's dense renumbering.
+//!   oracle reprint-compare ORIG RE
+//!                               RE is LLVM's re-print of ORIG: every function that translates
+//!                               in ORIG must translate to the same term in RE, with LLVM 16's
+//!                               `memory(...)` mapped back to the spelling Apple's compiler writes.
 //!
 //! A table row without a family does not compile: the instruction templates switch over every
 //! `module.Rule` and `module.CastRule`, the attachment nodes over every `module.ATTACHMENTS`
@@ -121,6 +125,85 @@ fn compare(io: std.Io, a: Allocator, a_path: S, b_path: S) !void {
         n += 1;
     }
     try out(io, try std.fmt.allocPrint(a, "same terms: {d}\n", .{n}));
+}
+
+/// LLVM 16 reads the older memory attributes and prints `memory(...)` (its upgrade rule). Each
+/// form of that rule maps back to the older spelling, which Apple's compiler writes and the table
+/// lists. Any other `memory(...)` stays, and the comparison then fails.
+const MEMORY_SPELLINGS = [_][2]S{
+    .{ "memory(none)", "readnone" },
+    .{ "memory(read)", "readonly" },
+    .{ "memory(write)", "writeonly" },
+    .{ "memory(argmem: readwrite)", "argmemonly" },
+    .{ "memory(argmem: read)", "argmemonly readonly" },
+    .{ "memory(argmem: write)", "argmemonly writeonly" },
+    .{ "memory(inaccessiblemem: readwrite)", "inaccessiblememonly" },
+    .{ "memory(argmem: readwrite, inaccessiblemem: readwrite)", "inaccessiblemem_or_argmemonly" },
+};
+
+/// LLVM gives an intrinsic (`llvm.*`) the attributes of its own definition, not those of the
+/// declaration's text (it drops the `mustprogress` that Apple's compiler writes), so its
+/// re-printed declaration says nothing about how LLVM read the text. In `re`, the declaration of
+/// each intrinsic is replaced by `orig`'s, with `orig`'s attribute groups under new ids. Every
+/// other declaration stays as LLVM printed it.
+fn keepIntrinsicDeclarations(a: Allocator, orig: *const module.Module, re: *module.Module) !void {
+    const offset: u32 = 1_000_000;
+    const fns = try a.dupe(module.Function, re.functions);
+    for (fns) |*g| {
+        if (g.defined or g.ident.numbered or !std.mem.startsWith(u8, g.ident.bytes, "llvm.")) continue;
+        const sym = (try orig.symbol(a, g.name)) orelse continue;
+        if (sym != .function) continue;
+        var f = orig.functions[sym.function];
+        var post: std.ArrayList(module.Tok) = .empty;
+        for (f.post) |t| {
+            if (t.kind != .attr) {
+                try post.append(a, t);
+                continue;
+            }
+            const id = try std.fmt.parseInt(u32, t.text[1..], 10);
+            try re.attr_groups.put(a, id + offset, orig.attr_groups.get(id).?);
+            try post.append(a, .{ .kind = .attr, .text = try std.fmt.allocPrint(a, "#{d}", .{id + offset}), .line = t.line, .col = t.col });
+        }
+        f.post = post.items;
+        g.* = f;
+    }
+    re.functions = fns;
+}
+
+/// LLVM's re-print RE of ORIG must read as ORIG does: every defined function that translates in
+/// ORIG translates to the same term in RE (its `memory(...)` attributes mapped back by
+/// `MEMORY_SPELLINGS`). Any other result, a translation error included, is a disagreement.
+/// Prints `compared N:` and the names compared.
+fn reprintCompare(io: std.Io, a: Allocator, orig_path: S, re_path: S) !void {
+    var fail: module.Failure = .{};
+    const orig = try module.parse(a, try read(io, a, orig_path), &fail);
+    var text = try read(io, a, re_path);
+    for (MEMORY_SPELLINGS) |m| text = try std.mem.replaceOwned(u8, a, text, m[0], m[1]);
+    var re = module.parse(a, text, &fail) catch |err| {
+        std.debug.print("oracle: llvmlean rejects LLVM's re-print: {s} ({s} at {d}:{d})\n", .{ @errorName(err), fail.reason, fail.line, fail.col });
+        std.process.exit(1);
+    };
+    try keepIntrinsicDeclarations(a, &orig, &re);
+    var names: std.ArrayList(u8) = .empty;
+    var n: usize = 0;
+    for (orig.functions) |*f| {
+        if (!f.defined) continue;
+        const t1 = try term(a, &orig, f);
+        if (std.mem.startsWith(u8, t1, "error ")) continue;
+        const sym = (try re.symbol(a, f.name)) orelse {
+            std.debug.print("oracle: {s} is missing from the re-print\n", .{f.name.text});
+            std.process.exit(1);
+        };
+        const g = &re.functions[sym.function];
+        const t2 = try term(a, &re, g);
+        if (!std.mem.eql(u8, try unnumbered(a, t1), try unnumbered(a, t2))) {
+            std.debug.print("oracle: {s}: the re-print translates differently ({s})\n--- original\n{s}\n--- re-print\n{s}\n", .{ f.name.text, try reason(a, &re, g), t1, t2 });
+            std.process.exit(1);
+        }
+        n += 1;
+        try names.print(a, " {s}", .{f.ident.bytes});
+    }
+    try out(io, try std.fmt.allocPrint(a, "compared {d}:{s}\n", .{ n, names.items }));
 }
 
 // THE FAMILIES
@@ -421,13 +504,16 @@ const Gen = struct {
         const buf = "float addrspace(1)* noundef \"air-buffer-no-alias\" %buf";
         for (module.KERNEL_PTR_PARAM_ATTRS) |at| {
             const spelled = if (std.mem.eql(u8, at, "align")) "align 4" else if (std.mem.eql(u8, at, "dereferenceable")) "dereferenceable(4)" else at;
-            const once = try std.fmt.allocPrint(self.a, "float addrspace(1)* {s} %buf", .{spelled});
-            try self.write("kernel", try std.fmt.allocPrint(self.a, "ptr-param-{s}", .{at}), try self.sub(b, buf, once));
+            // An attribute the base already has: only its repeat is a new case.
+            if (std.mem.indexOf(u8, buf, at) == null) {
+                const once = try std.fmt.allocPrint(self.a, "float addrspace(1)* {s} %buf", .{spelled});
+                try self.write("kernel", try std.fmt.allocPrint(self.a, "ptr-param-{s}", .{at}), try self.sub(b, buf, once));
+            }
             const twice = try std.fmt.allocPrint(self.a, "float addrspace(1)* {s} {s} %buf", .{ spelled, spelled });
             try self.write("kernel", try std.fmt.allocPrint(self.a, "ptr-param-{s}-twice", .{at}), try self.sub(b, buf, twice));
         }
         for (module.KERNEL_INT_PARAM_ATTRS ++ [_]S{ "align 4", "readonly", "zeroext" }) |at| {
-            try self.write("kernel", try std.fmt.allocPrint(self.a, "int-param-{s}", .{at}), try self.sub(b, "i32 noundef %tid", try std.fmt.allocPrint(self.a, "i32 {s} %tid", .{at})));
+            if (!std.mem.eql(u8, at, "noundef")) try self.write("kernel", try std.fmt.allocPrint(self.a, "int-param-{s}", .{at}), try self.sub(b, "i32 noundef %tid", try std.fmt.allocPrint(self.a, "i32 {s} %tid", .{at})));
             try self.write("kernel", try std.fmt.allocPrint(self.a, "int-param-{s}-twice", .{at}), try self.sub(b, "i32 noundef %tid", try std.fmt.allocPrint(self.a, "i32 {s} {s} %tid", .{ at, at })));
         }
         try self.write("kernel", "linkage-internal", try self.sub(b, "define void @k", "define internal void @k"));
@@ -553,6 +639,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(a);
     if (args.len == 3 and std.mem.eql(u8, args[1], "verdict")) return verdict(init.io, a, args[2]);
     if (args.len == 4 and std.mem.eql(u8, args[1], "compare")) return compare(init.io, a, args[2], args[3]);
+    if (args.len == 4 and std.mem.eql(u8, args[1], "reprint-compare")) return reprintCompare(init.io, a, args[2], args[3]);
     if (args.len == 3 and std.mem.eql(u8, args[1], "generate")) {
         var g: Gen = .{ .a = a, .io = init.io, .dir = args[2] };
         try g.instructions();
@@ -563,6 +650,6 @@ pub fn main(init: std.process.Init) !void {
         try g.admitted();
         return out(init.io, try std.fmt.allocPrint(a, "cases: {d}\n", .{g.count}));
     }
-    std.debug.print("usage: oracle generate OUTDIR | verdict FILE | compare A B\n", .{});
+    std.debug.print("usage: oracle generate OUTDIR | verdict FILE | compare A B | reprint-compare ORIG RE\n", .{});
     std.process.exit(2);
 }
