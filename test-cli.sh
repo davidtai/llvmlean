@@ -1,132 +1,61 @@
 #!/usr/bin/env bash
-# End-to-end CLI smoke test for llvmlean: dump.sh (pre-InstCombine -O0 Clang IR),
-# extract.zig (algebra + expr_tree + --audit + --inventory), and mutate.sh.
+# End-to-end CLI test for llvmlean: dump.sh (Clang IR) with --audit, --lean on the RMSNorm
+# fixtures with source mutations that must change the Lean term, and --inventory.
 set -euo pipefail
 dir=$(cd -P "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 zig build-exe "$dir/extract.zig" -O Debug -femit-bin="$work/llvmlean-extract"
+x=$work/llvmlean-extract
 
-# 1. Real Clang pre-InstCombine (-O0 -gline-tables-only -ffp-contract=off) C source -> .ll
+# 1. Real Clang IR passes --audit; -ffast-math IR fails it.
 cat > "$work/kernel.c" <<'C'
-extern float ext_rsqrt(float x);
-extern float ext_round_bf16(float x);
-
-float scale_ordered(float w, float x, float inv) {
-    float scaled = ext_round_bf16(x * inv);
-    return w * scaled;
-}
-
-float inv_ordered(float total, float width, float eps) {
-    return ext_rsqrt(total / width + eps);
-}
+float scale(float w, float x, float inv) { return w * (x * inv); }
 C
-
 bash "$dir/dump.sh" --lang c --opt 0 "$work/kernel.c" > "$work/kernel.ll"
-"$work/llvmlean-extract" --audit "$work/kernel.ll"
-
-cat > "$work/spec.json" <<'JSON'
-{
-  "mode": "precise",
-  "emit": "algebra",
-  "lean_output": "Out.lean",
-  "sites_output": "Out.tsv",
-  "spans_output": "Out.spans",
-  "header": "namespace Smoke\n",
-  "footer": "end Smoke\n",
-  "calls": [
-    { "callee": "@ext_rsqrt", "op": "op.rsqrt", "arity": 1 },
-    { "callee": "@ext_round_bf16", "op": "op.T", "arity": 1 }
-  ],
-  "declarations": [
-    {
-      "name": "inv_ordered",
-      "rules": [
-        { "name": "invTerm", "params": ["total", "width", "eps"], "select_kind": "ret" }
-      ]
-    },
-    {
-      "name": "scale_ordered",
-      "rules": [
-        { "name": "scaleTerm", "params": ["w", "x", "inv"], "select_kind": "ret" }
-      ]
-    }
-  ]
-}
-JSON
-
-"$work/llvmlean-extract" "$work/spec.json" "$work" "$work/kernel.ll"
-grep -Fq "def invTerm {α : Type} (op : Arithmetic α) (total width eps : α) := (op.rsqrt (op.add (op.div total width) eps))" "$work/Out.lean"
-grep -Fq "def scaleTerm {α : Type} (op : Arithmetic α) (w x inv : α) := (op.mul w (op.T (op.mul x inv)))" "$work/Out.lean"
-grep -Fq "kernel.c:" "$work/Out.tsv"
-
-# 2. Mutate cast order in source -> extracted Lean expression must change!
-bash "$dir/mutate.sh" "$work/kernel.c" "ext_round_bf16(x * inv)" "(x * inv)" "$work/mutated.c"
-bash "$dir/dump.sh" --lang c --opt 0 "$work/mutated.c" > "$work/mutated.ll"
-"$work/llvmlean-extract" "$work/spec.json" "$work" "$work/mutated.ll"
-grep -Fq "def scaleTerm {α : Type} (op : Arithmetic α) (w x inv : α) := (op.mul w (op.mul x inv))" "$work/Out.lean"
-
-# 3. Fast-math compilation (`-ffast-math`) must be rejected by --audit in precise mode!
+"$x" --audit "$work/kernel.ll"
 bash "$dir/dump.sh" --lang c --opt 1 --flag -ffast-math "$work/kernel.c" > "$work/fast.ll"
-if "$work/llvmlean-extract" --audit "$work/fast.ll" >"$work/audit.log" 2>&1; then
-    echo "Expected --audit to reject -ffast-math IR" >&2
+if "$x" --audit "$work/fast.ll" >"$work/audit.log" 2>&1; then
+    echo "expected --audit to reject -ffast-math IR" >&2
     exit 1
 fi
 grep -Eq "FastMathFlagForbidden|UnsafeFpAttrForbidden" "$work/audit.log"
 
-# 4. Real Clang -O0 reduction loop: extracts step function `acc + v * v` and refuses post-loop cross-block load.
-cat > "$work/loop.c" <<'C'
-float sum_sq(const float *x, int n) {
-    float acc = 0.0f;
-    for (int i = 0; i < n; ++i) {
-        float v = x[i];
-        acc = acc + v * v;
-    }
-    return acc;
+# 2. --lean on the QS RMSNorm fixture; each mutation of the IR must change the Lean term.
+qs=$dir/testdata/rms/qs_rms_bf16.contract-off.ll
+fn=_Z20qs_rms_norm_mlx_bf16PU3AS1Ku6__bf16S0_PU3AS1u6__bf16RU3AS215QsRmsNormParamsjjjjj
+"$x" --lean "$qs" "$fn" qs > "$work/base.lean"
+grep -Fq "def qs : Llvmlean.Func where" "$work/base.lean"
+mutation() {
+    bash "$dir/mutate.sh" "$qs" "$1" "$2" "$work/mut.ll"
+    "$x" --lean "$work/mut.ll" "$fn" qs > "$work/mut.lean"
+    if cmp -s "$work/base.lean" "$work/mut.lean"; then
+        echo "mutation '$1' -> '$2' did not change the Lean term" >&2
+        exit 1
+    fi
 }
-C
-bash "$dir/dump.sh" --lang c --opt 0 "$work/loop.c" > "$work/loop.ll"
-cat > "$work/loop_spec.json" <<'JSON'
-{
-  "mode": "precise",
-  "emit": "algebra",
-  "lean_output": "Loop.lean",
-  "declarations": [
-    {
-      "name": "sum_sq",
-      "rules": [
-        { "name": "sumSqStep", "params": ["acc", "v"], "select_kind": "opcode", "select_match": "fadd" }
-      ]
-    }
-  ]
-}
-JSON
-"$work/llvmlean-extract" "$work/loop_spec.json" "$work" "$work/loop.ll"
-grep -Fq "def sumSqStep {α : Type} (op : Arithmetic α) (acc v : α) := (op.add acc (op.mul v v))" "$work/Loop.lean"
+mutation "%50 = fmul float %49, %49" "%50 = fmul float %49, %52"
+mutation "%54 = fadd float %50, %53" "%54 = fadd float %53, %50"
+mutation "%166 = fptrunc float %165 to bfloat" "%166 = fptrunc float %164 to bfloat"
+mutation "%99 = or disjoint i64 %69, 3" "%99 = or disjoint i64 %69, 2"
+mutation "%116 = icmp ult i32 %6, 33" "%116 = icmp ult i32 %6, 32"
+mutation "tail call void @\"\\01air.wg.barrier\"(i32 noundef 2) #2" "tail call void @\"\\01air.wg.barrier\"(i32 noundef 1) #2"
 
-cat > "$work/loop_bad_spec.json" <<'JSON'
-{
-  "mode": "precise",
-  "emit": "algebra",
-  "lean_output": "BadLoop.lean",
-  "declarations": [
-    {
-      "name": "sum_sq",
-      "rules": [
-        { "name": "badRet", "params": [], "select_kind": "ret" }
-      ]
-    }
-  ]
-}
-JSON
-if "$work/llvmlean-extract" "$work/loop_bad_spec.json" "$work" "$work/loop.ll" >"$work/loop_bad.log" 2>&1; then
-    echo "Expected cross-block post-loop load to be rejected" >&2
+# 3. A fast-math flag or an unknown callee anywhere in the function fails translation.
+bash "$dir/mutate.sh" "$qs" "%120 = fdiv float %115, %119" "%120 = fdiv arcp float %115, %119" "$work/arcp.ll"
+if "$x" --lean "$work/arcp.ll" "$fn" qs >/dev/null 2>"$work/arcp.log"; then
+    echo "expected arcp to be rejected" >&2
     exit 1
 fi
-grep -Fq "CrossBlockSlotLoad" "$work/loop_bad.log"
+grep -Fq "FastMathFlag: arcp" "$work/arcp.log"
+bash "$dir/mutate.sh" "$qs" "air.rsqrt.f32" "air.fast_rsqrt.f32" "$work/fast_rsqrt.ll"
+if "$x" --lean "$work/fast_rsqrt.ll" "$fn" qs >/dev/null 2>&1; then
+    echo "expected air.fast_rsqrt.f32 to be rejected" >&2
+    exit 1
+fi
 
-# 5. Inventory smoke.
-"$work/llvmlean-extract" --inventory "$work/kernel.ll" | grep -Fq $'\tfmul\tfmul\t'
+# 4. Inventory.
+"$x" --inventory "$work/kernel.ll" | grep -Fq $'\tfmul\tfmul\t'
 
-echo "llvmlean CLI smoke tests passed"
+echo "llvmlean CLI tests passed"

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 const std = @import("std");
 const llvmlean = @import("root.zig");
+const translate = @import("translate.zig");
 const testing = std.testing;
 
 const STRICT_IR =
@@ -31,87 +32,26 @@ const STRICT_IR =
     \\!17 = !DILocation(line: 30, column: 5, scope: !4)
 ;
 
-test "parse module, strict fast-math audit, algebra and expr_tree lowering" {
+test "parse module, strict fast-math audit, exact function lookup, inventory" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
 
     const mod = try llvmlean.Module.parse(a, STRICT_IR);
     try testing.expectEqual(@as(usize, 1), mod.functions.len);
+    try testing.expectError(error.EmptyIr, llvmlean.Module.parse(a, " \n"));
 
     var diag: llvmlean.Diagnostic = .{};
     try llvmlean.auditModuleFastMath(&mod, null, .precise, &diag);
     try llvmlean.auditModuleFastMath(&mod, "norm_kernel", .precise, &diag);
     try testing.expectError(error.FunctionNotFound, llvmlean.auditModuleFastMath(&mod, "missing", .precise, &diag));
 
-    const func = mod.findFunction("norm_kernel", false).?;
-    try testing.expect(mod.findFunction("norm_", true) != null);
+    const func = mod.findFunction("norm_kernel").?;
+    try testing.expect(mod.findFunction("norm_") == null);
     try testing.expectEqualStrings("norm.hpp", func.loc.file);
+    try testing.expectEqual(@as(u32, 23), func.insts[2].loc.line);
+    try testing.expectEqual(@as(u32, 12), func.insts[2].loc.column);
 
-    const calls = [_]llvmlean.CallRule{
-        .{ .callee = "@air.rsqrt.f32", .op = "op.rsqrt", .arity = 1 },
-    };
-    const alg_cfg: llvmlean.LowerConfig = .{
-        .format = .algebra,
-        .calls = &calls,
-    };
-
-    const inv = try llvmlean.lowerRule(a, func, alg_cfg, .{
-        .name = "invTerm",
-        .params = &.{ "total", "width", "eps" },
-        .select_kind = "call",
-        .select_match = "@air.rsqrt.f32(",
-    });
-    try testing.expectEqualStrings("(op.rsqrt (op.add (op.div total width) eps))", inv.lean_expr);
-    try testing.expectEqualStrings("norm.hpp", inv.loc.file);
-    try testing.expectEqual(@as(u32, 23), inv.loc.line);
-    try testing.expectEqual(@as(u32, 12), inv.loc.column);
-
-    const scale = try llvmlean.lowerRule(a, func, alg_cfg, .{
-        .name = "scaleTerm",
-        .params = &.{ "w", "x", "inv" },
-        .select_kind = "opcode",
-        .select_match = "fmul",
-        .select_require_operand_op = "fpext",
-        .stop_patterns = &.{"@air.rsqrt.f32"},
-    });
-    try testing.expectEqualStrings("(op.mul w (op.T (op.mul x inv)))", scale.lean_expr);
-    try testing.expectEqualStrings("def scaleTerm {α : Type} (op : Arithmetic α) (w x inv : α) := (op.mul w (op.T (op.mul x inv)))\n", scale.lean_def);
-
-    // Without stop_patterns, the full composed expression expands across inv -> (w, x, total, width, eps).
-    const fused = try llvmlean.lowerRule(a, func, alg_cfg, .{
-        .name = "fusedTerm",
-        .params = &.{ "w", "x", "total", "width", "eps" },
-        .select_kind = "store",
-    });
-    try testing.expectEqualStrings("(op.mul w (op.T (op.mul x (op.rsqrt (op.add (op.div total width) eps)))))", fused.lean_expr);
-
-    // Same IR lowered to ExprTree form (preserving explicit bf16ToF32 widening!).
-    const et_calls = [_]llvmlean.CallRule{
-        .{ .callee = "@air.rsqrt.f32", .op = "ExprTree.preciseRsqrt", .arity = 1 },
-    };
-    const et_cfg: llvmlean.LowerConfig = .{
-        .format = .expr_tree,
-        .calls = &et_calls,
-    };
-    const et_inv = try llvmlean.lowerRule(a, func, et_cfg, .{
-        .name = "invTree",
-        .params = &.{ "total", "width", "eps" },
-        .select_kind = "call",
-        .select_match = "@air.rsqrt.f32(",
-    });
-    try testing.expectEqualStrings("(ExprTree.preciseRsqrt (ExprTree.f32Add (ExprTree.f32Div total width) eps))", et_inv.lean_expr);
-    try testing.expectEqualStrings("def invTree (total width eps : ExprTree) := (ExprTree.preciseRsqrt (ExprTree.f32Add (ExprTree.f32Div total width) eps))\n", et_inv.lean_def);
-
-    const et_scale = try llvmlean.lowerRule(a, func, et_cfg, .{
-        .name = "scaleTree",
-        .params = &.{ "w", "x", "inv" },
-        .select_kind = "store",
-        .stop_patterns = &.{"@air.rsqrt.f32"},
-    });
-    try testing.expectEqualStrings("(ExprTree.f32Mul w (ExprTree.bf16ToF32 (ExprTree.f32ToBf16 (ExprTree.f32Mul x inv))))", et_scale.lean_expr);
-
-    // Inventory emission.
     var inv_buf = std.Io.Writer.Allocating.init(a);
     try llvmlean.emitInventory(&inv_buf.writer, "norm.ll", &mod);
     try testing.expect(std.mem.indexOf(u8, inv_buf.written(), "norm.ll\t") != null);
@@ -141,11 +81,9 @@ test "reject all 8 instruction fast-math flags and all 5 unsafe FP function attr
         try testing.expectEqualStrings("bad_fmf", diag.function);
         try testing.expectEqualStrings("k.hpp", diag.loc.file);
         try testing.expectEqual(@as(u32, 9), diag.loc.line);
-        // Allowed only in explicit fast mode.
         try llvmlean.auditModuleFastMath(&mod, null, .fast, null);
     }
 
-    // Reject fast-math flags on FP call instructions (e.g. `tail call afn float @air.rsqrt.f32(...)`).
     const call_fmf_ir =
         \\define float @bad_call(float %x) {
         \\  %r = tail call afn float @air.rsqrt.f32(float %x), !dbg !2
@@ -161,7 +99,6 @@ test "reject all 8 instruction fast-math flags and all 5 unsafe FP function attr
     try testing.expectEqualStrings("afn", cdiag.flag);
     try testing.expectEqual(@as(u32, 4), cdiag.loc.line);
 
-    // Reject all 5 function-level unsafe/approx FP attributes via `#0` attribute group (like AIR output).
     const bad_attrs = [_][]const u8{
         "\"unsafe-fp-math\"=\"true\"",
         "\"approx-func-fp-math\"=\"true\"",
@@ -183,384 +120,279 @@ test "reject all 8 instruction fast-math flags and all 5 unsafe FP function attr
         try testing.expectError(error.UnsafeFpAttrForbidden, llvmlean.auditModuleFastMath(&mod, null, .precise, &diag));
         try testing.expectEqualStrings(attr, diag.flag);
         try testing.expectEqualStrings("air::kernel", diag.function);
+        // The translator refuses the same attributes.
+        var fail: translate.Failure = .{};
+        var out = std.Io.Writer.Allocating.init(a);
+        try testing.expectError(error.Unsupported, translate.translate(a, &mod, "air::kernel", "k", &out.writer, &fail));
     }
 }
 
-test "pre-InstCombine -O0 alloca/store/load forwarding preserves exact operand order" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
+// Translation tests. Each rule: IR in, expected Lean text out, and a mutation of the IR that must
+// change the text. Registers: %p = 0, %n = 1, %x = 2, %b = 3, %v = 4; the first result is 5.
+const PRELUDE =
+    \\@tg = internal addrspace(3) global [4 x float] zeroinitializer, align 4
+    \\@cst = internal addrspace(2) global i32 0, align 4
+    \\define void @k(ptr addrspace(1) noundef %p, i32 noundef %n, float %x, bfloat %b, <4 x bfloat> %v) local_unnamed_addr #0 {
+    \\
+;
+const POSTLUDE =
+    \\
+    \\  ret void
+    \\}
+    \\attributes #0 = { mustprogress nounwind "no-trapping-math"="true" "target-cpu"="x" }
+    \\attributes #1 = { nounwind }
+    \\attributes #2 = { nounwind "denormal-fp-math"="preserve-sign" }
+    \\
+;
 
-    const o0_ir =
-        \\define float @scale_o0(float %w, float %x, float %inv) {
-        \\entry:
-        \\  %w.addr = alloca float, align 4
-        \\  %x.addr = alloca float, align 4
-        \\  %inv.addr = alloca float, align 4
-        \\  %scaled = alloca float, align 4
-        \\  store float %w, ptr %w.addr, align 4
-        \\  store float %x, ptr %x.addr, align 4
-        \\  store float %inv, ptr %inv.addr, align 4
-        \\  %0 = load float, ptr %x.addr, align 4
-        \\  %1 = load float, ptr %inv.addr, align 4
-        \\  %mul = fmul float %0, %1
-        \\  %trunc = fptrunc float %mul to bfloat
-        \\  %ext = fpext bfloat %trunc to float
-        \\  store float %ext, ptr %scaled, align 4
-        \\  %2 = load float, ptr %w.addr, align 4
-        \\  %3 = load float, ptr %scaled, align 4
-        \\  %res = fmul float %2, %3
-        \\  ret float %res
-        \\}
-    ;
-    const mod = try llvmlean.Module.parse(a, o0_ir);
-    const func = mod.findFunction("scale_o0", false).?;
-
-    // Strict positional order (leaf_first = false): exact source order `w * T(x * inv)`.
-    const term = try llvmlean.lowerRule(a, func, .{ .format = .algebra }, .{
-        .name = "scaleO0",
-        .params = &.{ "w", "x", "inv" },
-        .select_kind = "ret",
-    });
-    try testing.expectEqualStrings("(op.mul w (op.T (op.mul x inv)))", term.lean_expr);
-
-    // Swapping `(w * x) * inv` reassociation produces a DIFFERENT Lean expression.
-    const reassoc_ir =
-        \\define float @reassoc_o0(float %w, float %x, float %inv) {
-        \\entry:
-        \\  %m1 = fmul float %w, %x
-        \\  %m2 = fmul float %m1, %inv
-        \\  ret float %m2
-        \\}
-    ;
-    const rmod = try llvmlean.Module.parse(a, reassoc_ir);
-    const rterm = try llvmlean.lowerRule(a, rmod.findFunction("reassoc_o0", false).?, .{}, .{
-        .name = "reassoc",
-        .params = &.{ "w", "x", "inv" },
-        .select_kind = "ret",
-    });
-    try testing.expectEqualStrings("(op.mul (op.mul w x) inv)", rterm.lean_expr);
+fn lean(a: std.mem.Allocator, body: []const u8) ![]const u8 {
+    const ir = try std.mem.concat(a, u8, &.{ PRELUDE, body, POSTLUDE });
+    const mod = try llvmlean.Module.parse(a, ir);
+    var out = std.Io.Writer.Allocating.init(a);
+    var fail: translate.Failure = .{};
+    try translate.translate(a, &mod, "k", "k", &out.writer, &fail);
+    return out.written();
 }
 
-test "InstCombine leaf_first, 1.0/sqrt, fneg, fsub, 3-arg fma, opaque calls, and error paths" {
+fn expectRule(a: std.mem.Allocator, body: []const u8, expected: []const u8, mutated: []const u8) !void {
+    const got = try lean(a, body);
+    if (std.mem.indexOf(u8, got, expected) == null) {
+        std.debug.print("expected `{s}` in:\n{s}\n", .{ expected, got });
+        return error.TestExpectedEqual;
+    }
+    const got_mut = try lean(a, mutated);
+    try testing.expect(!std.mem.eql(u8, got, got_mut));
+}
+
+fn expectReject(a: std.mem.Allocator, body: []const u8, err: translate.Error) !void {
+    try testing.expectError(err, lean(a, body));
+}
+
+test "every translation rule: expected Lean term, and a mutation changes it" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
 
-    // -O1 IR where InstCombine placed complex subexpression before simple leaf `w`,
-    // plus `1.0 / sqrt(...)`, `fsub`, `fneg`, 3-arg `@llvm.fma.f32`, and opaque load helper.
+    const rules = [_][3][]const u8{
+        .{ "  %r = add nuw nsw i32 %n, 7", "(some 5, .ibin .add { nuw := true, nsw := true } 32 (.reg 1) (.int 32 7))", "  %r = add nuw i32 %n, 7" },
+        .{ "  %r = sub i32 %n, -1", "(some 5, .ibin .sub {} 32 (.reg 1) (.int 32 4294967295))", "  %r = sub i32 -1, %n" },
+        .{ "  %r = mul i32 %n, %n", ".ibin .mul {} 32 (.reg 1) (.reg 1)", "  %r = shl i32 %n, %n" },
+        .{ "  %r = or disjoint i32 %n, 1", ".ibin .or { disjoint := true } 32", "  %r = or i32 %n, 1" },
+        .{ "  %r = lshr exact i32 %n, 2", ".ibin .lshr { exact := true } 32", "  %r = ashr exact i32 %n, 2" },
+        .{ "  %r = and i32 %n, 3", ".ibin .and {} 32", "  %r = xor i32 %n, 3" },
+        .{ "  %r = udiv i32 %n, 3", ".ibin .udiv {} 32", "  %r = urem i32 %n, 3" },
+        .{ "  %r = sdiv i32 %n, 3", ".ibin .sdiv {} 32", "  %r = srem i32 %n, 3" },
+        .{ "  %r = icmp samesign ult i32 %n, 3", ".icmp .ult { samesign := true } (.int 32) (.reg 1) (.int 32 3)", "  %r = icmp samesign ule i32 %n, 3" },
+        .{ "  %r = icmp eq i32 %n, 0", ".icmp .eq {} (.int 32)", "  %r = icmp ne i32 %n, 0" },
+        .{ "  %r = fadd float %x, 1.000000e+00", ".fbin .fadd .f32 (.reg 2) (.flt .f32 1065353216)", "  %r = fadd float 1.000000e+00, %x" },
+        .{ "  %r = fmul bfloat %b, %b", ".fbin .fmul .bf16 (.reg 3) (.reg 3)", "  %r = fmul bfloat %b, 0xR3F80" },
+        .{ "  %r = fdiv float %x, 0x3FF0000000000000", ".fbin .fdiv .f32 (.reg 2) (.flt .f32 1065353216)", "  %r = fdiv float %x, 0x4000000000000000" },
+        .{ "  %r = fsub float %x, -0.000000e+00", ".fbin .fsub .f32 (.reg 2) (.flt .f32 2147483648)", "  %r = fsub float %x, 0.000000e+00" },
+        .{ "  %r = fneg float %x", ".fneg .f32 (.reg 2)", "  %r = fneg float 0.000000e+00" },
+        .{ "  %r = fpext bfloat %b to float", ".cast .fpext {} .bf16 .f32 (.reg 3)", "  %r = fpext bfloat 0xR0000 to float" },
+        .{ "  %r = fptrunc float %x to bfloat", ".cast .fptrunc {} .f32 .bf16 (.reg 2)", "  %r = fptrunc float 1.000000e+00 to bfloat" },
+        .{ "  %r = zext nneg i32 %n to i64", ".cast .zext { nneg := true } (.int 32) (.int 64) (.reg 1)", "  %r = zext i32 %n to i64" },
+        .{ "  %r = trunc nuw i32 %n to i16", ".cast .trunc { nuw := true } (.int 32) (.int 16) (.reg 1)", "  %r = trunc nsw i32 %n to i16" },
+        .{ "  %r = sext i32 %n to i64", ".cast .sext {} (.int 32) (.int 64)", "  %r = sext i32 %n to i48" },
+        .{ "  %r = uitofp i32 %n to float", ".cast .uitofp {} (.int 32) .f32 (.reg 1)", "  %r = sitofp i32 %n to float" },
+        .{ "  %r = ptrtoint ptr addrspace(1) %p to i64", ".cast .ptrtoint {} (.ptr 1) (.int 64) (.reg 0)", "  %r = ptrtoint ptr addrspace(1) %p to i32" },
+        .{ "  %r = select i1 true, float %x, float 0.000000e+00", ".select .f32 (.int 1 1) (.reg 2) (.flt .f32 0)", "  %r = select i1 false, float %x, float 0.000000e+00" },
+        // llvmlean#1 finding: an index change (i + 0 vs i + 1) must change the term.
+        .{ "  %r = getelementptr inbounds nuw bfloat, ptr addrspace(1) %p, i64 1", ".gep true true .bf16 (.reg 0) [((.int 64), (.int 64 1))]", "  %r = getelementptr inbounds nuw bfloat, ptr addrspace(1) %p, i64 0" },
+        .{ "  %i = add i64 0, 0\n  %r = getelementptr [4 x float], ptr addrspace(3) @tg, i64 0, i64 %i", ".gep false false (.arr 4 .f32) (.glob 0) [((.int 64), (.int 64 0)), ((.int 64), (.reg 5))]", "  %i = add i64 0, 0\n  %r = getelementptr [4 x float], ptr addrspace(3) @tg, i64 1, i64 %i" },
+        .{ "  %r = load bfloat, ptr addrspace(1) %p, align 2, !tbaa !3", ".load .bf16 (.reg 0) 2", "  %r = load bfloat, ptr addrspace(1) %p, align 4" },
+        .{ "  %r = load <4 x bfloat>, ptr addrspace(1) %p, align 8", ".load (.vec 4 .bf16) (.reg 0) 8", "  %r = load <2 x bfloat>, ptr addrspace(1) %p, align 8" },
+        .{ "  store float %x, ptr addrspace(3) @tg, align 4", "(none, .store .f32 (.reg 2) (.glob 0) 4)", "  store float 0.000000e+00, ptr addrspace(3) @tg, align 4" },
+        .{ "  %r = extractelement <4 x bfloat> %v, i64 2", ".extract (.vec 4 .bf16) (.reg 4) (.int 64 2)", "  %r = extractelement <4 x bfloat> %v, i64 3" },
+        .{ "  %r = insertelement <4 x bfloat> poison, bfloat %b, i64 0", ".insert (.vec 4 .bf16) (.poison (.vec 4 .bf16)) (.reg 3) (.int 64 0)", "  %r = insertelement <4 x bfloat> zeroinitializer, bfloat %b, i64 0" },
+        .{ "  %r = tail call noundef float @\"\\01air.simd_sum.f32\"(float noundef %x) #1", ".call (.simdSum .f32) [(.reg 2)]", "  %r = tail call noundef float @\"\\01air.rsqrt.f32\"(float noundef %x) #1" },
+        .{ "  %r = call float @\"\\01air.simd_broadcast.f32\"(float %x, i16 noundef zeroext 0)", ".call (.simdBroadcast .f32) [(.reg 2), (.int 16 0)]", "  %r = call float @\"\\01air.simd_broadcast.f32\"(float %x, i16 1)" },
+        .{ "  call void @\"\\01air.wg.barrier\"(i32 2)", "(none, .call .wgBarrier [(.int 32 2)])", "  call void @\"\\01air.wg.barrier\"(i32 1)" },
+    };
+    for (rules) |r| try expectRule(a, r[0], r[1], r[2]);
+}
+
+test "header, globals, blocks, phi and branches translate whole" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
     const ir =
-        \\define float @combo(float %a, float %b, float %c, ptr addrspace(1) %p) {
-        \\  %ld = call float @load_elem(ptr addrspace(1) %p)
-        \\  %s = call float @llvm.sqrt.f32(float %a)
-        \\  %rs = fdiv float 1.000000e+00, %s
-        \\  %neg = fneg float %b
-        \\  %diff = fsub float %neg, %c
-        \\  %fma = musttail call float @llvm.fma.f32(float %ld, float %rs, float %diff)
-        \\  %mul1 = fmul float %ld, %rs
-        \\  %rd = fptrunc float %mul1 to bfloat
-        \\  %ex = fpext bfloat %rd to float
-        \\  %instcomb = fmul float %ex, %a
-        \\  %badcall = notail call float @unknown_intrinsic(float %a)
-        \\  ret float %fma
+        \\@sums = linkonce_odr local_unnamed_addr addrspace(3) global [32 x float] zeroinitializer, align 4
+        \\define linkonce_odr void @loop(ptr addrspace(2) noundef readonly align 4 captures(none) dereferenceable(16) %0, i32 %1) #0 {
+        \\  %3 = icmp eq i32 %1, 0
+        \\  br i1 %3, label %9, label %4
+        \\
+        \\4:                                                ; preds = %2, %4
+        \\  %5 = phi i32 [ 0, %2 ], [ %7, %4 ]
+        \\  %6 = phi float [ 0.000000e+00, %2 ], [ %8, %4 ]
+        \\  %7 = add nuw i32 %5, 1
+        \\  %8 = fadd float %6, 1.000000e+00
+        \\  %10 = icmp ult i32 %7, %1
+        \\  br i1 %10, label %4, label %9, !llvm.loop !5
+        \\
+        \\9:
+        \\  store float 0.000000e+00, ptr addrspace(3) @sums, align 4
+        \\  ret void
         \\}
+        \\attributes #0 = { nounwind }
     ;
     const mod = try llvmlean.Module.parse(a, ir);
-    const func = mod.findFunction("combo", false).?;
-
-    const calls = [_]llvmlean.CallRule{
-        .{ .callee = "@llvm.fma.f32", .op = "ExprTree.f32Fma", .arity = 3 },
+    var out = std.Io.Writer.Allocating.init(a);
+    var fail: translate.Failure = .{};
+    try translate.translate(a, &mod, "loop", "loopFn", &out.writer, &fail);
+    const got = out.written();
+    const expected = [_][]const u8{
+        "def loopFn : Llvmlean.Func where",
+        "{ ty := (.ptr 2), readonly := true, align := some 4, nocapture := true, deref := some 16 }",
+        "{ name := \"@sums\", ty := (.arr 32 .f32), space := 3, align := 4 }",
+        "regNames := #[\"%0\", \"%1\", \"%3\", \"%5\", \"%6\", \"%7\", \"%8\", \"%10\"]",
+        "{ label := \"%2\", insts := #[(some 2, .icmp .eq {} (.int 32) (.reg 1) (.int 32 0))], term := .condbr (.reg 2) 2 1 }",
+        "(some 3, .phi (.int 32) [((.int 32 0), 0), ((.reg 5), 1)])",
+        "(some 4, .phi .f32 [((.flt .f32 0), 0), ((.reg 6), 1)])",
+        "term := .condbr (.reg 7) 1 2 }",
+        "{ label := \"%9\", insts := #[(none, .store .f32 (.flt .f32 0) (.glob 0) 4)], term := .retVoid }",
     };
-    const opaque_calls = [_][]const u8{"@load_elem"};
-    const custom_casts = [_]llvmlean.CastRule{
-        .{ .from_ty = "float", .to_ty = "bfloat", .op = "op.T", .transparent = false },
-        .{ .from_ty = "bfloat", .to_ty = "float", .op = "", .transparent = true },
-    };
-
-    // Test 1.0/sqrt + fneg + fsub + 3-arg fma + opaque leaf call in expr_tree mode.
-    const et = try llvmlean.lowerRule(a, func, .{
-        .format = .expr_tree,
-        .calls = &calls,
-        .opaque_leaf_calls = &opaque_calls,
-        .div_one_sqrt_op = "ExprTree.preciseRsqrt",
-    }, .{
-        .name = "comboFma",
-        .params = &.{ "ld", "a", "b", "c" },
-        .select_kind = "ret",
-    });
-    try testing.expectEqualStrings(
-        "(ExprTree.f32Fma ld (ExprTree.preciseRsqrt a) (ExprTree.f32Sub (ExprTree.f32Neg b) c))",
-        et.lean_expr,
-    );
-
-    // Test explicit `leaf_first: true` for InstCombine `complex * leaf` -> `leaf * complex` without reassociation.
-    const ic = try llvmlean.lowerRule(a, func, .{
-        .format = .algebra,
-        .casts = &custom_casts,
-        .opaque_leaf_calls = &opaque_calls,
-        .div_one_sqrt_op = "op.rsqrt",
-    }, .{
-        .name = "instCombScale",
-        .params = &.{ "a", "ld" },
-        .select_kind = "ssa",
-        .select_match = "%instcomb",
-        .leaf_first = true,
-    });
-    try testing.expectEqualStrings("(op.mul a (op.T (op.mul ld (op.rsqrt a))))", ic.lean_expr);
-
-    // Test strict_calls rejects unmapped intrinsic.
-    try testing.expectError(error.UnsupportedCall, llvmlean.lowerRule(a, func, .{ .strict_calls = true }, .{
-        .name = "bad",
-        .params = &.{"a"},
-        .select_kind = "ssa",
-        .select_match = "%badcall",
-    }));
-
-    // Test strict_calls = false treats unmapped call as leaf.
-    const loose = try llvmlean.lowerRule(a, func, .{ .strict_calls = false }, .{
-        .name = "loose",
-        .params = &.{"u"},
-        .select_kind = "ssa",
-        .select_match = "%badcall",
-    });
-    try testing.expectEqualStrings("u", loose.lean_expr);
-
-    // Test LeafCountMismatch, TermNotFound, EmptyIr, occurrence selection, and max_depth truncation.
-    try testing.expectError(error.LeafCountMismatch, llvmlean.lowerRule(a, func, .{
-        .opaque_leaf_calls = &opaque_calls,
-        .div_one_sqrt_op = "op.rsqrt",
-    }, .{
-        .name = "wrongCount",
-        .params = &.{"only_one"},
-        .select_kind = "opcode",
-        .select_match = "fmul",
-        .select_occurrence = 0,
-    }));
-    try testing.expectError(error.TermNotFound, llvmlean.lowerRule(a, func, .{}, .{
-        .name = "missing",
-        .params = &.{"x"},
-        .select_kind = "ssa",
-        .select_match = "%nope",
-    }));
-    try testing.expectError(error.EmptyIr, llvmlean.Module.parse(a, "  \n\t "));
-
-    const shallow = try llvmlean.lowerRule(a, func, .{}, .{
-        .name = "shallow",
-        .params = &.{"x"},
-        .select_kind = "ssa",
-        .select_match = "%neg",
-        .max_depth = 0,
-    });
-    try testing.expectEqualStrings("x", shallow.lean_expr);
+    for (expected) |e| {
+        if (std.mem.indexOf(u8, got, e) == null) {
+            std.debug.print("expected `{s}` in:\n{s}\n", .{ e, got });
+            return error.TestExpectedEqual;
+        }
+    }
+    // `unreachable` and an unconditional branch.
+    try testing.expect(std.mem.indexOf(u8, try lean(a, "  br label %next\nnext:\n  unreachable\nend:"), "term := .unreachable") != null);
 }
 
-test "loop reduction step (mem2reg phi and -O0), reject linear cross-block forwarding" {
+test "anything outside the subset fails: no default leaf, no dropped construct" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
 
-    // 1. mem2reg SSA reduction loop: loop-header phi is a loop-carried parameter, never collapsed to 0.0.
-    const phi_loop_ir =
-        \\define float @sum_sq_ssa(ptr addrspace(1) %x, i32 %n) {
-        \\entry:
-        \\  br label %for.cond
-        \\for.cond:                                         ; preds = %for.body, %entry
-        \\  %acc = phi float [ 0.000000e+00, %entry ], [ %acc.next, %for.body ]
-        \\  %i = phi i32 [ 0, %entry ], [ %i.next, %for.body ]
-        \\  %cmp = icmp slt i32 %i, %n
-        \\  br i1 %cmp, label %for.body, label %for.end
-        \\for.body:                                         ; preds = %for.cond
-        \\  %ptr = getelementptr float, ptr addrspace(1) %x, i32 %i
-        \\  %v = load float, ptr addrspace(1) %ptr
-        \\  %sq = fmul float %v, %v
-        \\  %acc.next = fadd float %acc, %sq
-        \\  %i.next = add i32 %i, 1
-        \\  br label %for.cond
-        \\for.end:                                          ; preds = %for.cond
-        \\  ret float %acc
-        \\}
-    ;
-    const phi_mod = try llvmlean.Module.parse(a, phi_loop_ir);
-    const phi_fn = phi_mod.findFunction("sum_sq_ssa", false).?;
+    // Fast-math flags on every float instruction kind (llvmlean#1 finding: fmuladd/fast audit).
+    for ([_][]const u8{ "fast", "contract", "reassoc", "afn", "arcp", "nnan", "ninf", "nsz" }) |f| {
+        try expectReject(a, try std.fmt.allocPrint(a, "  %r = fadd {s} float %x, %x", .{f}), error.FastMathFlag);
+        try expectReject(a, try std.fmt.allocPrint(a, "  %r = fptrunc {s} float %x to bfloat", .{f}), error.FastMathFlag);
+        try expectReject(a, try std.fmt.allocPrint(a, "  %r = call {s} float @\"\\01air.rsqrt.f32\"(float %x)", .{f}), error.FastMathFlag);
+    }
+    try expectReject(a, "  %r = select nnan i1 true, float %x, float %x", error.FastMathFlag);
+    try expectReject(a, "  %r = phi nsz float [ %x, %0 ]", error.FastMathFlag);
+    try expectReject(a, "  %r = fneg fast float %x", error.FastMathFlag);
 
-    const step = try llvmlean.lowerRule(a, phi_fn, .{ .format = .algebra }, .{
-        .name = "sumSqStep",
-        .params = &.{ "acc", "v" },
-        .select_kind = "opcode",
-        .select_match = "fadd",
-    });
-    try testing.expectEqualStrings("(op.add acc (op.mul v v))", step.lean_expr);
+    // Only the listed callees exist (llvmlean#1 finding: llvm.fmuladd, air.fast_*).
+    try expectReject(a, "  %r = call float @llvm.fmuladd.f32(float %x, float %x, float %x)", error.UnknownCallee);
+    try expectReject(a, "  %r = call float @air.fast_exp.f32(float %x)", error.UnknownCallee);
+    try expectReject(a, "  %r = call float @\"\\01air.fast_rsqrt.f32\"(float %x)", error.UnknownCallee);
+    try expectReject(a, "  %r = call float @\"\\01air.rsqrt.f32\"(float %x, float %x)", error.Malformed);
+    try expectReject(a, "  %r = call float @\"\\01air.rsqrt.f32\"()", error.Malformed);
+    try expectReject(a, "  %r = call float @\"\\01air.rsqrt.f32\"(bfloat %b)", error.Malformed);
+    try expectReject(a, "  %r = call bfloat @\"\\01air.rsqrt.f32\"(float %x)", error.Malformed);
+    try expectReject(a, "  %r = call float @\"\\01air.rsqrt.f32\"(float %x) nounwind", error.Unsupported);
+    try expectReject(a, "  %r = call float @\"\\01air.rsqrt.f32\"(float %x) #2", error.Unsupported);
+    try expectReject(a, "  %r = musttail call float @\"\\01air.rsqrt.f32\"(float %x)", error.Unsupported);
 
-    // Directly lowering the phi itself (or post-loop return of phi) must be refused, never collapsed to 0.0.
-    try testing.expectError(error.UnresolvedPhiMerge, llvmlean.lowerRule(a, phi_fn, .{}, .{
-        .name = "badPhiRet",
-        .params = &.{"acc"},
-        .select_kind = "ret",
-    }));
+    // Unknown instructions have no translation (llvmlean#1 finding: default opaque leaf).
+    try expectReject(a, "  %r = fcmp olt float %x, %x", error.Unsupported);
+    try expectReject(a, "  %r = freeze i32 %n", error.Unsupported);
+    try expectReject(a, "  %r = frem float %x, %x", error.Unsupported);
+    try expectReject(a, "  %r = alloca i32, align 4", error.Unsupported);
+    try expectReject(a, "  switch i32 %n, label %d [ i32 0, label %d ]\nd:", error.Unsupported);
+    try expectReject(a, "  %r = add i32 %n, 1, !range !3", error.Unsupported);
+    try expectReject(a, "  %r = add i32 %n, 1 extra", error.Unsupported);
+    try expectReject(a, "  ret i32 %n\nx:", error.Malformed);
 
-    // 2. -O0 reduction loop: pre-loop `store 0.0, %acc` MUST NOT forward into %header or %exit.
-    const o0_loop_ir =
-        \\define float @sum_sq_o0(ptr addrspace(1) %x, i32 %n) {
-        \\entry:
-        \\  %acc = alloca float, align 4
-        \\  %v.slot = alloca float, align 4
-        \\  store float 0.000000e+00, ptr %acc, align 4
-        \\  br label %header
-        \\header:                                           ; preds = %body, %entry
-        \\  %a = load float, ptr %acc, align 4
-        \\  %cmp = icmp slt i32 0, %n
-        \\  br i1 %cmp, label %body, label %exit
-        \\body:                                             ; preds = %header
-        \\  %ld = load float, ptr addrspace(1) %x, align 4
-        \\  store float %ld, ptr %v.slot, align 4
-        \\  %v1 = load float, ptr %v.slot, align 4
-        \\  %v2 = load float, ptr %v.slot, align 4
-        \\  %sq = fmul float %v1, %v2
-        \\  %a2 = fadd float %a, %sq
-        \\  store float %a2, ptr %acc, align 4
-        \\  br label %header
-        \\exit:                                             ; preds = %header
-        \\  %out = load float, ptr %acc, align 4
-        \\  ret float %out
-        \\}
-    ;
-    const o0_mod = try llvmlean.Module.parse(a, o0_loop_ir);
-    const o0_fn = o0_mod.findFunction("sum_sq_o0", false).?;
+    // Constants and values.
+    try expectReject(a, "  %r = add i32 %n, undef", error.BadLiteral);
+    try expectReject(a, "  %r = add i32 %n, 4294967296", error.BadLiteral);
+    try expectReject(a, "  %r = add i32 %n, %missing", error.UnknownValue);
+    try expectReject(a, "  %r = fadd float %x, 1.000000e-50", error.BadLiteral);
+    try expectReject(a, "  %r = fadd float %x, 0x7FF8000000000000", error.BadLiteral);
+    try expectReject(a, "  %r = fadd float %x, 0x3FF", error.BadLiteral);
+    try expectReject(a, "  %r = fadd float %x, 0xZZZZZZZZZZZZZZZZ", error.BadLiteral);
+    try expectReject(a, "  %r = fadd float %x, one", error.BadLiteral);
+    try expectReject(a, "  %r = fadd bfloat %b, 1.0", error.BadLiteral);
+    try expectReject(a, "  %r = fadd bfloat %b, 0xRZZZZ", error.BadLiteral);
+    try expectReject(a, "  store ptr addrspace(1) null, ptr addrspace(1) %p, align 8", error.Unsupported);
+    try expectReject(a, "  %r = load i32, ptr addrspace(2) @cst, align 4", error.Unsupported);
+    try expectReject(a, "  %r = load i32, ptr addrspace(3) @nope, align 4", error.UnknownValue);
+    try expectReject(a, "  %r = add i32 %n, 1\n  %r = add i32 %n, 2", error.Malformed);
 
-    // Negative test: old linear forwarding would have aliased %a and %out to `0.000000e+00`!
-    // Both must be rejected with CrossBlockSlotLoad.
-    try testing.expectError(error.CrossBlockSlotLoad, llvmlean.lowerRule(a, o0_fn, .{}, .{
-        .name = "headerLoad",
-        .params = &.{},
-        .select_kind = "ssa",
-        .select_match = "%a",
-    }));
-    try testing.expectError(error.CrossBlockSlotLoad, llvmlean.lowerRule(a, o0_fn, .{}, .{
-        .name = "exitLoad",
-        .params = &.{},
-        .select_kind = "ret",
-    }));
+    // Types.
+    try expectReject(a, "  %r = fadd half %x, %x", error.Unsupported);
+    try expectReject(a, "  %r = add i128 %n, %n", error.Unsupported);
+    try expectReject(a, "  %r = load ptr addrspace(5), ptr addrspace(1) %p, align 8", error.Unsupported);
+    try expectReject(a, "  %r = add <4 x i32> %n, %n", error.Unsupported);
+    try expectReject(a, "  %r = fadd <4 x bfloat> %v, %v", error.Unsupported);
+    try expectReject(a, "  %r = load <2 x ptr>, ptr addrspace(1) %p, align 8", error.Unsupported);
+    try expectReject(a, "  %r = fpext <4 x bfloat> %v to <4 x float>", error.Unsupported);
+    try expectReject(a, "  %r = select <4 x i1> %v, float %x, float %x", error.Unsupported);
 
-    // Loop body step extracts `acc + (v * v)` (with %a as loop-carried `acc`, NEVER `0.0`).
-    const o0_step = try llvmlean.lowerRule(a, o0_fn, .{ .format = .algebra }, .{
-        .name = "o0Step",
-        .params = &.{ "acc", "v" },
-        .select_kind = "opcode",
-        .select_match = "fadd",
-    });
-    try testing.expectEqualStrings("(op.add acc (op.mul v v))", o0_step.lean_expr);
+    // Flags and memory forms outside the subset.
+    try expectReject(a, "  %r = and nuw i32 %n, 1", error.Unsupported);
+    try expectReject(a, "  %r = load volatile i32, ptr addrspace(1) %p, align 4", error.Unsupported);
+    try expectReject(a, "  store atomic i32 %n, ptr addrspace(1) %p, align 4", error.Unsupported);
+    try expectReject(a, "  %r = getelementptr nusw i8, ptr addrspace(1) %p, i64 1", error.Unsupported);
+    try expectReject(a, "  %r = getelementptr i8, <2 x ptr> %v, i64 1", error.Unsupported);
+    try expectReject(a, "  %r = getelementptr i8, ptr addrspace(1) %p, float %x", error.Unsupported);
+    try expectReject(a, "  %r = icmp olt i32 %n, %n", error.Malformed);
+    try expectReject(a, "  %r = icmp eq float %x, %x", error.Unsupported);
+    try expectReject(a, "  br label %nowhere", error.UnknownLabel);
+    try expectReject(a, "  %r = phi i32 [ 0, %nowhere ]", error.UnknownLabel);
 }
 
-test "two-arm branch slot/phi merge rejected, select extracted, intra-block call/write invalidates forward" {
+test "function selection, signature and attributes" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
 
-    // 1. -O0 two-arm branch writing a slot -> merge load must be refused (CrossBlockSlotLoad).
-    const branch_slot_ir =
-        \\define float @branch_slot(i1 %c, float %x, float %y) {
-        \\entry:
-        \\  %res = alloca float, align 4
-        \\  br i1 %c, label %then, label %else
-        \\then:
-        \\  %t = fmul float %x, %x
-        \\  store float %t, ptr %res, align 4
-        \\  br label %merge
-        \\else:
-        \\  %e = fadd float %x, %y
-        \\  store float %e, ptr %res, align 4
-        \\  br label %merge
-        \\merge:
-        \\  %v = load float, ptr %res, align 4
-        \\  ret float %v
+    const ir =
+        \\define void @kernel_a(i32 %n) {
+        \\  ret void
         \\}
+        \\define void @kernel_ab(i32 %n) {
+        \\  ret void
+        \\}
+        \\define i32 @returns(i32 %n) {
+        \\  ret i32 %n
+        \\}
+        \\define void @nonnull_param(ptr nonnull %p) {
+        \\  ret void
+        \\}
+        \\define void @section_attr(i32 %n) section "x" {
+        \\  ret void
+        \\}
+        \\define void @denormal(i32 %n) #2 {
+        \\  ret void
+        \\}
+        \\define void @dbg(i32 %n) !dbg !4 {
+        \\  ret void
+        \\}
+        \\attributes #2 = { nounwind "denormal-fp-math"="preserve-sign" }
     ;
-    const bs_mod = try llvmlean.Module.parse(a, branch_slot_ir);
-    const bs_fn = bs_mod.findFunction("branch_slot", false).?;
-    try testing.expectError(error.CrossBlockSlotLoad, llvmlean.lowerRule(a, bs_fn, .{}, .{
-        .name = "badBranch",
-        .params = &.{"x"},
-        .select_kind = "ret",
-    }));
+    const mod = try llvmlean.Module.parse(a, ir);
+    var out = std.Io.Writer.Allocating.init(a);
+    var fail: translate.Failure = .{};
+    // llvmlean#1 finding: a substring never selects a function.
+    try testing.expectError(error.FunctionNotFound, translate.translate(a, &mod, "kernel", "k", &out.writer, &fail));
+    try translate.translate(a, &mod, "kernel_a", "k", &out.writer, &fail);
+    try testing.expectError(error.Unsupported, translate.translate(a, &mod, "returns", "k", &out.writer, &fail));
+    try testing.expectError(error.Unsupported, translate.translate(a, &mod, "nonnull_param", "k", &out.writer, &fail));
+    try testing.expectError(error.Unsupported, translate.translate(a, &mod, "section_attr", "k", &out.writer, &fail));
+    fail = .{};
+    try testing.expectError(error.Unsupported, translate.translate(a, &mod, "denormal", "k", &out.writer, &fail));
+    try testing.expectEqualStrings("function attribute", fail.reason);
+    try translate.translate(a, &mod, "dbg", "k", &out.writer, &fail);
 
-    // 2. mem2reg diamond phi merge -> must be refused (UnresolvedPhiMerge), never collapsed to one arm.
-    const branch_phi_ir =
-        \\define float @branch_phi(i1 %c, float %x, float %y) {
-        \\entry:
-        \\  br i1 %c, label %then, label %else
-        \\then:
-        \\  %t = fmul float %x, %x
-        \\  br label %merge
-        \\else:
-        \\  %e = fadd float %x, %y
-        \\  br label %merge
-        \\merge:
-        \\  %m = phi float [ %t, %then ], [ %e, %else ]
-        \\  ret float %m
-        \\}
-    ;
-    const bp_mod = try llvmlean.Module.parse(a, branch_phi_ir);
-    const bp_fn = bp_mod.findFunction("branch_phi", false).?;
-    try testing.expectError(error.UnresolvedPhiMerge, llvmlean.lowerRule(a, bp_fn, .{}, .{
-        .name = "badPhi",
-        .params = &.{ "x", "y" },
-        .select_kind = "ret",
-    }));
+    const dup = try llvmlean.Module.parse(a, "define void @f() {\n  ret void\n}\ndefine void @f() {\n  ret void\n}\n");
+    try testing.expectError(error.DuplicateFunction, translate.translate(a, &dup, "f", "k", &out.writer, &fail));
 
-    // 3. Branchless select extracts explicitly as op.select / ExprTree.select.
-    const select_ir =
-        \\define float @branch_select(i1 %c, float %x, float %y) {
-        \\entry:
-        \\  %t = fmul float %x, %y
-        \\  %e = fadd float %x, %y
-        \\  %r = select i1 %c, float %t, float %e
-        \\  ret float %r
-        \\}
-    ;
-    const sel_mod = try llvmlean.Module.parse(a, select_ir);
-    const sel_fn = sel_mod.findFunction("branch_select", false).?;
-    const sel_alg = try llvmlean.lowerRule(a, sel_fn, .{ .format = .algebra }, .{
-        .name = "selAlg",
-        .params = &.{ "c", "x", "y" },
-        .select_kind = "ret",
-    });
-    try testing.expectEqualStrings("(op.select c (op.mul x y) (op.add x y))", sel_alg.lean_expr);
-    const sel_et = try llvmlean.lowerRule(a, sel_fn, .{ .format = .expr_tree }, .{
-        .name = "selTree",
-        .params = &.{ "c", "x", "y" },
-        .select_kind = "ret",
-    });
-    try testing.expectEqualStrings("(ExprTree.select c (ExprTree.f32Mul x y) (ExprTree.f32Add x y))", sel_et.lean_expr);
-
-    // 4. Intra-block call, unknown store, and escaped alloca MUST NOT forward earlier stores.
-    const barrier_ir =
-        \\define float @barriers(float %x, float %y, ptr %ext) {
-        \\entry:
-        \\  %s1 = alloca float, align 4
-        \\  %s2 = alloca float, align 4
-        \\  %s3 = alloca float, align 4
-        \\  %m = fmul float %x, %y
-        \\  store float %m, ptr %s1, align 4
-        \\  call void @opaque_effect(ptr %s3)
-        \\  %after_call = load float, ptr %s1, align 4
-        \\  store float %m, ptr %s2, align 4
-        \\  store float %x, ptr %ext, align 4
-        \\  %after_unk = load float, ptr %s2, align 4
-        \\  store float %m, ptr %s3, align 4
-        \\  %after_esc = load float, ptr %s3, align 4
-        \\  %sum = fadd float %after_call, %after_unk
-        \\  %fin = fadd float %sum, %after_esc
-        \\  ret float %fin
-        \\}
-    ;
-    const bar_mod = try llvmlean.Module.parse(a, barrier_ir);
-    const bar_fn = bar_mod.findFunction("barriers", false).?;
-    // None of %after_call, %after_unk, %after_esc were forwarded to `%m = fmul %x, %y`,
-    // so they remain 3 distinct opaque leaves (never expanded into `op.mul`).
-    const bar_term = try llvmlean.lowerRule(a, bar_fn, .{}, .{
-        .name = "barTerm",
-        .params = &.{ "a", "b", "c" },
-        .select_kind = "ret",
-    });
-    try testing.expectEqualStrings("(op.add (op.add a b) c)", bar_term.lean_expr);
+    // The failure names the line and the instruction.
+    fail = .{};
+    try testing.expectError(error.Unsupported, lean(a, "  %r = fcmp olt float %x, %x"));
+    const body = "  %r = fcmp olt float %x, %x";
+    const full = try std.mem.concat(a, u8, &.{ PRELUDE, body, POSTLUDE });
+    const m2 = try llvmlean.Module.parse(a, full);
+    try testing.expectError(error.Unsupported, translate.translate(a, &m2, "k", "k", &out.writer, &fail));
+    try testing.expectEqual(@as(u32, 4), fail.line);
+    try testing.expectEqualStrings("%r = fcmp olt float %x, %x", fail.text);
+    try testing.expectEqualStrings("instruction", fail.reason);
 }
