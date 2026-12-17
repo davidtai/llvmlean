@@ -1,5 +1,4 @@
 # Measure compiler-emitted Zig lines in Debug builds. Requires Zig 0.17.1.
-require 'json'
 require 'tmpdir'
 require 'open3'
 require 'set'
@@ -54,10 +53,10 @@ Dir.mktmpdir do |d|
     }
   C
 
-  ['root.zig', 'extract.zig'].each do |source|
+  %w[root.zig translate.zig extract.zig].each do |source|
     ir = "#{d}/program.ll"
     exe = "#{d}/program"
-    cmd = source == 'root.zig' ? ['test', 'tests.zig'] : ['build-exe', source]
+    cmd = source == 'extract.zig' ? ['build-exe', source] : ['test', 'tests.zig']
     run('zig', *cmd, '-fllvm', '-fno-emit-bin', "-femit-llvm-ir=#{ir}")
     emitted = instrument(ir, source)
     run('zig', 'build-exe', ir, "#{d}/trace.c", '-lc', '-fcompiler-rt', "-femit-bin=#{exe}")
@@ -69,17 +68,16 @@ Dir.mktmpdir do |d|
       [out, err]
     end
 
-    if source == 'root.zig'
-      check.call([], true)
-    else
+    if source == 'extract.zig'
       clean_ll = "#{d}/clean.ll"
       File.write(clean_ll, <<~'LL')
-        define float @demo(float %a, float %b, float %c) #0 !dbg !4 {
+        target datalayout = "e-p:64:64:64-i32:32:32-f32:32:32"
+        define void @demo(float %a, float %b, ptr addrspace(1) %out) #0 !dbg !4 {
         entry:
           %q = fdiv float %a, %b, !dbg !10
-          %s = fadd float %q, %c, !dbg !11
-          %r = call float @air.rsqrt.f32(float %s), !dbg !12
-          ret float %r
+          %r = call float @"\01air.rsqrt.f32"(float %q), !dbg !11
+          store float %r, ptr addrspace(1) %out, align 4, !dbg !12
+          ret void
         }
         attributes #0 = { nounwind }
         !1 = !DIFile(filename: "demo.cpp", directory: "/src")
@@ -91,9 +89,9 @@ Dir.mktmpdir do |d|
 
       bad_ll = "#{d}/bad.ll"
       File.write(bad_ll, <<~'LL')
-        define float @demo(float %a, float %b) #0 !dbg !4 {
+        define void @demo(float %a, float %b) #0 !dbg !4 {
           %m = fmul fast float %a, %b, !dbg !10
-          ret float %m
+          ret void
         }
         attributes #0 = { nounwind }
         !1 = !DIFile(filename: "bad.cpp", directory: "/src")
@@ -101,87 +99,36 @@ Dir.mktmpdir do |d|
         !10 = !DILocation(line: 7, column: 5, scope: !4)
       LL
 
-      spec_alg = "#{d}/spec_alg.json"
-      File.write(spec_alg, JSON.generate({
-        mode: 'precise',
-        emit: 'algebra',
-        lean_output: 'Alg.lean',
-        sites_output: 'Alg.tsv',
-        spans_output: 'Alg.spans',
-        header: "namespace Demo\n",
-        footer: "end Demo\n",
-        calls: [{ callee: '@air.rsqrt.f32', op: 'op.rsqrt', arity: 1 }],
-        declarations: [{
-          name: 'demo',
-          rules: [{
-            name: 'demoInv',
-            params: %w[a b c],
-            select_kind: 'call',
-            select_match: '@air.rsqrt.f32('
-          }]
-        }]
-      }))
+      out, = check.call(['--lean', clean_ll, 'demo', 'demoFn'], true)
+      abort 'missing rsqrt call' unless out.include?('(some 4, .call (.rsqrt .f32) [(.reg 3)])')
+      _, err = check.call(['--lean', bad_ll, 'demo', 'demoFn'], false)
+      abort 'missing translate diagnostic' unless err.include?('FastMathFlag: fast in @demo at ') && err.include?('bad.ll:2 ')
+      check.call(['--lean', clean_ll, 'dem', 'demoFn'], false)
+      check.call(['--lean', clean_ll, 'demo'], false)
 
-      spec_et = "#{d}/spec_et.json"
-      File.write(spec_et, JSON.generate({
-        mode: 'fast',
-        emit: 'expr_tree',
-        lean_output: 'Tree.lean',
-        calls: [{ callee: '@air.rsqrt.f32', op: 'ExprTree.preciseRsqrt', arity: 1 }],
-        declarations: [{
-          name: 'demo',
-          rules: [{
-            name: 'demoTree',
-            params: %w[a b c],
-            select_kind: 'ret'
-          }]
-        }]
-      }))
-
-      spec_missing = "#{d}/spec_missing.json"
-      File.write(spec_missing, JSON.generate({
-        declarations: [{ name: 'nope', rules: [] }]
-      }))
-
-      spec_bad_rule = "#{d}/spec_bad_rule.json"
-      File.write(spec_bad_rule, JSON.generate({
-        declarations: [{
-          name: 'demo',
-          rules: [{ name: 'x', params: %w[a], select_kind: 'ssa', select_match: '%missing' }]
-        }]
-      }))
-
-      spec_bad_mode = "#{d}/spec_bad_mode.json"
-      File.write(spec_bad_mode, JSON.generate({ mode: 'bogus', declarations: [] }))
-
-      spec_bad_emit = "#{d}/spec_bad_emit.json"
-      File.write(spec_bad_emit, JSON.generate({ emit: 'bogus', declarations: [] }))
-
-      check.call([spec_alg, d, clean_ll], true)
-      abort 'missing demoInv' unless File.read("#{d}/Alg.lean").include?('def demoInv {α : Type} (op : Arithmetic α) (a b c : α) := (op.rsqrt (op.add (op.div a b) c))')
-      abort 'missing site loc' unless File.read("#{d}/Alg.tsv").include?('demo.cpp:4:3')
-
-      check.call([spec_et, d, clean_ll], true)
-      abort 'missing demoTree' unless File.read("#{d}/Tree.lean").include?('def demoTree (a b c : ExprTree) := (ExprTree.preciseRsqrt (ExprTree.f32Add (ExprTree.f32Div a b) c))')
-
-      check.call(['--audit', '--mode', 'precise', '--fn', 'demo', clean_ll], true)
-      check.call(['--audit', '--mode', 'fast', bad_ll], true)
+      check.call(['--audit', '--fn', 'demo', clean_ll], true)
+      check.call(['--audit', clean_ll], true)
       _, err = check.call(['--audit', bad_ll], false)
-      abort 'missing diagnostic' unless err.include?('FastMathFlagForbidden') && err.include?('bad.cpp:7:5')
+      abort 'missing diagnostic' unless err.include?('FastMathFlag') && err.include?('bad.cpp:7:5')
+      check.call(['--audit', '--fn', 'nope', clean_ll], false)
+      truncated_ll = "#{d}/truncated.ll"
+      File.write(truncated_ll, File.read(clean_ll).lines.first(4).join)
+      _, err = check.call(['--audit', truncated_ll], false)
+      abort 'missing truncation diagnostic' unless err.include?('UnclosedFunction')
+      decls_ll = "#{d}/decls.ll"
+      File.write(decls_ll, "declare float @air.rsqrt.f32(float)\n")
+      _, err = check.call(['--audit', decls_ll], false)
+      abort 'missing no-function diagnostic' unless err.include?('NoFunction')
 
       out, = check.call(['--inventory', clean_ll], true)
       abort 'missing inventory' unless out.include?("\tfdiv\tfdiv\t")
 
-      check.call([spec_alg, d, bad_ll], false)
-      check.call([spec_alg, d, clean_ll, clean_ll], false)
-      check.call([spec_missing, d, clean_ll], false)
-      check.call([spec_bad_rule, d, clean_ll], false)
-      check.call([spec_bad_mode, d, clean_ll], false)
-      check.call([spec_bad_emit, d, clean_ll], false)
       check.call([], false)
+      check.call(['--bogus'], false)
       check.call(['--audit'], false)
       check.call(['--inventory'], false)
-      check.call([spec_alg, d], false)
+    else
+      check.call([], true)
     end
 
     missed = (emitted - hit).to_a.sort

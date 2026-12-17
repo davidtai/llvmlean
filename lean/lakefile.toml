@@ -1,0 +1,16 @@
+name = "llvmlean"
+defaultTargets = ["Llvmlean", "SemTest", "Gen", "RmsEval"]
+
+[[lean_lib]]
+name = "Llvmlean"
+
+# Written by test-lean.sh from testdata/rms; not committed.
+[[lean_lib]]
+name = "Gen"
+globs = ["Gen.+"]
+
+[[lean_lib]]
+name = "SemTest"
+
+[[lean_lib]]
+name = "RmsEval"

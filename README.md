@@ -1,22 +1,40 @@
 # llvmlean
 
-Generic textual LLVM IR (`.ll`) and Apple AIR frontend, strict floating-point fast-math auditor, debug-location mapper, and non-associative Lean 4 expression-tree generator, packaged for Quickpack.
+Translates one whole LLVM IR (or Apple AIR) function into a Lean value, and runs it in Lean. Packaged for Quickpack.
 
-## Scope
+The translation is exact or it fails. Each accepted LLVM construct prints as one Lean constructor with the same operands, types and flags. Anything outside the accepted subset is an error with `file:line`. That includes an unknown instruction, flag, callee, metadata kind, attribute or constant. Nothing is dropped, rewritten or approximated.
 
-`llvmlean` contains only generic LLVM IR / AIR analysis and lowering. Project-specific kernel lists, Lean contracts, and mutation fixtures live in consuming repositories.
+## Parts
 
-- **`root.zig`**: Parses textual LLVM IR / AIR modules (`define`, `attributes #N`, basic blocks, CFG edges, `!DILocation`/`!DISubprogram`/`!DIFile`), rejects fast-math flags (`fast`, `contract`, `reassoc`, `afn`, `arcp`, `nnan`, `ninf`, `nsz`) and unsafe FP function attributes (`unsafe-fp-math`, `approx-func-fp-math`, `no-infs-fp-math`, `no-nans-fp-math`, `no-signed-zeros-fp-math`) in `precise` mode with instruction + `file:line:col` diagnostics, forwards non-escaped `alloca` `store`→`load` pairs only within the same basic block with no intervening store, call, or unknown write, models loop-carried `phi` / accumulator slots as step-function parameters while refusing unresolved branch-merge `phi` and cross-block slot loads fail-closed, lowers `select` explicitly, and emits non-associative Lean 4 `algebra` (`Arithmetic α`) or `expr_tree` (`ExprTree`) definitions.
-- **`extract.zig`**: Spec-driven CLI (`extract <spec.json> <out-dir> <ir.ll>...`), standalone fast-math auditor (`--audit`), and instruction inventory (`--inventory`).
-- **`dump.sh`**: Emits textual LLVM IR with `-gline-tables-only -ffp-contract=off`, defaulting to pre-`InstCombine` `-O0` (with optional `--mem2reg`).
-- **`mutate.sh`**: Single-file exact-substring mutator for negative proof fixtures.
-- **`category.rb`**: Instruction-category classifier for coverage reports.
+- **`translate.zig`**: `.ll` function to a Lean `Llvmlean.Func`. The accepted subset:
+  - integer arithmetic and `icmp` with their poison flags (`nuw`, `nsw`, `exact`, `disjoint`, `nneg`, `samesign`);
+  - `fadd fsub fmul fdiv fneg` on `float` and `bfloat`, with no fast-math flags;
+  - casts, `select`, `phi`;
+  - `load`, `store` and `getelementptr` in address spaces 0-3;
+  - `extractelement` and `insertelement`;
+  - `br` and `ret void`;
+  - calls to the listed primitives only: `air.simd_sum.f32`, `air.simd_broadcast.f32`, `air.rsqrt.f32`, `air.wg.barrier`, and `llvm.fmuladd.f32` (its own opaque operation, since the compiler may fuse it or not).
+- **`lean/Llvmlean/Ir.lean`**: the Lean syntax of that subset.
+- **`lean/Llvmlean/Sem.lean`**: an interpreter for one threadgroup.
+  - Integers follow LLVM exactly, including poison.
+  - Floats live in a `FloatModel` (a carrier and monadic operations, each given the instruction's `InstLoc`). In the `Free` model, values are terms over the inputs (`FT = node Head args`). Every operation and every rounding point (`fpext`, `fptrunc`) is a node, so two kernels have equal terms only if they compute the same operations in the same order with the same rounding points.
+  - Apple primitives and `fmuladd` are opaque operations of the model.
+  - Errors carry the thread and the `InstLoc`.
+  - A run fails instead of guessing on any of these: poison stored, branched on or used as an address; an out-of-bounds or misaligned access; a read of uninitialized threadgroup memory; a data race; a barrier or simdgroup collective that is not reached uniformly.
+- **`root.zig`**: module scanner and `!dbg` locations.
+- **`extract.zig`**: the CLI:
+  - `--lean <ir.ll> <function> <lean-def-name>`;
+  - `--audit [--fn NAME] <ir.ll>...`: passes only if every function (or the named one) translates. It is the translator, so there is one gate on what the IR may contain;
+  - `--inventory <ir.ll>...`.
+- **`dump.sh`**, **`mutate.sh`**, **`category.rb`**: IR emission, mutation fixtures, and the instruction classifier.
+- **`testdata/rms`**: RMSNorm kernels (QS `qs_rms_norm_mlx_bf16`; MLX `rms_single_row` and `rms_looped` for bf16), lowered by clang 22.1.8 through a Metal-subset shim at `-O2`. This is not AIR.
 
 ## Testing
 
 ```bash
-zig test tests.zig
-ruby coverage.rb
+zig test tests.zig       # per-rule tests: expected term, a mutation that changes it, rejections
+ruby coverage.rb         # line coverage of root.zig, translate.zig, extract.zig (>= 95%)
+bash test-cli.sh         # CLI, audit, and IR mutations that must change the Lean term
 ruby test-category.rb
-bash test-cli.sh
+bash test-lean.sh        # translate the RMSNorm fixtures and evaluate them in Lean 4.32.2
 ```
