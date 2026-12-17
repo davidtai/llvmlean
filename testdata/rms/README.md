@@ -9,4 +9,6 @@ These are compiler output, not AIR. Clang 22.1.8 (from Zig 0.17.1) lowered the k
 | `mlx_rms_bf16.contract-off.ll` | MLX `mlx/backend/metal/kernels/rms_norm.metal` `rms_single_row` and `rms_looped` for bf16 (commit 266a9bd0, sha256 b2e04e37…) | off |
 | `mlx_rms_bf16.contract-on.ll` | same | on |
 
+The laptop compiler emits no `!air.kernel` metadata. The `!air.kernel` block at the end of each file was written by hand, following the AIR layout of the dxmt and Modular emitters, and marked so in the file's first line. Replace these files with real AIR fixtures when those exist.
+
 MLX is MIT licensed, Copyright © 2023 Apple Inc.

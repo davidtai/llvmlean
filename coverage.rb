@@ -71,14 +71,19 @@ Dir.mktmpdir do |d|
     if source == 'extract.zig'
       clean_ll = "#{d}/clean.ll"
       File.write(clean_ll, <<~'LL')
-        define void @demo(float %a, float %b, ptr addrspace(1) %out) #0 !dbg !4 {
+        define void @demo(ptr addrspace(1) %in, ptr addrspace(1) %out) #0 !dbg !4 {
         entry:
-          %q = fdiv float %a, %b, !dbg !10
+          %a = load float, ptr addrspace(1) %in, align 4, !dbg !10
+          %q = fdiv float %a, %a, !dbg !10
           %r = call float @"\01air.rsqrt.f32"(float %q), !dbg !11
           store float %r, ptr addrspace(1) %out, align 4, !dbg !12
           ret void
         }
         attributes #0 = { nounwind }
+        !air.kernel = !{!20}
+        !20 = !{ptr @demo, !{}, !{!21, !22}}
+        !21 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1}
+        !22 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1}
         !1 = !DIFile(filename: "demo.cpp", directory: "/src")
         !4 = distinct !DISubprogram(name: "demo", file: !1, line: 1)
         !10 = !DILocation(line: 2, column: 3, scope: !4)

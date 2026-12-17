@@ -14,6 +14,7 @@ The translation is exact or it fails. Each accepted LLVM construct prints as one
   - `extractelement` and `insertelement`;
   - `br` and `ret void`;
   - calls to the listed primitives only: `air.simd_sum.f32`, `air.simd_broadcast.f32`, `air.rsqrt.f32`, `air.wg.barrier`, and `llvm.fmuladd.f32` (its own opaque operation, since the compiler may fuse it or not).
+  - Parameter binding comes from the function's `!air.kernel` entry only. Each parameter is either a buffer (`air.location_index` slot, address space, access) or one scalar `uint` builtin: `threadgroup_position_in_grid`, `thread_index_in_threadgroup` / `thread_position_in_threadgroup`, `threads_per_threadgroup`, `thread_index_in_simdgroup` or `simdgroup_index_in_threadgroup`. A missing entry, a missing or repeated parameter, or an unknown key fails. The layout follows two open AIR emitters (dxmt, Modular); real Apple compiler output is the authority once available.
 - **`lean/Llvmlean/Ir.lean`**: the Lean syntax of that subset.
 - **`lean/Llvmlean/Sem.lean`**: an interpreter for one threadgroup.
   - Integers follow LLVM exactly, including poison.

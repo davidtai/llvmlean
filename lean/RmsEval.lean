@@ -1,7 +1,8 @@
 /-
   Evaluates the translated RMSNorm kernels (laptop IR, see `testdata/rms`) on one small shape:
-  H = 256, lsize = 64, one row. The launch bindings below follow the kernel signatures; the same
-  input ids are used for both kernels so that their output terms can be compared.
+  H = 256, lsize = 64, one row. Parameters are bound by each kernel's `!air.kernel` metadata;
+  the launches below give the buffer at each `[[buffer(slot)]]`. The same input ids are used for
+  both kernels so that their output terms can be compared.
   Inputs: 0 = x, 1 = w, 2 = out (initial contents), 3 = eps.
 -/
 import Llvmlean
@@ -29,7 +30,6 @@ def qsLaunch (xBase : Nat) : Launch FT where
   tgid := 0
   regions := #[buffer 0 xBase, buffer 1 0x2000, buffer 2 0x3000,
     scalarRegion 2 0x4000 16 [(0, .int 32, .int 32 1), (4, .int 32, .int 32 H), (8, .f32, eps), (12, .int 32, .int 32 1)]]
-  args := #[.buf 0, .buf 1, .buf 2, .buf 3, .tgid, .tid, .lsize, .lane, .sgi]
 
 /-- MLX `rms_single_row(x, w, out, eps, axis_size, w_stride, gid, lid, simd_lane_id, simd_group_id)`. -/
 def mlxSingleLaunch : Launch FT where
@@ -39,11 +39,9 @@ def mlxSingleLaunch : Launch FT where
     scalarRegion 2 0x4000 4 [(0, .f32, eps)],
     scalarRegion 2 0x5000 4 [(0, .int 32, .int 32 H)],
     scalarRegion 2 0x6000 4 [(0, .int 32, .int 32 1)]]
-  args := #[.buf 0, .buf 1, .buf 2, .buf 3, .buf 4, .buf 5, .tgid, .tid, .lane, .sgi]
 
-/-- MLX `rms_looped(..., gid, lid, lsize, simd_lane_id, simd_group_id)`. -/
-def mlxLoopedLaunch : Launch FT :=
-  { mlxSingleLaunch with args := #[.buf 0, .buf 1, .buf 2, .buf 3, .buf 4, .buf 5, .tgid, .tid, .lsize, .lane, .sgi] }
+/-- MLX `rms_looped`: the same buffer slots; its extra `lsize` parameter is bound by metadata. -/
+def mlxLoopedLaunch : Launch FT := mlxSingleLaunch
 
 def output (f : Func) (l : Launch FT) : Except Err (List (Option FT)) :=
   (runFree f l).map fun mem => readFloats mem 2 .bf16

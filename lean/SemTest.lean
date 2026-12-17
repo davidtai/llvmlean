@@ -44,7 +44,6 @@ def launch (n : Nat) : Launch FT where
   lsize := n
   tgid := 0
   regions := #[floatRegion 1 0x1000 64 .f32 x]
-  args := #[.buf 0, .tid]
 
 def tgGlobal : Array Global := #[{ name := "@tg", ty := .arr 32 .f32, space := 3, align := 4 }]
 
@@ -52,6 +51,7 @@ def tgGlobal : Array Global := #[{ name := "@tg", ty := .arr 32 .f32, space := 3
 def perThread : Func where
   name := "perThread"
   params := params
+  binds := #[.buffer 0 1 .readWrite, .tid]
   globals := #[]
   regNames := #["%0", "%1", "%2", "%3", "%4", "%5"]
   blocks := #[{ label := "%e", term := .retVoid, insts := #[
@@ -160,6 +160,7 @@ def fmuladd : Func := { perThread with blocks := #[{ label := "%e", term := .ret
 def casts : Func where
   name := "casts"
   params := #[{ ty := .ptr 1 }, { ty := .ptr 1 }, { ty := .int 32 }]
+  binds := #[.buffer 0 1 .read, .buffer 1 1 .readWrite, .tid]
   globals := #[]
   regNames := #["%0", "%1", "%2", "%3", "%4", "%5", "%6"]
   blocks := #[{ label := "%e", term := .retVoid, insts := #[
@@ -173,7 +174,6 @@ def castsLaunch : Launch FT where
   lsize := 1
   tgid := 0
   regions := #[floatRegion 1 0x1000 1 .bf16 (FT.input 0), floatRegion 1 0x2000 1 .bf16 (FT.input 1)]
-  args := #[.buf 0, .buf 1, .tid]
 
 #guard match runFree casts castsLaunch with
   | .ok mem =>
@@ -203,7 +203,18 @@ def misaligned : Func := { perThread with blocks := #[{ label := "%e", term := .
   (some 3, .load .f32 (.reg 2) 4)] }] }
 #guard isErr (runFree misaligned (launch 1))
 
-def constStore : Func := { perThread with params := #[{ ty := .ptr 2 }, { ty := .int 32 }], blocks := #[
+-- Binding comes from `binds`: a missing slot, two parameters on one slot, an address-space
+-- mismatch, a write-only buffer and a binds/params count mismatch all fail; a `.read` buffer
+-- is read-only.
+#guard isErr (runFree perThread { launch 1 with regions := #[] })
+#guard isErr (runFree { perThread with binds := #[.buffer 0 2 .readWrite, .tid] } (launch 1))
+#guard isErr (runFree { perThread with binds := #[.buffer 0 1 .write, .tid] } (launch 1))
+#guard isErr (runFree { perThread with binds := #[.buffer 0 1 .readWrite] } (launch 1))
+#guard isErr (runFree { perThread with binds := #[.buffer 0 1 .read, .tid] } (launch 1))
+#guard isErr (runFree { casts with binds := #[.buffer 0 1 .read, .buffer 0 1 .readWrite, .tid] } castsLaunch)
+#guard isErr (runFree { perThread with binds := #[.tid, .tid] } (launch 1))
+
+def constStore : Func := { perThread with params := #[{ ty := .ptr 2 }, { ty := .int 32 }], binds := #[.buffer 0 2 .read, .tid], blocks := #[
   { label := "%e", term := .retVoid, insts := #[(none, .store .f32 (.flt .f32 0) (.reg 0) 4)] }] }
 #guard isErr (runFree constStore { launch 1 with regions := #[floatRegion 2 0x1000 4 .f32 x] })
 

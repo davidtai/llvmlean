@@ -158,6 +158,7 @@ pub const Translator = struct {
     func: *const root.Function,
     fail: *Failure,
     regs: std.StringHashMapUnmanaged(u32) = .empty,
+    param_tys: std.ArrayList(Ty) = .empty,
     reg_names: std.ArrayList(S) = .empty,
     labels: std.StringHashMapUnmanaged(u32) = .empty,
     globals: std.ArrayList(GlobalRef) = .empty,
@@ -577,7 +578,8 @@ pub const Translator = struct {
 
     fn translateParams(self: *Translator, out: *std.ArrayList(u8)) Error!void {
         const header = self.func.header;
-        const at = std.mem.indexOf(u8, header, self.func.name) orelse return error.Malformed;
+        // The first `@` starts the function name: nothing before it (linkage, return type) has one.
+        const at = std.mem.indexOfScalar(u8, header, '@') orelse return error.Malformed;
         var lx: Lex = .{ .s = header[0..at] };
         try lx.expectWord("define");
         while (lx.peekWord()) |w| {
@@ -587,7 +589,10 @@ pub const Translator = struct {
         const ret = try self.parseTy(&lx);
         if (ret.kind != .void_) return self.reject(error.Unsupported, "kernel with a return value");
 
-        const open = std.mem.indexOfScalarPos(u8, header, at + self.func.name.len, '(') orelse return error.Malformed;
+        var name_lx: Lex = .{ .s = header, .i = at };
+        _ = try name_lx.word();
+        const open = name_lx.i;
+        if (open >= header.len or header[open] != '(') return error.Malformed;
         lx = .{ .s = header, .i = open + 1 };
         var unnamed: u32 = 0;
         var more = !lx.eat(')');
@@ -618,6 +623,7 @@ pub const Translator = struct {
                 unnamed += 1;
             } else |_| {}
             try self.addReg(name);
+            try self.param_tys.append(self.a, ty);
             if (out.items.len > 0) try out.appendSlice(self.a, ",\n    ");
             try out.appendSlice(self.a, try self.print("{{ ty := {s}{s} }}", .{ ty.lean, attrs.items }));
             more = !lx.eat(')');
@@ -693,6 +699,8 @@ pub const Translator = struct {
         if (!closed) return self.reject(error.Malformed, "block without terminator");
         var lit = self.labels.valueIterator();
         while (lit.next()) |id| if (id.* > block) return self.reject(error.Malformed, "label of an empty block");
+        self.fail.* = .{ .line = lineOf(self.mod.ir, self.func.start), .text = self.func.header };
+        const binds = try self.translateBinds();
         self.fail.* = .{};
 
         var globals: std.ArrayList(u8) = .empty;
@@ -710,12 +718,138 @@ pub const Translator = struct {
             \\  name := {f}
             \\  params := #[
             \\    {s}]
+            \\  binds := #[{s}]
             \\  globals := #[{s}]
             \\  regNames := #[{s}]
             \\  blocks := #[
             \\    {s}]
             \\
-        , .{ def_name, leanStr(self.func.name), params.items, globals.items, names.items, blocks.items }) catch return error.OutOfMemory;
+        , .{ def_name, leanStr(self.func.name), params.items, binds, globals.items, names.items, blocks.items }) catch return error.OutOfMemory;
+    }
+
+    /// The metadata node `ref` (`!N`) or an inline node, as its top-level fields.
+    fn node(self: *Translator, ref: S) Error![]const S {
+        var text = ref;
+        if (ref.len > 1 and ref[0] == '!' and std.ascii.isDigit(ref[1])) {
+            text = self.mod.dbg.entries.get(ref) orelse return self.reject(error.Malformed, "undefined metadata node");
+        }
+        if (std.mem.startsWith(u8, text, "distinct ")) text = text["distinct ".len..];
+        if (!std.mem.startsWith(u8, text, "!{") or text[text.len - 1] != '}') return self.reject(error.Malformed, "metadata is not a tuple");
+        return splitFields(self.a, text[2 .. text.len - 1]);
+    }
+
+    /// Reads this function's `!air.kernel` entry: one `Bind` per parameter, in parameter order.
+    /// A missing entry, a missing or repeated parameter, or any unknown key fails.
+    fn translateBinds(self: *Translator) Error!S {
+        const named = blk: {
+            var it = std.mem.splitScalar(u8, self.mod.ir, '\n');
+            while (it.next()) |raw| {
+                const line = std.mem.trim(u8, raw, " \t\r");
+                if (std.mem.startsWith(u8, line, "!air.kernel = ")) break :blk line["!air.kernel = ".len..];
+            }
+            return self.reject(error.Unsupported, "no !air.kernel metadata");
+        };
+        const want = try self.print("ptr @{s}", .{self.func.name});
+        const want_quoted = try self.print("ptr @\"{s}\"", .{self.func.name});
+        var entry: ?[]const S = null;
+        for (try self.node(named)) |ref| {
+            const fields = try self.node(ref);
+            if (fields.len < 3) return self.reject(error.Malformed, "!air.kernel entry with fewer than 3 fields");
+            if (!eq(fields[0], want) and !eq(fields[0], want_quoted)) continue;
+            if (entry != null) return self.reject(error.Malformed, "two !air.kernel entries for one function");
+            entry = fields;
+        }
+        const fields = entry orelse return self.reject(error.Unsupported, "no !air.kernel entry for this function");
+        if ((try self.node(fields[1])).len != 0) return self.reject(error.Unsupported, "kernel with outputs or attributes");
+        for (fields[3..]) |extra| {
+            const e = try self.node(extra);
+            if (e.len != 2 or !eq(e[0], "!\"air.max_work_group_size\"")) return self.reject(error.Unsupported, "kernel metadata field");
+        }
+        const args = try self.node(fields[2]);
+        const n = self.param_tys.items.len;
+        if (args.len != n) return self.reject(error.Malformed, "!air.kernel argument count");
+        const out = try self.a.alloc(S, n);
+        @memset(out, "");
+        for (args) |ref| {
+            const f = try self.node(ref);
+            if (f.len < 2) return self.reject(error.Malformed, "argument node");
+            const idx = try self.metaInt(f[0]);
+            if (idx >= n or out[idx].len != 0) return self.reject(error.Malformed, "argument index missing or repeated");
+            out[idx] = try self.translateBind(f[1..], self.param_tys.items[idx]);
+        }
+        var text: std.ArrayList(u8) = .empty;
+        for (out, 0..) |b, i| {
+            if (i > 0) try text.appendSlice(self.a, ", ");
+            try text.appendSlice(self.a, b);
+        }
+        return text.items;
+    }
+
+    fn metaInt(self: *Translator, field: S) Error!usize {
+        if (!std.mem.startsWith(u8, field, "i32 ")) return self.reject(error.Malformed, "expected an i32 metadata value");
+        return std.fmt.parseInt(usize, field[4..], 10) catch return self.reject(error.Malformed, "expected an i32 metadata value");
+    }
+
+    fn translateBind(self: *Translator, f: []const S, ty: Ty) Error!S {
+        const builtins = [_][2]S{
+            .{ "!\"air.threadgroup_position_in_grid\"", ".tgid" },
+            .{ "!\"air.thread_index_in_threadgroup\"", ".tid" },
+            .{ "!\"air.thread_position_in_threadgroup\"", ".tid" },
+            .{ "!\"air.threads_per_threadgroup\"", ".lsize" },
+            .{ "!\"air.thread_index_in_simdgroup\"", ".lane" },
+            .{ "!\"air.simdgroup_index_in_threadgroup\"", ".sgi" },
+        };
+        for (builtins) |b| {
+            if (!eq(f[0], b[0])) continue;
+            // Only the scalar `uint` form: the launch is one-dimensional.
+            if (ty.kind != .int or ty.width != 32) return self.reject(error.Unsupported, "builtin that is not a scalar uint");
+            var i: usize = 1;
+            var typed = false;
+            while (i < f.len) {
+                if (eq(f[i], "!\"air.arg_type_name\"") and i + 1 < f.len) {
+                    if (!eq(f[i + 1], "!\"uint\"")) return self.reject(error.Unsupported, "builtin that is not a scalar uint");
+                    typed = true;
+                    i += 2;
+                } else if (eq(f[i], "!\"air.arg_name\"") and i + 1 < f.len) {
+                    i += 2;
+                } else if (eq(f[i], "!\"air.arg_unused\"")) {
+                    i += 1;
+                } else return self.reject(error.Unsupported, "argument metadata key");
+            }
+            if (!typed) return self.reject(error.Malformed, "builtin without air.arg_type_name");
+            return b[1];
+        }
+        if (!eq(f[0], "!\"air.buffer\"")) return self.reject(error.Unsupported, "argument kind");
+        if (ty.kind != .ptr) return self.reject(error.Malformed, "buffer metadata on a non-pointer parameter");
+        var slot: ?usize = null;
+        var space: ?usize = null;
+        var access: ?S = null;
+        var i: usize = 1;
+        while (i < f.len) {
+            const k = f[i];
+            if (eq(k, "!\"air.location_index\"") and i + 2 < f.len) {
+                slot = try self.metaInt(f[i + 1]);
+                if (try self.metaInt(f[i + 2]) != 1) return self.reject(error.Unsupported, "buffer array");
+                i += 3;
+            } else if (eq(k, "!\"air.address_space\"") and i + 1 < f.len) {
+                space = try self.metaInt(f[i + 1]);
+                i += 2;
+            } else if (eq(k, "!\"air.read\"") or eq(k, "!\"air.write\"") or eq(k, "!\"air.read_write\"")) {
+                if (access != null) return self.reject(error.Malformed, "two buffer access modes");
+                access = if (eq(k, "!\"air.read\"")) ".read" else if (eq(k, "!\"air.write\"")) ".write" else ".readWrite";
+                i += 1;
+            } else if ((eq(k, "!\"air.buffer_size\"") or eq(k, "!\"air.arg_type_size\"") or eq(k, "!\"air.arg_type_align_size\"")) and i + 1 < f.len) {
+                _ = try self.metaInt(f[i + 1]);
+                i += 2;
+            } else if ((eq(k, "!\"air.arg_type_name\"") or eq(k, "!\"air.arg_name\"")) and i + 1 < f.len) {
+                i += 2;
+            } else return self.reject(error.Unsupported, "argument metadata key");
+        }
+        const s = slot orelse return self.reject(error.Malformed, "buffer without air.location_index");
+        const as = space orelse return self.reject(error.Malformed, "buffer without air.address_space");
+        const acc = access orelse return self.reject(error.Malformed, "buffer without an access mode");
+        if (as != ty.width) return self.reject(error.Malformed, "buffer address space differs from the parameter type");
+        return self.print("(.buffer {d} {d} {s})", .{ s, as, acc });
     }
 
     fn blockLabel(self: *Translator, id: u32) S {
@@ -724,6 +858,27 @@ pub const Translator = struct {
         return "";
     }
 };
+
+/// Splits the inside of a metadata tuple at top-level commas (not inside `!{...}` or quotes).
+fn splitFields(a: Allocator, inner: S) Error![]const S {
+    var out: std.ArrayList(S) = .empty;
+    var depth: usize = 0;
+    var quoted = false;
+    var start: usize = 0;
+    for (inner, 0..) |c, i| {
+        if (c == '"') quoted = !quoted;
+        if (quoted) continue;
+        if (c == '{') depth += 1;
+        if (c == '}') depth -|= 1;
+        if (c == ',' and depth == 0) {
+            try out.append(a, std.mem.trim(u8, inner[start..i], " \t"));
+            start = i + 1;
+        }
+    }
+    const last = std.mem.trim(u8, inner[start..], " \t");
+    if (last.len > 0 or out.items.len > 0) try out.append(a, last);
+    return out.items;
+}
 
 /// `0`, `0.000000e+00`, `0x0000000000000000` or `0xR0000`: a zero that the hardware would not write.
 fn isZeroLiteral(w: S) bool {
@@ -762,6 +917,7 @@ fn leanStr(s: S) LeanStr {
 
 /// Translates the function named exactly `fn_name` (no substring match) to a Lean definition.
 pub fn translate(a: Allocator, mod: *const root.Module, fn_name: S, def_name: S, w: *std.Io.Writer, fail: *Failure) Error!void {
+    fail.* = .{};
     var found: ?*const root.Function = null;
     for (mod.functions) |*f| {
         if (!eq(f.name, fn_name)) continue;

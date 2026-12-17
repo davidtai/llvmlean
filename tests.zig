@@ -103,13 +103,16 @@ test "fast-math flags and unsafe FP function attributes fail translation, with t
 
 // Translation tests. Each rule: IR in, expected Lean text out, and a mutation of the IR that must
 // change the text. Registers: %p = 0, %n = 1, %x = 2, %b = 3, %v = 4; the first result is 5.
-// The body starts on line 6.
+// %x, %b and %v are loads from %p. The body starts on line 9.
 const PRELUDE =
     \\@tg = internal addrspace(3) global [4 x float] zeroinitializer, align 4
     \\@cst = internal addrspace(2) global i32 0, align 4
     \\@tginit = internal addrspace(3) global float 1.000000e+00, align 4
     \\@tgzero = internal addrspace(3) global bfloat 0xR0000, align 2
-    \\define void @k(ptr addrspace(1) noundef %p, i32 noundef %n, float %x, bfloat %b, <4 x bfloat> %v) local_unnamed_addr #0 {
+    \\define void @k(ptr addrspace(1) noundef %p, i32 noundef %n) local_unnamed_addr #0 {
+    \\  %x = load float, ptr addrspace(1) %p, align 4
+    \\  %b = load bfloat, ptr addrspace(1) %p, align 2
+    \\  %v = load <4 x bfloat>, ptr addrspace(1) %p, align 8
     \\
 ;
 const POSTLUDE =
@@ -119,6 +122,10 @@ const POSTLUDE =
     \\attributes #0 = { mustprogress nounwind "no-trapping-math"="true" "target-cpu"="x" }
     \\attributes #1 = { nounwind }
     \\attributes #2 = { nounwind "denormal-fp-math"="preserve-sign" }
+    \\!air.kernel = !{!100}
+    \\!100 = !{ptr @k, !{}, !{!101, !102}}
+    \\!101 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1}
+    \\!102 = !{i32 1, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint"}
     \\
 ;
 
@@ -214,6 +221,13 @@ test "header, globals, blocks, phi and branches translate whole" {
         \\  ret void
         \\}
         \\attributes #0 = { nounwind }
+        \\!air.kernel = !{!20}
+        \\!20 = distinct !{ptr @loop, !21, !22, !25}
+        \\!21 = !{}
+        \\!22 = !{!24, !23}
+        \\!23 = !{i32 0, !"air.buffer", !"air.buffer_size", i32 16, !"air.location_index", i32 3, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"P, \22q\22", !"air.arg_name", !"p"}
+        \\!24 = !{i32 1, !"air.threads_per_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"n", !"air.arg_unused"}
+        \\!25 = !{!"air.max_work_group_size", i32 1024}
     ;
     const mod = try llvmlean.Module.parse(a, ir);
     var out = std.Io.Writer.Allocating.init(a);
@@ -223,6 +237,7 @@ test "header, globals, blocks, phi and branches translate whole" {
     const expected = [_][]const u8{
         "def loopFn : Llvmlean.Func where",
         "{ ty := (.ptr 2), readonly := true, align := some 4, nocapture := true, deref := some 16 }",
+        "binds := #[(.buffer 3 2 .read), .lsize]",
         "{ name := \"@sums\", ty := (.arr 32 .f32), space := 3, align := 4 }",
         "regNames := #[\"%0\", \"%1\", \"%3\", \"%5\", \"%6\", \"%7\", \"%8\", \"%10\"]",
         "{ label := \"%2\", insts := #[(some 2, .icmp .eq {} (.int 32) (.reg 1) (.int 32 0))], term := .condbr (.reg 2) 2 1 }",
@@ -352,6 +367,10 @@ test "function selection, signature and attributes" {
         \\  ret void
         \\}
         \\attributes #2 = { nounwind "denormal-fp-math"="preserve-sign" }
+        \\!air.kernel = !{!1, !2}
+        \\!1 = !{ptr @kernel_a, !{}, !{!3}}
+        \\!2 = !{ptr @"dbg", !{}, !{!3}}
+        \\!3 = !{i32 0, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint"}
     ;
     const mod = try llvmlean.Module.parse(a, ir);
     var out = std.Io.Writer.Allocating.init(a);
@@ -372,6 +391,53 @@ test "function selection, signature and attributes" {
     const empty = try llvmlean.Module.parse(a, "define void @f() {\n  ret void\nx:\n}\n");
     try testing.expectError(error.Malformed, translate.translate(a, &empty, "f", "k", &out.writer, &fail));
 
+    // Binding comes only from !air.kernel; anything missing or unknown fails.
+    try testing.expectError(error.Unsupported, translate.translate(a, &mod, "kernel_ab", "k", &out.writer, &fail));
+    try testing.expectEqualStrings("no !air.kernel entry for this function", fail.reason);
+    const bare = try llvmlean.Module.parse(a, "define void @f() {\n  ret void\n}\n");
+    fail = .{};
+    try testing.expectError(error.Unsupported, translate.translate(a, &bare, "f", "k", &out.writer, &fail));
+    try testing.expectEqualStrings("no !air.kernel metadata", fail.reason);
+    const bad_binds = [_]struct { meta: []const u8, err: translate.Error }{
+        // argument count, repeated index, index out of range
+        .{ .meta = "!{ptr @f, !{}, !{}}", .err = error.Malformed },
+        .{ .meta = "!{ptr @f, !{}, !{!{i32 0, !\"air.thread_index_in_threadgroup\", !\"air.arg_type_name\", !\"uint\"}, !{i32 0, !\"air.buffer\"}}}", .err = error.Malformed },
+        .{ .meta = "!{ptr @f, !{}, !{!{i32 5, !\"air.buffer\"}, !{i32 1, !\"air.buffer\"}}}", .err = error.Malformed },
+        // unknown argument kind and keys; uint3 builtin; builtin without type name
+        .{ .meta = "!{ptr @f, !{}, !{!{i32 0, !\"air.texture\"}, !{i32 1, !\"air.buffer\"}}}", .err = error.Unsupported },
+        .{ .meta = "!{ptr @f, !{}, !{!{i32 0, !\"air.thread_index_in_threadgroup\", !\"air.arg_type_name\", !\"uint\", !\"air.weird\"}, !{i32 1, !\"air.buffer\"}}}", .err = error.Unsupported },
+        .{ .meta = "!{ptr @f, !{}, !{!{i32 0, !\"air.thread_index_in_threadgroup\", !\"air.arg_type_name\", !\"uint3\"}, !{i32 1, !\"air.buffer\"}}}", .err = error.Unsupported },
+        .{ .meta = "!{ptr @f, !{}, !{!{i32 0, !\"air.thread_index_in_threadgroup\"}, !{i32 1, !\"air.buffer\"}}}", .err = error.Malformed },
+        // buffer: missing keys, wrong address space, two access modes, array, unknown key, on an int
+        .{ .meta = "!{ptr @f, !{}, !{!B, !{i32 1, !\"air.buffer\", !\"air.read\", !\"air.address_space\", i32 1}}}", .err = error.Malformed },
+        .{ .meta = "!{ptr @f, !{}, !{!B, !{i32 1, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.address_space\", i32 1}}}", .err = error.Malformed },
+        .{ .meta = "!{ptr @f, !{}, !{!B, !{i32 1, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read\"}}}", .err = error.Malformed },
+        .{ .meta = "!{ptr @f, !{}, !{!B, !{i32 1, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read\", !\"air.address_space\", i32 2}}}", .err = error.Malformed },
+        .{ .meta = "!{ptr @f, !{}, !{!B, !{i32 1, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read\", !\"air.write\", !\"air.address_space\", i32 1}}}", .err = error.Malformed },
+        .{ .meta = "!{ptr @f, !{}, !{!B, !{i32 1, !\"air.buffer\", !\"air.location_index\", i32 0, i32 4, !\"air.read\", !\"air.address_space\", i32 1}}}", .err = error.Unsupported },
+        .{ .meta = "!{ptr @f, !{}, !{!B, !{i32 1, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read\", !\"air.address_space\", i32 1, !\"air.struct_type_info\", !{}}}}", .err = error.Unsupported },
+        .{ .meta = "!{ptr @f, !{}, !{!{i32 0, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read\", !\"air.address_space\", i32 1}, !{i32 1, !\"air.buffer\"}}}", .err = error.Malformed },
+        .{ .meta = "!{ptr @f, !{}, !{!B, !{i32 x, !\"air.buffer\"}}}", .err = error.Malformed },
+        // entry shape: outputs, unknown extra, too few fields, not a tuple, undefined node, two entries
+        .{ .meta = "!{ptr @f, !{!\"out\"}, !{}}", .err = error.Unsupported },
+        .{ .meta = "!{ptr @f, !{}, !{!B, !BUF}, !{!\"air.other\", i32 1}}", .err = error.Unsupported },
+        .{ .meta = "!{ptr @f, !{}}", .err = error.Malformed },
+        .{ .meta = "!{ptr @f, !{}, !\"args\"}", .err = error.Malformed },
+        .{ .meta = "!{ptr @f, !{}, !999}", .err = error.Malformed },
+    };
+    for (bad_binds) |c| {
+        const meta = try std.mem.replaceOwned(u8, a, c.meta, "!BUF", "!{i32 1, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read\", !\"air.address_space\", i32 1}");
+        const meta2 = try std.mem.replaceOwned(u8, a, meta, "!B,", "!{i32 0, !\"air.thread_index_in_threadgroup\", !\"air.arg_type_name\", !\"uint\"},");
+        const src = try std.fmt.allocPrint(a, "define void @f(i32 %n, ptr addrspace(1) %p) {{\n  ret void\n}}\n!air.kernel = !{{!7}}\n!7 = {s}\n", .{meta2});
+        const m = try llvmlean.Module.parse(a, src);
+        if (translate.translate(a, &m, "f", "k", &out.writer, &fail)) |_| {
+            std.debug.print("expected {s} for {s}\n", .{ @errorName(c.err), meta2 });
+            return error.TestExpectedError;
+        } else |e| try testing.expectEqual(c.err, e);
+    }
+    const twice = try llvmlean.Module.parse(a, "define void @f() {\n  ret void\n}\n!air.kernel = !{!7, !7}\n!7 = !{ptr @f, !{}, !{}}\n");
+    try testing.expectError(error.Malformed, translate.translate(a, &twice, "f", "k", &out.writer, &fail));
+
     // The failure names the line and the instruction.
     fail = .{};
     try testing.expectError(error.Unsupported, lean(a, "  %r = fcmp olt float %x, %x"));
@@ -379,7 +445,7 @@ test "function selection, signature and attributes" {
     const full = try std.mem.concat(a, u8, &.{ PRELUDE, body, POSTLUDE });
     const m2 = try llvmlean.Module.parse(a, full);
     try testing.expectError(error.Unsupported, translate.translate(a, &m2, "k", "k", &out.writer, &fail));
-    try testing.expectEqual(@as(u32, 6), fail.line);
+    try testing.expectEqual(@as(u32, 9), fail.line);
     try testing.expectEqualStrings("%r = fcmp olt float %x, %x", fail.text);
     try testing.expectEqualStrings("instruction", fail.reason);
 }

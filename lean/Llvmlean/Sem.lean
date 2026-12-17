@@ -681,38 +681,34 @@ def runGroup (c : Ctx) (fuel : Nat) : Nat → Mem F → Array (Thread F) → Exc
 
 end
 
-/-- What a kernel parameter is bound to. -/
-inductive Arg where
-  /-- A pointer to byte 0 of launch region `r`. -/
-  | buf (r : Nat)
-  | tgid
-  | tid
-  | lsize
-  | lane
-  | sgi
-  deriving Repr
-
 structure Launch (F : Type) where
   lsize : Nat
   tgid : Nat
+  /-- The buffer bound at each `[[buffer(slot)]]`, indexed by slot. -/
   regions : Array (Region F)
-  args : Array Arg
 
-/-- Runs one threadgroup and returns the final memory: launch regions first, then globals. -/
+/-- Runs one threadgroup and returns the final memory: launch regions first, then globals.
+    Parameters are bound from `f.binds` (the `!air.kernel` metadata). -/
 def run {m : Type → Type} [Monad m] {F : Type} (M : FloatModel m F) (f : Func) (l : Launch F)
     (fuel : Nat := 1000000) (rounds : Nat := 1000) : ExceptT Err m (Mem F) := do
   let bad (msg : String) : Err := { msg }
-  if f.params.size != l.args.size then throw (bad "parameter count does not match the launch")
+  if f.params.size != f.binds.size then throw (bad "parameter count does not match the kernel metadata")
   let mut regions := l.regions
-  for (p, a) in f.params.toList.zip l.args.toList do
-    match a, p.ty with
-    | .buf r, .ptr s =>
-      let some reg := regions[r]? | throw (bad s!"unknown region {r}")
-      if reg.space != s then throw (bad s!"region {r} is not in address space {s}")
-      if let some al := p.align then if reg.base % al != 0 then throw (bad s!"region {r} breaks the align attribute")
-      if let some n := p.deref then if reg.cells.size < n then throw (bad s!"region {r} breaks the dereferenceable attribute")
-      regions := regions.set! r { reg with readonly := reg.readonly || p.readonly || s == 2, noAddr := reg.noAddr || p.nocapture }
-    | .buf _, _ => throw (bad "buffer bound to a non-pointer parameter")
+  let mut used : List Nat := []
+  for (p, b) in f.params.toList.zip f.binds.toList do
+    match b, p.ty with
+    | .buffer slot space access, .ptr s =>
+      let some reg := regions[slot]? | throw (bad s!"no buffer bound at slot {slot}")
+      if used.contains slot then throw (bad s!"two parameters bound to slot {slot}")
+      used := slot :: used
+      if space != s || reg.space != s then throw (bad s!"buffer at slot {slot} is not in address space {s}")
+      if access == .write then throw (bad s!"write-only buffer at slot {slot} is not modelled")
+      if let some al := p.align then if reg.base % al != 0 then throw (bad s!"buffer at slot {slot} breaks the align attribute")
+      if let some n := p.deref then if reg.cells.size < n then throw (bad s!"buffer at slot {slot} breaks the dereferenceable attribute")
+      regions := regions.set! slot { reg with
+        readonly := reg.readonly || p.readonly || s == 2 || access == .read,
+        noAddr := reg.noAddr || p.nocapture }
+    | .buffer .., _ => throw (bad "buffer bound to a non-pointer parameter")
     | _, .int 32 => pure ()
     | _, _ => throw (bad "builtin bound to a non-i32 parameter")
   let globBase := regions.size
@@ -721,8 +717,8 @@ def run {m : Type → Type} [Monad m] {F : Type} (M : FloatModel m F) (f : Func)
     let some size := g.ty.size | throw (bad "global of an unsized type")
     regions := regions.push { Region.new 3 0 (Array.replicate size .empty) with noAddr := true }
   let c : Ctx := { f, globBase }
-  let argVal (tid : Nat) : Arg → Val F
-    | .buf r => .ptr r 0
+  let argVal (tid : Nat) : Bind → Val F
+    | .buffer slot _ _ => .ptr slot 0
     | .tgid => .int 32 l.tgid
     | .tid => .int 32 tid
     | .lsize => .int 32 l.lsize
@@ -730,7 +726,7 @@ def run {m : Type → Type} [Monad m] {F : Type} (M : FloatModel m F) (f : Func)
     | .sgi => .int 32 (tid / 32)
   let nregs := f.regNames.size
   let ths := (Array.range l.lsize).map fun tid =>
-    let regs : Array (Option (Val F)) := (Array.range nregs).map fun i => (l.args[i]?).map (argVal tid)
+    let regs : Array (Option (Val F)) := (Array.range nregs).map fun i => (f.binds[i]?).map (argVal tid)
     { tid, blk := 0, pc := 0, regs, status := .run : Thread F }
   runGroup M c fuel rounds regions ths
 

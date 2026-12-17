@@ -109,6 +109,29 @@ structure Param where
   nocapture : Bool := false
   deriving Repr
 
+inductive Access where
+  | read
+  | write
+  | readWrite
+  deriving DecidableEq, Repr
+
+/-- What a kernel parameter is bound to, from the function's `!air.kernel` metadata. Builtins are
+    the scalar `uint` forms; the threadgroup is one-dimensional. -/
+inductive Bind where
+  /-- `[[buffer(slot)]]` in address space `space`. -/
+  | buffer (slot space : Nat) (access : Access)
+  /-- `threadgroup_position_in_grid` -/
+  | tgid
+  /-- `thread_index_in_threadgroup` or `thread_position_in_threadgroup` -/
+  | tid
+  /-- `threads_per_threadgroup` -/
+  | lsize
+  /-- `thread_index_in_simdgroup` -/
+  | lane
+  /-- `simdgroup_index_in_threadgroup` -/
+  | sgi
+  deriving DecidableEq, Repr
+
 structure Global where
   name : String
   ty : Ty
@@ -119,6 +142,8 @@ structure Global where
 structure Func where
   name : String
   params : Array Param
+  /-- One per parameter, read from `!air.kernel`. -/
+  binds : Array Bind
   globals : Array Global
   /-- Source names of the registers, for reports. -/
   regNames : Array String
