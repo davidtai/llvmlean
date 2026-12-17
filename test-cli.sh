@@ -75,7 +75,58 @@ if "$work/llvmlean-extract" --audit "$work/fast.ll" >"$work/audit.log" 2>&1; the
 fi
 grep -Eq "FastMathFlagForbidden|UnsafeFpAttrForbidden" "$work/audit.log"
 
-# 4. Inventory smoke.
+# 4. Real Clang -O0 reduction loop: extracts step function `acc + v * v` and refuses post-loop cross-block load.
+cat > "$work/loop.c" <<'C'
+float sum_sq(const float *x, int n) {
+    float acc = 0.0f;
+    for (int i = 0; i < n; ++i) {
+        float v = x[i];
+        acc = acc + v * v;
+    }
+    return acc;
+}
+C
+bash "$dir/dump.sh" --lang c --opt 0 "$work/loop.c" > "$work/loop.ll"
+cat > "$work/loop_spec.json" <<'JSON'
+{
+  "mode": "precise",
+  "emit": "algebra",
+  "lean_output": "Loop.lean",
+  "declarations": [
+    {
+      "name": "sum_sq",
+      "rules": [
+        { "name": "sumSqStep", "params": ["acc", "v"], "select_kind": "opcode", "select_match": "fadd" }
+      ]
+    }
+  ]
+}
+JSON
+"$work/llvmlean-extract" "$work/loop_spec.json" "$work" "$work/loop.ll"
+grep -Fq "def sumSqStep {α : Type} (op : Arithmetic α) (acc v : α) := (op.add acc (op.mul v v))" "$work/Loop.lean"
+
+cat > "$work/loop_bad_spec.json" <<'JSON'
+{
+  "mode": "precise",
+  "emit": "algebra",
+  "lean_output": "BadLoop.lean",
+  "declarations": [
+    {
+      "name": "sum_sq",
+      "rules": [
+        { "name": "badRet", "params": [], "select_kind": "ret" }
+      ]
+    }
+  ]
+}
+JSON
+if "$work/llvmlean-extract" "$work/loop_bad_spec.json" "$work" "$work/loop.ll" >"$work/loop_bad.log" 2>&1; then
+    echo "Expected cross-block post-loop load to be rejected" >&2
+    exit 1
+fi
+grep -Fq "CrossBlockSlotLoad" "$work/loop_bad.log"
+
+# 5. Inventory smoke.
 "$work/llvmlean-extract" --inventory "$work/kernel.ll" | grep -Fq $'\tfmul\tfmul\t'
 
 echo "llvmlean CLI smoke tests passed"

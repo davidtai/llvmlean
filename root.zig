@@ -11,6 +11,8 @@ pub const ExtractError = error{
     FunctionNotFound,
     FastMathFlagForbidden,
     UnsafeFpAttrForbidden,
+    CrossBlockSlotLoad,
+    UnresolvedPhiMerge,
     TermNotFound,
     UnsupportedCall,
     LeafCountMismatch,
@@ -73,9 +75,20 @@ pub const Instruction = struct {
     rhs: S,
     raw: S,
     opcode: S,
+    block: u32,
     loc: SourceLoc,
     start: usize,
     stop: usize,
+};
+
+pub const BlockInfo = struct {
+    id: u32,
+    label: S,
+};
+
+pub const CfgEdge = struct {
+    from: u32,
+    to_label: S,
 };
 
 pub const Function = struct {
@@ -83,9 +96,30 @@ pub const Function = struct {
     header: S,
     attr_group: S,
     insts: []const Instruction,
+    blocks: []const BlockInfo,
+    edges: []const CfgEdge,
     loc: SourceLoc,
     start: usize,
     stop: usize,
+
+    pub fn blockIdByLabel(self: *const Function, label: S) ?u32 {
+        const clean = if (std.mem.startsWith(u8, label, "%")) label[1..] else label;
+        for (self.blocks) |b| {
+            if (eq(b.label, clean)) return b.id;
+        }
+        return null;
+    }
+
+    pub fn hasBackEdgeCovering(self: *const Function, target_block: u32, from_min_block: u32) bool {
+        for (self.edges) |e| {
+            if (e.from >= from_min_block) {
+                if (self.blockIdByLabel(e.to_label)) |to_id| {
+                    if (to_id <= target_block) return true;
+                }
+            }
+        }
+        return false;
+    }
 };
 
 pub const LoweredTerm = struct {
@@ -133,6 +167,22 @@ pub fn stripCallPrefix(rhs: S) S {
     if (std.mem.startsWith(u8, rhs, "musttail ")) return rhs["musttail ".len..];
     if (std.mem.startsWith(u8, rhs, "notail ")) return rhs["notail ".len..];
     return rhs;
+}
+
+fn stripLineComment(line: S) S {
+    var in_quotes = false;
+    for (line, 0..) |ch, i| {
+        if (ch == '"') in_quotes = !in_quotes;
+        if (ch == ';' and !in_quotes) return std.mem.trim(u8, line[0..i], " \t");
+    }
+    return line;
+}
+
+fn parseBlockLabel(line: S) ?S {
+    const code = stripLineComment(line);
+    if (code.len < 2 or code[code.len - 1] != ':') return null;
+    if (std.mem.indexOfAny(u8, code[0 .. code.len - 1], " \t=") != null) return null;
+    return code[0 .. code.len - 1];
 }
 
 fn firstToken(s: S) S {
@@ -194,6 +244,20 @@ fn extractDbgRef(line: S) ?S {
     var end: usize = 1;
     while (end < rest.len and rest[end] >= '0' and rest[end] <= '9') : (end += 1) {}
     return rest[0..end];
+}
+
+fn collectBranchTargets(a: Allocator, edges: *std.ArrayList(CfgEdge), block_id: u32, rhs: S) Allocator.Error!void {
+    const clean = stripTrailingMetadata(rhs);
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, clean, pos, "label %")) |idx| {
+        const rest = clean[idx + "label %".len ..];
+        var end: usize = 0;
+        while (end < rest.len and (isIdentByte(rest[end]) or rest[end] == '-')) : (end += 1) {}
+        if (end > 0) {
+            try edges.append(a, .{ .from = block_id, .to_label = rest[0..end] });
+        }
+        pos = idx + "label %".len + end;
+    }
 }
 
 pub const DebugTable = struct {
@@ -269,12 +333,16 @@ pub const Module = struct {
 
         var fns: std.ArrayList(Function) = .empty;
         var cur_insts: std.ArrayList(Instruction) = .empty;
+        var cur_blocks: std.ArrayList(BlockInfo) = .empty;
+        var cur_edges: std.ArrayList(CfgEdge) = .empty;
         var in_fn = false;
         var cur_name: S = "";
         var cur_header: S = "";
         var cur_attr: S = "";
         var cur_loc: SourceLoc = .{};
         var cur_start: usize = 0;
+        var cur_block: u32 = 0;
+        var block_has_insts = false;
 
         var offset: usize = 0;
         var it = std.mem.splitScalar(u8, ir, '\n');
@@ -303,6 +371,10 @@ pub const Module = struct {
                         cur_loc = if (extractDbgRef(line)) |r| mod.dbg.resolveLoc(r) else .{};
                         cur_start = line_start;
                         cur_insts = .empty;
+                        cur_blocks = .empty;
+                        cur_edges = .empty;
+                        cur_block = 0;
+                        block_has_insts = false;
                     }
                 }
                 continue;
@@ -314,6 +386,8 @@ pub const Module = struct {
                     .header = cur_header,
                     .attr_group = cur_attr,
                     .insts = try cur_insts.toOwnedSlice(a),
+                    .blocks = try cur_blocks.toOwnedSlice(a),
+                    .edges = try cur_edges.toOwnedSlice(a),
                     .loc = cur_loc,
                     .start = cur_start,
                     .stop = line_stop,
@@ -322,7 +396,13 @@ pub const Module = struct {
                 continue;
             }
 
-            if (line[line.len - 1] == ':') continue;
+            if (parseBlockLabel(line)) |lbl| {
+                if (block_has_insts or cur_blocks.items.len > 0) cur_block += 1;
+                try cur_blocks.append(a, .{ .id = cur_block, .label = lbl });
+                block_has_insts = false;
+                continue;
+            }
+
             var lhs: S = "";
             var rhs: S = line;
             if (line[0] == '%') {
@@ -331,16 +411,22 @@ pub const Module = struct {
                     rhs = std.mem.trim(u8, line[eq_idx + 3 ..], " \t");
                 }
             }
+            const opcode = firstToken(stripCallPrefix(rhs));
             const loc = if (extractDbgRef(line)) |r| mod.dbg.resolveLoc(r) else SourceLoc{};
             try cur_insts.append(a, .{
                 .lhs = lhs,
                 .rhs = rhs,
                 .raw = line,
-                .opcode = firstToken(stripCallPrefix(rhs)),
+                .opcode = opcode,
+                .block = cur_block,
                 .loc = loc,
                 .start = line_start,
                 .stop = line_stop,
             });
+            block_has_insts = true;
+            if (eq(opcode, "br") or eq(opcode, "switch")) {
+                try collectBranchTargets(a, &cur_edges, cur_block, rhs);
+            }
         }
 
         mod.functions = try fns.toOwnedSlice(a);
@@ -375,7 +461,6 @@ pub fn auditFunctionFastMath(
 ) ExtractError!void {
     if (mode == .fast) return;
 
-    // 1. Check inline attributes on `define` and attached `#N` attribute group.
     const attr_sources = [_]S{
         func.header,
         if (func.attr_group.len > 0) (mod.attr_groups.get(func.attr_group) orelse "") else "",
@@ -396,7 +481,6 @@ pub fn auditFunctionFastMath(
         }
     }
 
-    // 2. Check every FP instruction and FP call/invoke for instruction-level fast-math flags.
     for (func.insts) |inst| {
         const rhs = stripCallPrefix(inst.rhs);
         var is_fp = false;
@@ -448,7 +532,6 @@ pub fn auditModuleFastMath(
     }
 }
 
-/// Parse `store <ty> <val>, ptr <slot>` -> `{ val, slot }`.
 fn parseStore(rhs: S) ?struct { val: S, slot: S } {
     const clean = stripTrailingMetadata(rhs);
     if (!std.mem.startsWith(u8, clean, "store ")) return null;
@@ -463,7 +546,6 @@ fn parseStore(rhs: S) ?struct { val: S, slot: S } {
     return .{ .val = val, .slot = slot };
 }
 
-/// Parse `load <ty>, ptr <slot>` -> `<slot>`.
 fn parseLoadSlot(rhs: S) ?S {
     const clean = stripTrailingMetadata(rhs);
     if (!std.mem.startsWith(u8, clean, "load ")) return null;
@@ -476,32 +558,127 @@ fn parseLoadSlot(rhs: S) ?S {
     return if (slot.len > 0) slot else null;
 }
 
+const PhiIncoming = struct {
+    val: S,
+    pred_label: S,
+};
+
+fn parsePhiIncomings(a: Allocator, rhs: S) Allocator.Error![]const PhiIncoming {
+    var out: std.ArrayList(PhiIncoming) = .empty;
+    var pos: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, rhs, pos, '[')) |lb| {
+        const rb = std.mem.indexOfScalarPos(u8, rhs, lb + 1, ']') orelse break;
+        const inner = std.mem.trim(u8, rhs[lb + 1 .. rb], " \t");
+        if (std.mem.indexOfScalar(u8, inner, ',')) |c| {
+            const val = std.mem.trim(u8, inner[0..c], " \t");
+            const pred = std.mem.trim(u8, inner[c + 1 ..], " \t");
+            try out.append(a, .{ .val = val, .pred_label = pred });
+        }
+        pos = rb + 1;
+    }
+    return out.toOwnedSlice(a);
+}
+
+fn parseSelect(rhs: S) ?struct { cond: S, a: S, b: S } {
+    const clean = stripTrailingMetadata(rhs);
+    if (!std.mem.startsWith(u8, clean, "select ")) return null;
+    const c1 = std.mem.indexOfScalar(u8, clean, ',') orelse return null;
+    const c2 = std.mem.indexOfScalarPos(u8, clean, c1 + 1, ',') orelse return null;
+    const cond = lastSpaceToken(clean["select ".len..c1]);
+    const a_val = lastSpaceToken(clean[c1 + 1 .. c2]);
+    const b_val = lastSpaceToken(clean[c2 + 1 ..]);
+    if (cond.len == 0 or a_val.len == 0 or b_val.len == 0) return null;
+    return .{ .cond = cond, .a = a_val, .b = b_val };
+}
+
 const SsaView = struct {
+    func: *const Function,
     defs: std.StringHashMapUnmanaged(Instruction) = .empty,
     aliases: std.StringHashMapUnmanaged(S) = .empty,
+    allocas: std.StringHashMapUnmanaged(void) = .empty,
+    /// Load SSA -> alloca slot when the load was NOT intra-block forwarded and
+    /// the alloca slot has at least one store in a different basic block.
+    cross_block_loads: std.StringHashMapUnmanaged(S) = .empty,
 
     fn build(a: Allocator, func: *const Function) Allocator.Error!SsaView {
-        var view: SsaView = .{};
-        var allocas: std.StringHashMapUnmanaged(void) = .empty;
-        var slot_vals: std.StringHashMapUnmanaged(S) = .empty;
+        var view: SsaView = .{ .func = func };
+
+        // Pass 1: collect alloca slots, detect address escapes, and track which blocks store to each slot.
+        var store_block_mask: std.StringHashMapUnmanaged(u32) = .empty;
+        var multi_block_slots: std.StringHashMapUnmanaged(void) = .empty;
+        var escaped: std.StringHashMapUnmanaged(void) = .empty;
 
         for (func.insts) |inst| {
-            if (inst.lhs.len > 0) {
-                try view.defs.put(a, inst.lhs, inst);
-            }
-            // Pre-InstCombine -O0 forwarding: track stack `alloca` slots and forward `store` -> `load`.
+            if (inst.lhs.len > 0) try view.defs.put(a, inst.lhs, inst);
             if (eq(inst.opcode, "alloca") and inst.lhs.len > 0) {
-                try allocas.put(a, inst.lhs, {});
+                try view.allocas.put(a, inst.lhs, {});
+            }
+        }
+
+        for (func.insts) |inst| {
+            if (eq(inst.opcode, "store")) {
+                if (parseStore(inst.rhs)) |st| {
+                    if (view.allocas.contains(st.val)) try escaped.put(a, st.val, {});
+                    if (view.allocas.contains(st.slot)) {
+                        if (store_block_mask.get(st.slot)) |prev_blk| {
+                            if (prev_blk != inst.block) try multi_block_slots.put(a, st.slot, {});
+                        } else {
+                            try store_block_mask.put(a, st.slot, inst.block);
+                        }
+                    }
+                }
+            } else if (!eq(inst.opcode, "load") and !eq(inst.opcode, "alloca")) {
+                // Any non-load/non-store use of an alloca pointer marks it escaped.
+                var it = view.allocas.keyIterator();
+                while (it.next()) |slot_ptr| {
+                    if (hasWordToken(inst.rhs, slot_ptr.*)) {
+                        try escaped.put(a, slot_ptr.*, {});
+                    }
+                }
+            }
+        }
+
+        // Pass 2: strictly intra-block store-to-load forwarding.
+        // Invalidate on every block boundary, call/invoke, unknown store, atomic, or fence.
+        var slot_vals: std.StringHashMapUnmanaged(S) = .empty;
+        var cur_block: ?u32 = null;
+
+        for (func.insts) |inst| {
+            if (cur_block == null or cur_block.? != inst.block) {
+                slot_vals.clearRetainingCapacity();
+                cur_block = inst.block;
+            }
+
+            if (eq(inst.opcode, "call") or eq(inst.opcode, "invoke") or
+                eq(inst.opcode, "atomicrmw") or eq(inst.opcode, "cmpxchg") or eq(inst.opcode, "fence"))
+            {
+                slot_vals.clearRetainingCapacity();
             } else if (eq(inst.opcode, "store")) {
                 if (parseStore(inst.rhs)) |st| {
-                    if (allocas.contains(st.slot)) {
+                    if (view.allocas.contains(st.slot) and !escaped.contains(st.slot)) {
                         try slot_vals.put(a, st.slot, st.val);
+                    } else {
+                        // Unknown write invalidates all pending intra-block forwards.
+                        slot_vals.clearRetainingCapacity();
                     }
+                } else {
+                    slot_vals.clearRetainingCapacity();
                 }
             } else if (eq(inst.opcode, "load") and inst.lhs.len > 0) {
                 if (parseLoadSlot(inst.rhs)) |slot| {
-                    if (slot_vals.get(slot)) |stored| {
-                        try view.aliases.put(a, inst.lhs, stored);
+                    if (view.allocas.contains(slot)) {
+                        if (!escaped.contains(slot)) {
+                            if (slot_vals.get(slot)) |stored| {
+                                try view.aliases.put(a, inst.lhs, stored);
+                                continue;
+                            }
+                        }
+                        // Record if this unforwarded alloca load depends on stores in other blocks.
+                        const has_other_blk_store = multi_block_slots.contains(slot) or
+                            (if (store_block_mask.get(slot)) |sb| sb != inst.block else false);
+                        if (has_other_blk_store) {
+                            try view.cross_block_loads.put(a, inst.lhs, slot);
+                        }
                     }
                 }
             }
@@ -517,6 +694,53 @@ const SsaView = struct {
             cur = next;
         }
         return cur;
+    }
+
+    fn valDependsOn(self: *const SsaView, start_val: S, target_ssa: S, depth: usize) bool {
+        if (eq(start_val, target_ssa)) return true;
+        if (depth == 0) return false;
+        const resolved = self.resolve(start_val);
+        if (eq(resolved, target_ssa)) return true;
+        const inst = self.defs.get(resolved) orelse return false;
+        if (hasWordToken(inst.rhs, target_ssa)) return true;
+        // Walk SSA tokens `%...` referenced in rhs.
+        var pos: usize = 0;
+        while (std.mem.indexOfScalarPos(u8, inst.rhs, pos, '%')) |idx| {
+            var end = idx + 1;
+            while (end < inst.rhs.len and (isIdentByte(inst.rhs[end]) or inst.rhs[end] == '-')) : (end += 1) {}
+            const tok = inst.rhs[idx..end];
+            if (!eq(tok, resolved) and self.valDependsOn(tok, target_ssa, depth - 1)) return true;
+            pos = end;
+        }
+        return false;
+    }
+
+    fn isLoopCarriedPhi(self: *const SsaView, a: Allocator, phi_inst: Instruction) Allocator.Error!bool {
+        const incomings = try parsePhiIncomings(a, phi_inst.rhs);
+        for (incomings) |inc| {
+            if (self.func.blockIdByLabel(inc.pred_label)) |pred_id| {
+                if (pred_id >= phi_inst.block and self.valDependsOn(inc.val, phi_inst.lhs, 12)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    fn isLoopCarriedSlotLoad(self: *const SsaView, load_inst: Instruction, slot: S, root_val: S, root_block: u32) bool {
+        // Only valid for a loop-body step that stores `root_val` back into `slot`
+        // AND has a CFG back-edge from >= root_block back to <= load_inst.block.
+        if (!self.func.hasBackEdgeCovering(load_inst.block, root_block)) return false;
+        for (self.func.insts) |inst| {
+            if (inst.block == root_block and eq(inst.opcode, "store")) {
+                if (parseStore(inst.rhs)) |st| {
+                    if (eq(st.slot, slot) and eq(self.resolve(st.val), self.resolve(root_val))) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
 };
 
@@ -628,63 +852,89 @@ fn matchesAnyPattern(text: S, patterns: []const S) bool {
     return false;
 }
 
-fn buildTree(
-    a: Allocator,
+const BuildCtx = struct {
     view: *const SsaView,
     cfg: LowerConfig,
-    raw_val: S,
-    depth: usize,
     leaf_first: bool,
     stop_patterns: []const S,
+    root_val: S,
+    root_block: u32,
+};
+
+fn buildTree(
+    a: Allocator,
+    ctx: *const BuildCtx,
+    raw_val: S,
+    depth: usize,
     is_root: bool,
 ) ExtractError!*ExprNode {
-    const val = view.resolve(raw_val);
+    const val = ctx.view.resolve(raw_val);
     if (depth == 0) {
         const n = try a.create(ExprNode);
         n.* = .{ .leaf = val };
         return n;
     }
-    const inst = view.defs.get(val) orelse {
+    const inst = ctx.view.defs.get(val) orelse {
         const n = try a.create(ExprNode);
         n.* = .{ .leaf = val };
         return n;
     };
-    if (!is_root and matchesAnyPattern(inst.rhs, stop_patterns)) {
+
+    // Never collapse a phi node to one incoming value:
+    // loop-carried header phis become loop-carried parameters; branch-merge phis fail closed.
+    if (eq(inst.opcode, "phi")) {
+        if (!is_root and try ctx.view.isLoopCarriedPhi(a, inst)) {
+            const n = try a.create(ExprNode);
+            n.* = .{ .leaf = val };
+            return n;
+        }
+        return ExtractError.UnresolvedPhiMerge;
+    }
+
+    // Never silently forward or collapse cross-block alloca loads:
+    // allow only verified loop-carried accumulator loads when lowering the loop body step.
+    if (ctx.view.cross_block_loads.get(val)) |slot| {
+        if (!is_root and ctx.view.isLoopCarriedSlotLoad(inst, slot, ctx.root_val, ctx.root_block)) {
+            const n = try a.create(ExprNode);
+            n.* = .{ .leaf = val };
+            return n;
+        }
+        return ExtractError.CrossBlockSlotLoad;
+    }
+
+    if (!is_root and matchesAnyPattern(inst.rhs, ctx.stop_patterns)) {
         const n = try a.create(ExprNode);
         n.* = .{ .leaf = val };
         return n;
     }
 
-    if (defaultBinOp(cfg.format, inst.opcode)) |op_name| {
+    if (defaultBinOp(ctx.cfg.format, inst.opcode)) |op_name| {
         if (findFirstFpType(inst.rhs)) |ty_idx| {
             const after_ty = inst.rhs[ty_idx + 1 ..];
             const sp = std.mem.indexOfScalar(u8, after_ty, ' ') orelse return ExtractError.TermNotFound;
             const args = splitTwoArgs(after_ty[sp + 1 ..]);
 
-            // Optional `1.0 / sqrt(x)` -> `div_one_sqrt_op`.
-            if (eq(inst.opcode, "fdiv") and cfg.div_one_sqrt_op != null and
+            if (eq(inst.opcode, "fdiv") and ctx.cfg.div_one_sqrt_op != null and
                 (eq(args.a, "1.000000e+00") or eq(args.a, "1.0")))
             {
-                const rhs_val = view.resolve(args.b);
-                if (view.defs.get(rhs_val)) |bdef| {
+                const rhs_val = ctx.view.resolve(args.b);
+                if (ctx.view.defs.get(rhs_val)) |bdef| {
                     if (try parseCall(a, bdef.rhs)) |call_info| {
                         if (std.mem.startsWith(u8, call_info.callee, "@llvm.sqrt.") and call_info.args.len == 1) {
-                            const inner = try buildTree(a, view, cfg, call_info.args[0], depth - 1, leaf_first, stop_patterns, false);
+                            const inner = try buildTree(a, ctx, call_info.args[0], depth - 1, false);
                             const slice = try a.alloc(*ExprNode, 1);
                             slice[0] = inner;
                             const n = try a.create(ExprNode);
-                            n.* = .{ .app = .{ .op = cfg.div_one_sqrt_op.?, .args = slice } };
+                            n.* = .{ .app = .{ .op = ctx.cfg.div_one_sqrt_op.?, .args = slice } };
                             return n;
                         }
                     }
                 }
             }
 
-            var lhs_node = try buildTree(a, view, cfg, args.a, depth - 1, leaf_first, stop_patterns, false);
-            var rhs_node = try buildTree(a, view, cfg, args.b, depth - 1, leaf_first, stop_patterns, false);
-            // Only when explicitly requested for -O1/AIR InstCombine output:
-            // reverse `complex * leaf` back to `leaf * complex` on commutative ops without reassociating.
-            if (leaf_first and (eq(inst.opcode, "fmul") or eq(inst.opcode, "fadd"))) {
+            var lhs_node = try buildTree(a, ctx, args.a, depth - 1, false);
+            var rhs_node = try buildTree(a, ctx, args.b, depth - 1, false);
+            if (ctx.leaf_first and (eq(inst.opcode, "fmul") or eq(inst.opcode, "fadd"))) {
                 if (lhs_node.* == .app and rhs_node.* == .leaf) {
                     const tmp = lhs_node;
                     lhs_node = rhs_node;
@@ -700,17 +950,35 @@ fn buildTree(
         }
     }
 
+    if (eq(inst.opcode, "select")) {
+        if (parseSelect(inst.rhs)) |sel| {
+            const c_node = try buildTree(a, ctx, sel.cond, depth - 1, false);
+            const a_node = try buildTree(a, ctx, sel.a, depth - 1, false);
+            const b_node = try buildTree(a, ctx, sel.b, depth - 1, false);
+            const slice = try a.alloc(*ExprNode, 3);
+            slice[0] = c_node;
+            slice[1] = a_node;
+            slice[2] = b_node;
+            const n = try a.create(ExprNode);
+            n.* = .{ .app = .{
+                .op = if (ctx.cfg.format == .algebra) "op.select" else "ExprTree.select",
+                .args = slice,
+            } };
+            return n;
+        }
+    }
+
     if (eq(inst.opcode, "fneg")) {
         if (findFirstFpType(inst.rhs)) |ty_idx| {
             const after_ty = inst.rhs[ty_idx + 1 ..];
             const sp = std.mem.indexOfScalar(u8, after_ty, ' ') orelse return ExtractError.TermNotFound;
             const operand = stripTrailingMetadata(after_ty[sp + 1 ..]);
-            const inner = try buildTree(a, view, cfg, operand, depth - 1, leaf_first, stop_patterns, false);
+            const inner = try buildTree(a, ctx, operand, depth - 1, false);
             const slice = try a.alloc(*ExprNode, 1);
             slice[0] = inner;
             const n = try a.create(ExprNode);
             n.* = .{ .app = .{
-                .op = if (cfg.format == .algebra) "op.neg" else "ExprTree.f32Neg",
+                .op = if (ctx.cfg.format == .algebra) "op.neg" else "ExprTree.f32Neg",
                 .args = slice,
             } };
             return n;
@@ -719,8 +987,8 @@ fn buildTree(
 
     if (eq(inst.opcode, "fptrunc")) {
         if (parseCast(inst.rhs, "fptrunc ")) |c| {
-            if (findCastRule(cfg, c.from_ty, c.to_ty, true)) |rule| {
-                const inner = try buildTree(a, view, cfg, c.val, depth - 1, leaf_first, stop_patterns, false);
+            if (findCastRule(ctx.cfg, c.from_ty, c.to_ty, true)) |rule| {
+                const inner = try buildTree(a, ctx, c.val, depth - 1, false);
                 if (rule.transparent) return inner;
                 const slice = try a.alloc(*ExprNode, 1);
                 slice[0] = inner;
@@ -733,8 +1001,8 @@ fn buildTree(
 
     if (eq(inst.opcode, "fpext")) {
         if (parseCast(inst.rhs, "fpext ")) |c| {
-            if (findCastRule(cfg, c.from_ty, c.to_ty, false)) |rule| {
-                const inner = try buildTree(a, view, cfg, c.val, depth - 1, leaf_first, stop_patterns, false);
+            if (findCastRule(ctx.cfg, c.from_ty, c.to_ty, false)) |rule| {
+                const inner = try buildTree(a, ctx, c.val, depth - 1, false);
                 if (rule.transparent) return inner;
                 const slice = try a.alloc(*ExprNode, 1);
                 slice[0] = inner;
@@ -747,22 +1015,22 @@ fn buildTree(
 
     if (eq(inst.opcode, "call")) {
         if (try parseCall(a, inst.rhs)) |call_info| {
-            if (findCallRule(cfg, call_info.callee)) |crule| {
+            if (findCallRule(ctx.cfg, call_info.callee)) |crule| {
                 if (call_info.args.len != crule.arity) return ExtractError.UnsupportedCall;
                 const slice = try a.alloc(*ExprNode, call_info.args.len);
                 for (call_info.args, 0..) |arg, i| {
-                    slice[i] = try buildTree(a, view, cfg, arg, depth - 1, leaf_first, stop_patterns, false);
+                    slice[i] = try buildTree(a, ctx, arg, depth - 1, false);
                 }
                 const n = try a.create(ExprNode);
                 n.* = .{ .app = .{ .op = crule.op, .args = slice } };
                 return n;
             }
-            if (isOpaqueLeafCall(cfg, call_info.callee)) {
+            if (isOpaqueLeafCall(ctx.cfg, call_info.callee)) {
                 const n = try a.create(ExprNode);
                 n.* = .{ .leaf = val };
                 return n;
             }
-            if (cfg.strict_calls) return ExtractError.UnsupportedCall;
+            if (ctx.cfg.strict_calls) return ExtractError.UnsupportedCall;
         }
     }
 
@@ -875,7 +1143,15 @@ pub fn lowerRule(
 ) ExtractError!LoweredTerm {
     const view = try SsaView.build(a, func);
     const chosen = selectInstruction(&view, func, rule) orelse return ExtractError.TermNotFound;
-    const tree = try buildTree(a, &view, cfg, chosen.root_val, rule.max_depth, rule.leaf_first, rule.stop_patterns, true);
+    const ctx: BuildCtx = .{
+        .view = &view,
+        .cfg = cfg,
+        .leaf_first = rule.leaf_first,
+        .stop_patterns = rule.stop_patterns,
+        .root_val = chosen.root_val,
+        .root_block = chosen.inst.block,
+    };
+    const tree = try buildTree(a, &ctx, chosen.root_val, rule.max_depth, true);
 
     var seen: std.StringHashMapUnmanaged(usize) = .empty;
     var order: std.ArrayList(S) = .empty;

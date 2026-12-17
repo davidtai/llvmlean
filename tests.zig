@@ -353,3 +353,214 @@ test "InstCombine leaf_first, 1.0/sqrt, fneg, fsub, 3-arg fma, opaque calls, and
     });
     try testing.expectEqualStrings("x", shallow.lean_expr);
 }
+
+test "loop reduction step (mem2reg phi and -O0), reject linear cross-block forwarding" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 1. mem2reg SSA reduction loop: loop-header phi is a loop-carried parameter, never collapsed to 0.0.
+    const phi_loop_ir =
+        \\define float @sum_sq_ssa(ptr addrspace(1) %x, i32 %n) {
+        \\entry:
+        \\  br label %for.cond
+        \\for.cond:                                         ; preds = %for.body, %entry
+        \\  %acc = phi float [ 0.000000e+00, %entry ], [ %acc.next, %for.body ]
+        \\  %i = phi i32 [ 0, %entry ], [ %i.next, %for.body ]
+        \\  %cmp = icmp slt i32 %i, %n
+        \\  br i1 %cmp, label %for.body, label %for.end
+        \\for.body:                                         ; preds = %for.cond
+        \\  %ptr = getelementptr float, ptr addrspace(1) %x, i32 %i
+        \\  %v = load float, ptr addrspace(1) %ptr
+        \\  %sq = fmul float %v, %v
+        \\  %acc.next = fadd float %acc, %sq
+        \\  %i.next = add i32 %i, 1
+        \\  br label %for.cond
+        \\for.end:                                          ; preds = %for.cond
+        \\  ret float %acc
+        \\}
+    ;
+    const phi_mod = try llvmlean.Module.parse(a, phi_loop_ir);
+    const phi_fn = phi_mod.findFunction("sum_sq_ssa", false).?;
+
+    const step = try llvmlean.lowerRule(a, phi_fn, .{ .format = .algebra }, .{
+        .name = "sumSqStep",
+        .params = &.{ "acc", "v" },
+        .select_kind = "opcode",
+        .select_match = "fadd",
+    });
+    try testing.expectEqualStrings("(op.add acc (op.mul v v))", step.lean_expr);
+
+    // Directly lowering the phi itself (or post-loop return of phi) must be refused, never collapsed to 0.0.
+    try testing.expectError(error.UnresolvedPhiMerge, llvmlean.lowerRule(a, phi_fn, .{}, .{
+        .name = "badPhiRet",
+        .params = &.{"acc"},
+        .select_kind = "ret",
+    }));
+
+    // 2. -O0 reduction loop: pre-loop `store 0.0, %acc` MUST NOT forward into %header or %exit.
+    const o0_loop_ir =
+        \\define float @sum_sq_o0(ptr addrspace(1) %x, i32 %n) {
+        \\entry:
+        \\  %acc = alloca float, align 4
+        \\  %v.slot = alloca float, align 4
+        \\  store float 0.000000e+00, ptr %acc, align 4
+        \\  br label %header
+        \\header:                                           ; preds = %body, %entry
+        \\  %a = load float, ptr %acc, align 4
+        \\  %cmp = icmp slt i32 0, %n
+        \\  br i1 %cmp, label %body, label %exit
+        \\body:                                             ; preds = %header
+        \\  %ld = load float, ptr addrspace(1) %x, align 4
+        \\  store float %ld, ptr %v.slot, align 4
+        \\  %v1 = load float, ptr %v.slot, align 4
+        \\  %v2 = load float, ptr %v.slot, align 4
+        \\  %sq = fmul float %v1, %v2
+        \\  %a2 = fadd float %a, %sq
+        \\  store float %a2, ptr %acc, align 4
+        \\  br label %header
+        \\exit:                                             ; preds = %header
+        \\  %out = load float, ptr %acc, align 4
+        \\  ret float %out
+        \\}
+    ;
+    const o0_mod = try llvmlean.Module.parse(a, o0_loop_ir);
+    const o0_fn = o0_mod.findFunction("sum_sq_o0", false).?;
+
+    // Negative test: old linear forwarding would have aliased %a and %out to `0.000000e+00`!
+    // Both must be rejected with CrossBlockSlotLoad.
+    try testing.expectError(error.CrossBlockSlotLoad, llvmlean.lowerRule(a, o0_fn, .{}, .{
+        .name = "headerLoad",
+        .params = &.{},
+        .select_kind = "ssa",
+        .select_match = "%a",
+    }));
+    try testing.expectError(error.CrossBlockSlotLoad, llvmlean.lowerRule(a, o0_fn, .{}, .{
+        .name = "exitLoad",
+        .params = &.{},
+        .select_kind = "ret",
+    }));
+
+    // Loop body step extracts `acc + (v * v)` (with %a as loop-carried `acc`, NEVER `0.0`).
+    const o0_step = try llvmlean.lowerRule(a, o0_fn, .{ .format = .algebra }, .{
+        .name = "o0Step",
+        .params = &.{ "acc", "v" },
+        .select_kind = "opcode",
+        .select_match = "fadd",
+    });
+    try testing.expectEqualStrings("(op.add acc (op.mul v v))", o0_step.lean_expr);
+}
+
+test "two-arm branch slot/phi merge rejected, select extracted, intra-block call/write invalidates forward" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 1. -O0 two-arm branch writing a slot -> merge load must be refused (CrossBlockSlotLoad).
+    const branch_slot_ir =
+        \\define float @branch_slot(i1 %c, float %x, float %y) {
+        \\entry:
+        \\  %res = alloca float, align 4
+        \\  br i1 %c, label %then, label %else
+        \\then:
+        \\  %t = fmul float %x, %x
+        \\  store float %t, ptr %res, align 4
+        \\  br label %merge
+        \\else:
+        \\  %e = fadd float %x, %y
+        \\  store float %e, ptr %res, align 4
+        \\  br label %merge
+        \\merge:
+        \\  %v = load float, ptr %res, align 4
+        \\  ret float %v
+        \\}
+    ;
+    const bs_mod = try llvmlean.Module.parse(a, branch_slot_ir);
+    const bs_fn = bs_mod.findFunction("branch_slot", false).?;
+    try testing.expectError(error.CrossBlockSlotLoad, llvmlean.lowerRule(a, bs_fn, .{}, .{
+        .name = "badBranch",
+        .params = &.{"x"},
+        .select_kind = "ret",
+    }));
+
+    // 2. mem2reg diamond phi merge -> must be refused (UnresolvedPhiMerge), never collapsed to one arm.
+    const branch_phi_ir =
+        \\define float @branch_phi(i1 %c, float %x, float %y) {
+        \\entry:
+        \\  br i1 %c, label %then, label %else
+        \\then:
+        \\  %t = fmul float %x, %x
+        \\  br label %merge
+        \\else:
+        \\  %e = fadd float %x, %y
+        \\  br label %merge
+        \\merge:
+        \\  %m = phi float [ %t, %then ], [ %e, %else ]
+        \\  ret float %m
+        \\}
+    ;
+    const bp_mod = try llvmlean.Module.parse(a, branch_phi_ir);
+    const bp_fn = bp_mod.findFunction("branch_phi", false).?;
+    try testing.expectError(error.UnresolvedPhiMerge, llvmlean.lowerRule(a, bp_fn, .{}, .{
+        .name = "badPhi",
+        .params = &.{ "x", "y" },
+        .select_kind = "ret",
+    }));
+
+    // 3. Branchless select extracts explicitly as op.select / ExprTree.select.
+    const select_ir =
+        \\define float @branch_select(i1 %c, float %x, float %y) {
+        \\entry:
+        \\  %t = fmul float %x, %y
+        \\  %e = fadd float %x, %y
+        \\  %r = select i1 %c, float %t, float %e
+        \\  ret float %r
+        \\}
+    ;
+    const sel_mod = try llvmlean.Module.parse(a, select_ir);
+    const sel_fn = sel_mod.findFunction("branch_select", false).?;
+    const sel_alg = try llvmlean.lowerRule(a, sel_fn, .{ .format = .algebra }, .{
+        .name = "selAlg",
+        .params = &.{ "c", "x", "y" },
+        .select_kind = "ret",
+    });
+    try testing.expectEqualStrings("(op.select c (op.mul x y) (op.add x y))", sel_alg.lean_expr);
+    const sel_et = try llvmlean.lowerRule(a, sel_fn, .{ .format = .expr_tree }, .{
+        .name = "selTree",
+        .params = &.{ "c", "x", "y" },
+        .select_kind = "ret",
+    });
+    try testing.expectEqualStrings("(ExprTree.select c (ExprTree.f32Mul x y) (ExprTree.f32Add x y))", sel_et.lean_expr);
+
+    // 4. Intra-block call, unknown store, and escaped alloca MUST NOT forward earlier stores.
+    const barrier_ir =
+        \\define float @barriers(float %x, float %y, ptr %ext) {
+        \\entry:
+        \\  %s1 = alloca float, align 4
+        \\  %s2 = alloca float, align 4
+        \\  %s3 = alloca float, align 4
+        \\  %m = fmul float %x, %y
+        \\  store float %m, ptr %s1, align 4
+        \\  call void @opaque_effect(ptr %s3)
+        \\  %after_call = load float, ptr %s1, align 4
+        \\  store float %m, ptr %s2, align 4
+        \\  store float %x, ptr %ext, align 4
+        \\  %after_unk = load float, ptr %s2, align 4
+        \\  store float %m, ptr %s3, align 4
+        \\  %after_esc = load float, ptr %s3, align 4
+        \\  %sum = fadd float %after_call, %after_unk
+        \\  %fin = fadd float %sum, %after_esc
+        \\  ret float %fin
+        \\}
+    ;
+    const bar_mod = try llvmlean.Module.parse(a, barrier_ir);
+    const bar_fn = bar_mod.findFunction("barriers", false).?;
+    // None of %after_call, %after_unk, %after_esc were forwarded to `%m = fmul %x, %y`,
+    // so they remain 3 distinct opaque leaves (never expanded into `op.mul`).
+    const bar_term = try llvmlean.lowerRule(a, bar_fn, .{}, .{
+        .name = "barTerm",
+        .params = &.{ "a", "b", "c" },
+        .select_kind = "ret",
+    });
+    try testing.expectEqualStrings("(op.add (op.add a b) c)", bar_term.lean_expr);
+}
