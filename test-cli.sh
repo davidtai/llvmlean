@@ -27,7 +27,7 @@ if "$x" --audit "$work/truncated.ll" >"$work/truncated.log" 2>&1; then
     echo "expected --audit to reject a truncated file" >&2
     exit 1
 fi
-grep -Fq "UnclosedFunction" "$work/truncated.log"
+grep -Fq "Syntax: function body is not closed" "$work/truncated.log"
 grep -E '^(declare|attributes|target) ' "$dir/testdata/rms/qs_rms_bf16.contract-off.ll" > "$work/decls.ll"
 if "$x" --audit "$work/decls.ll" >"$work/decls.log" 2>&1; then
     echo "expected --audit to reject a file that defines no function" >&2

@@ -53,7 +53,7 @@ Dir.mktmpdir do |d|
     }
   C
 
-  %w[root.zig translate.zig extract.zig].each do |source|
+  %w[lex.zig module.zig root.zig translate.zig extract.zig].each do |source|
     ir = "#{d}/program.ll"
     exe = "#{d}/program"
     cmd = source == 'extract.zig' ? ['build-exe', source] : ['test', 'tests.zig']
@@ -79,6 +79,7 @@ Dir.mktmpdir do |d|
           store float %r, ptr addrspace(1) %out, align 4, !dbg !12
           ret void
         }
+        declare float @"\01air.rsqrt.f32"(float)
         attributes #0 = { nounwind }
         !1 = !DIFile(filename: "demo.cpp", directory: "/src")
         !4 = distinct !DISubprogram(name: "demo", file: !1, line: 1)
@@ -102,7 +103,7 @@ Dir.mktmpdir do |d|
       out, = check.call(['--lean', clean_ll, 'demo', 'demoFn'], true)
       abort 'missing rsqrt call' unless out.include?('(some 4, .call (.rsqrt .f32) [(.reg 3)])')
       _, err = check.call(['--lean', bad_ll, 'demo', 'demoFn'], false)
-      abort 'missing translate diagnostic' unless err.include?('FastMathFlag: fast in @demo at ') && err.include?('bad.ll:2 ')
+      abort 'missing translate diagnostic' unless err.include?('FastMathFlag: fast in @demo at ') && err.include?('bad.ll:2:13 (source bad.cpp:7:5)')
       check.call(['--lean', clean_ll, 'dem', 'demoFn'], false)
       check.call(['--lean', clean_ll, 'demo'], false)
 
@@ -114,7 +115,7 @@ Dir.mktmpdir do |d|
       truncated_ll = "#{d}/truncated.ll"
       File.write(truncated_ll, File.read(clean_ll).lines.first(4).join)
       _, err = check.call(['--audit', truncated_ll], false)
-      abort 'missing truncation diagnostic' unless err.include?('UnclosedFunction')
+      abort 'missing truncation diagnostic' unless err.include?('Syntax: function body is not closed at ')
       decls_ll = "#{d}/decls.ll"
       File.write(decls_ll, "declare float @air.rsqrt.f32(float)\n")
       _, err = check.call(['--audit', decls_ll], false)

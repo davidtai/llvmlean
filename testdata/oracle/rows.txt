@@ -1,0 +1,196 @@
+;; Inputs for the FAIL rows of the name-resolution map, one module per `;; ==== name` section.
+;; `oracle split` writes each section as its own .ll file, after the AIR datalayout line.
+;; LLVM decides whether each is valid; test-oracle.sh checks that llvmlean agrees.
+;; ==== p03-escaped-redefinition
+define void @f() {
+  ret void
+}
+define void @"\66"() {
+  ret void
+}
+;; ==== p03-declare-define
+declare void @f()
+define void @f() {
+  ret void
+}
+;; ==== p04-tab
+define	void	@k(i32	%n)	{
+	ret	void
+}
+;; ==== p10-tail-fadd
+define void @k(float %a) {
+  %r = tail fadd float %a, %a
+  ret void
+}
+;; ==== p11-dbg-in-names
+define void @"k!dbg !3"(float %"v!dbg !7") !dbg !4 {
+  %r = fadd float %"v!dbg !7", %"v!dbg !7", !dbg !10
+  ret void
+}
+!1 = !DIFile(filename: "right.metal", directory: "/s")
+!2 = !DIFile(filename: "wrong.metal", directory: "/s")
+!3 = distinct !DISubprogram(name: "w", file: !2, line: 99, spFlags: DISPFlagDefinition, unit: !20)
+!4 = distinct !DISubprogram(name: "k", file: !1, line: 5, spFlags: DISPFlagDefinition, unit: !20)
+!7 = !DILocation(line: 98, column: 1, scope: !3)
+!10 = !DILocation(line: 6, column: 2, scope: !4)
+!20 = distinct !DICompileUnit(language: DW_LANG_C_plus_plus_14, file: !1, emissionKind: FullDebug)
+!llvm.dbg.cu = !{!20}
+!llvm.module.flags = !{!21}
+!21 = !{i32 2, !"Debug Info Version", i32 3}
+;; ==== p12-metadata-twice
+!5 = !{!"a"}
+!5 = !{!"b"}
+;; ==== p13-p14-fields-in-strings
+define void @k() !dbg !4 {
+  ret void
+}
+!1 = !DIFile(filename: "right.metal", directory: "/s")
+!9 = !DIFile(filename: "wrong.metal", directory: "/s")
+!4 = distinct !DISubprogram(name: "k line: 99 file: !9 scope: !9", scope: !1, file: !1, line: 10, spFlags: DISPFlagDefinition, unit: !20)
+!20 = distinct !DICompileUnit(language: DW_LANG_C_plus_plus_14, file: !1, emissionKind: FullDebug)
+!llvm.dbg.cu = !{!20}
+!llvm.module.flags = !{!21}
+!21 = !{i32 2, !"Debug Info Version", i32 3}
+;; ==== p17-split-attributes
+define void @k() #0 {
+  ret void
+}
+attributes #0 = { "no-nans-fp-math"="true" }
+attributes #0 = { nounwind }
+;; ==== p20-attribute-value
+define void @k() #0 {
+  ret void
+}
+attributes #0 = { "no-trapping-math"=Xtrue" }
+;; ==== p22-requoted-use
+define void @k(i32 %x) {
+  %r = add i32 %"x", %"\78"
+  ret void
+}
+;; ==== p22-requoted-redefinition
+define void @k(i32 %x) {
+  %"x" = add i32 0, 0
+  ret void
+}
+;; ==== p22-numbered-vs-quoted
+define void @k(i32 %0, i32 %"0") {
+  %r = add i32 %0, %"0"
+  ret void
+}
+;; ==== p22-leading-zero
+define void @k(i32 %0) {
+  %r = add i32 %00, %0
+  ret void
+}
+;; ==== p23-label-twice
+define void @k() {
+a:
+  br label %a
+a:
+  ret void
+}
+;; ==== p23-quoted-label
+define void @k() {
+  br label %"a"
+a:
+  ret void
+}
+;; ==== p24-value-and-label
+define void @k() {
+  %x = add i32 0, 0
+  br label %x
+x:
+  ret void
+}
+;; ==== p25-entry-number
+define void @k(i32 %0, i32 %1) {
+  br label %2
+2:
+  ret void
+}
+;; ==== p25-entry-branch
+define void @k(i32 %0, i32 %1) {
+  br label %3
+3:
+  br label %2
+}
+;; ==== p25-number-gap
+define void @k(i32 %0) {
+  %3 = add i32 0, 0
+  ret void
+}
+;; ==== p27-global-twice
+@tg = internal addrspace(3) global float 0.0, align 4
+@"tg" = internal addrspace(3) global float 0.0, align 4
+;; ==== p30-initializer-word
+@tg = internal addrspace(3) global float e, align 4
+;; ==== p34-type-plus
+define void @k() {
+  %r = add i+32 0, 0
+  ret void
+}
+;; ==== p34-type-underscore
+define void @k() {
+  %r = add i3_2 0, 0
+  ret void
+}
+;; ==== p35-int-underscore
+define void @k(i32 %a) {
+  %r = add i32 %a, 1_000
+  ret void
+}
+;; ==== p35-float-inf
+define void @k(float %a) {
+  %r = fadd float %a, inf
+  ret void
+}
+;; ==== p35-float-plus
+define void @k(float %a) {
+  %r = fadd float %a, +1.0
+  ret void
+}
+;; ==== p35-align-plus
+define void @k(ptr %p) {
+  %r = load i32, ptr %p, align +4
+  ret void
+}
+;; ==== p36-callee-defined
+define void @k(float %x) {
+  %r = call float @"\01air.rsqrt.f32"(float %x)
+  ret void
+}
+define float @"\01air.rsqrt.f32"(float %x) {
+  ret float %x
+}
+;; ==== p36-callee-declared
+define void @k(float %x) {
+  %r = call float @"\01air.rsqrt.f32"(float %x)
+  ret void
+}
+declare float @"\01air.rsqrt.f32"(float)
+;; ==== p38-dbg-attribute-group
+define void @k() !dbg #1 {
+  ret void
+}
+attributes #1 = { nounwind }
+;; ==== p40-named-metadata-split
+!air.kernel = !{!1}
+!1 = !{}
+!2 = !{}
+!air.kernel = !{!2}
+;; ==== undefined-local
+define void @k(i32 %a) {
+  %r = add i32 %a, %b
+  ret void
+}
+;; ==== undefined-global
+define void @k() {
+  store float 0.0, ptr addrspace(3) @nope, align 4
+  ret void
+}
+;; ==== undefined-attribute-group
+define void @k() #7 {
+  ret void
+}
+;; ==== undefined-metadata
+!n = !{!3}

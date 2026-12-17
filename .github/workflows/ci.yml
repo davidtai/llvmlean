@@ -33,6 +33,7 @@ jobs:
       - run: ruby coverage.rb
       - run: bash test-cli.sh
       - run: ruby test-category.rb
+      - run: bash test-oracle.sh
       - name: Install Lean 4.32.2
         run: |
           pin=$(cat lean/lean-toolchain)

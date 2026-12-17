@@ -4,7 +4,8 @@
 
 const std = @import("std");
 const llvmlean = @import("root.zig");
-const translate = @import("translate.zig");
+const module = llvmlean.module;
+const translate = llvmlean.translate;
 const S = []const u8;
 
 fn eq(a: S, b: S) bool {
@@ -15,19 +16,28 @@ fn read(io: std.Io, a: std.mem.Allocator, path: S) !S {
     return std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(128 * 1024 * 1024));
 }
 
+/// Parses `path`, or prints the failure and exits 1.
+fn parseOrExit(io: std.Io, a: std.mem.Allocator, path: S) !module.Module {
+    var fail: module.Failure = .{};
+    return module.parse(a, try read(io, a, path), &fail) catch |err| {
+        std.debug.print("llvmlean: {s}: {s} at {s}:{d}:{d}\n", .{ @errorName(err), fail.reason, path, fail.line, fail.col });
+        std.process.exit(1);
+    };
+}
+
 /// Translates `fn_name` from `mod`, or prints the failure and exits 1.
-fn translateOrExit(a: std.mem.Allocator, mod: *const llvmlean.Module, path: S, fn_name: S, def_name: S, w: *std.Io.Writer) void {
+fn translateOrExit(a: std.mem.Allocator, mod: *const module.Module, path: S, fn_name: S, def_name: S, w: *std.Io.Writer) void {
     var fail: translate.Failure = .{};
     translate.translate(a, mod, fn_name, def_name, w, &fail) catch |err| {
-        std.debug.print("llvmlean: {s}: {s} in @{s} at {s}:{d} (source {s}:{d}:{d}): {s}\n", .{
-            @errorName(err), fail.reason, fn_name, path, fail.line, fail.loc.file, fail.loc.line, fail.loc.column, fail.text,
+        std.debug.print("llvmlean: {s}: {s} in @{s} at {s}:{d}:{d} (source {s}:{d}:{d})\n", .{
+            @errorName(err), fail.reason, fn_name, path, fail.line, fail.col, fail.loc.file, fail.loc.line, fail.loc.column,
         });
         std.process.exit(1);
     };
 }
 
-/// `--audit [--fn NAME] <ir.ll>...`: passes only if every file parses to its end, defines at
-/// least one function, and every function (or the named one) translates. It is the translator
+/// `--audit [--fn NAME] <ir.ll>...`: passes only if every file parses, defines at least one
+/// function, and every defined function (or the named one) translates. It is the translator
 /// itself, so the audit and the translation cannot disagree.
 fn runAudit(a: std.mem.Allocator, io: std.Io, args: []const S) !void {
     var fn_filter: ?S = null;
@@ -38,11 +48,12 @@ fn runAudit(a: std.mem.Allocator, io: std.Io, args: []const S) !void {
     }
     if (i >= args.len) return error.ExpectedIrPaths;
     for (args[i..]) |path| {
-        const mod = llvmlean.Module.parse(a, try read(io, a, path)) catch |err| {
-            std.debug.print("llvmlean: {s}: {s}\n", .{ @errorName(err), path });
-            std.process.exit(1);
-        };
-        if (mod.functions.len == 0) {
+        const mod = try parseOrExit(io, a, path);
+        var defined: usize = 0;
+        for (mod.functions) |f| {
+            if (f.defined) defined += 1;
+        }
+        if (defined == 0) {
             std.debug.print("llvmlean: NoFunction: {s} defines no function\n", .{path});
             std.process.exit(1);
         }
@@ -50,7 +61,8 @@ fn runAudit(a: std.mem.Allocator, io: std.Io, args: []const S) !void {
         if (fn_filter) |name| {
             translateOrExit(a, &mod, path, name, "audit", &sink.writer);
         } else for (mod.functions) |f| {
-            translateOrExit(a, &mod, path, f.name, "audit", &sink.writer);
+            if (!f.defined) continue;
+            translateOrExit(a, &mod, path, f.name.text[1..], "audit", &sink.writer);
         }
     }
 }
@@ -61,18 +73,18 @@ fn runInventory(io: std.Io, a: std.mem.Allocator, args: []const S) !void {
     var stream = std.Io.File.stdout().writer(io, &buf);
     const out = &stream.interface;
     for (args[2..]) |path| {
-        const ir = try read(io, a, path);
-        const mod = try llvmlean.Module.parse(a, ir);
+        const mod = try parseOrExit(io, a, path);
         try llvmlean.emitInventory(out, path, &mod);
     }
     try out.flush();
 }
 
 /// `--lean <ir.ll> <function> <lean-def-name>`: print the whole function as a Lean `Llvmlean.Func`.
+/// `<function>` is an LLVM name without the `@` (`k`, `"k k"`).
 fn runLean(io: std.Io, a: std.mem.Allocator, args: []const S) !void {
     if (args.len != 5) return error.ExpectedIrFunctionAndDefName;
     const path = args[2];
-    const mod = try llvmlean.Module.parse(a, try read(io, a, path));
+    const mod = try parseOrExit(io, a, path);
     var out = std.Io.Writer.Allocating.init(a);
     translateOrExit(a, &mod, path, args[3], args[4], &out.writer);
     var buf: [65536]u8 = undefined;

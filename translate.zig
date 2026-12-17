@@ -1,19 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Whole-function translator: one LLVM IR function to one Lean `Llvmlean.Func` value.
+//! Whole-function translator: one function of a parsed module to one Lean `Llvmlean.Func` value.
 //!
 //! Each accepted construct prints as one Lean constructor that carries the same operands,
 //! types and flags. The translator has no fallback: an instruction, flag, attribute, metadata
 //! kind, callee or constant outside the accepted subset is an error, so nothing is dropped,
-//! rewritten or approximated. The semantics live in Lean (`lean/Llvmlean/Sem.lean`).
+//! rewritten or approximated. It reads only tokens and the module's symbol tables, never IR
+//! text (`module.zig` owns the text). The semantics live in Lean (`lean/Llvmlean/Sem.lean`).
 
 const std = @import("std");
-const root = @import("root.zig");
+const lex = @import("lex.zig");
+const module = @import("module.zig");
 const Allocator = std.mem.Allocator;
 const S = []const u8;
+const Tok = module.Tok;
+const Cur = module.Cur;
 
 pub const Error = error{
     FunctionNotFound,
-    DuplicateFunction,
     Unsupported,
     FastMathFlag,
     UnknownValue,
@@ -27,10 +30,10 @@ pub const Error = error{
 /// Where and why a translation failed.
 pub const Failure = struct {
     line: u32 = 0,
-    text: S = "",
+    col: u32 = 0,
     reason: S = "",
     /// Source location from the instruction's `!dbg`, if any.
-    loc: root.SourceLoc = .{},
+    loc: module.SourceLoc = .{},
 };
 
 const FAST_MATH_FLAGS = [_]S{ "fast", "contract", "reassoc", "afn", "arcp", "nnan", "ninf", "nsz" };
@@ -39,6 +42,14 @@ const FAST_MATH_FLAGS = [_]S{ "fast", "contract", "reassoc", "afn", "arcp", "nna
 const FN_ATTR_WORDS = [_]S{ "mustprogress", "nounwind", "uwtable", "willreturn", "norecurse", "nosync", "nofree", "convergent" };
 const FN_ATTR_KEYS = [_]S{ "frame-pointer", "stack-protector-buffer-size", "target-cpu", "target-features", "min-legal-vector-width" };
 
+/// A primitive callee's declaration may also carry these: facts about the declared function
+/// that LLVM uses for optimization. The primitive's meaning comes from its name and type only.
+const DECL_ATTR_WORDS = [_]S{ "nocallback", "nocreateundeforpoison", "speculatable" };
+
+/// Where an attribute group is used: on the translated function or a call site, or on the
+/// declaration of a primitive callee.
+const AttrUse = enum { function, declaration };
+
 /// Metadata kinds that do not change the value of any instruction in the accepted subset:
 /// `dbg` (locations), `tbaa` (every memory cell already has one exact LLVM type, and a load of
 /// another type fails), `llvm.loop` (loop hints; a non-terminating run fails on fuel).
@@ -46,14 +57,15 @@ const MD_KINDS = [_]S{ "!dbg", "!tbaa", "!llvm.loop" };
 
 const LINKAGE = [_]S{ "internal", "private", "linkonce_odr", "weak_odr", "dso_local", "hidden", "protected", "external" };
 
-/// The only callees: exact names, with their Lean primitive and signature.
+/// The only callees, by their unescaped names, with their Lean primitive and signature. A call
+/// becomes the primitive only if the module declares the name (no definition) with this type.
 const Callee = struct { name: S, prim: S, ret: S, args: []const S };
 const CALLEES = [_]Callee{
-    .{ .name = "@\"\\01air.simd_sum.f32\"", .prim = "(.simdSum .f32)", .ret = ".f32", .args = &.{".f32"} },
-    .{ .name = "@\"\\01air.simd_broadcast.f32\"", .prim = "(.simdBroadcast .f32)", .ret = ".f32", .args = &.{ ".f32", "(.int 16)" } },
-    .{ .name = "@\"\\01air.rsqrt.f32\"", .prim = "(.rsqrt .f32)", .ret = ".f32", .args = &.{".f32"} },
-    .{ .name = "@\"\\01air.wg.barrier\"", .prim = ".wgBarrier", .ret = "void", .args = &.{"(.int 32)"} },
-    .{ .name = "@llvm.fmuladd.f32", .prim = "(.fmuladd .f32)", .ret = ".f32", .args = &.{ ".f32", ".f32", ".f32" } },
+    .{ .name = "\x01air.simd_sum.f32", .prim = "(.simdSum .f32)", .ret = ".f32", .args = &.{".f32"} },
+    .{ .name = "\x01air.simd_broadcast.f32", .prim = "(.simdBroadcast .f32)", .ret = ".f32", .args = &.{ ".f32", "(.int 16)" } },
+    .{ .name = "\x01air.rsqrt.f32", .prim = "(.rsqrt .f32)", .ret = ".f32", .args = &.{".f32"} },
+    .{ .name = "\x01air.wg.barrier", .prim = ".wgBarrier", .ret = "void", .args = &.{"(.int 32)"} },
+    .{ .name = "llvm.fmuladd.f32", .prim = "(.fmuladd .f32)", .ret = ".f32", .args = &.{ ".f32", ".f32", ".f32" } },
 };
 
 fn eq(a: S, b: S) bool {
@@ -65,78 +77,10 @@ fn inList(w: S, list: []const S) bool {
     return false;
 }
 
-fn isDelim(c: u8) bool {
-    return switch (c) {
-        ' ', '\t', ',', '(', ')', '[', ']', '<', '>', '{', '}', '=', '*', '"' => true,
-        else => false,
-    };
+fn isWord(t: ?Tok, w: S) bool {
+    const x = t orelse return false;
+    return x.is(.word, w);
 }
-
-const Lex = struct {
-    s: S,
-    i: usize = 0,
-
-    fn skipWs(self: *Lex) void {
-        while (self.i < self.s.len and (self.s[self.i] == ' ' or self.s[self.i] == '\t')) self.i += 1;
-    }
-
-    fn atEnd(self: *Lex) bool {
-        self.skipWs();
-        return self.i >= self.s.len;
-    }
-
-    fn eat(self: *Lex, c: u8) bool {
-        self.skipWs();
-        if (self.i < self.s.len and self.s[self.i] == c) {
-            self.i += 1;
-            return true;
-        }
-        return false;
-    }
-
-    fn expect(self: *Lex, c: u8) Error!void {
-        if (!self.eat(c)) return error.Malformed;
-    }
-
-    /// One token: a quoted `%"..."`/`@"..."` name, or a run of non-delimiter bytes.
-    fn word(self: *Lex) Error!S {
-        self.skipWs();
-        const start = self.i;
-        if (self.i + 1 < self.s.len and (self.s[self.i] == '%' or self.s[self.i] == '@') and self.s[self.i + 1] == '"') {
-            const close = std.mem.indexOfScalarPos(u8, self.s, self.i + 2, '"') orelse return error.Malformed;
-            self.i = close + 1;
-            return self.s[start..self.i];
-        }
-        while (self.i < self.s.len and !isDelim(self.s[self.i])) self.i += 1;
-        if (self.i == start) return error.Malformed;
-        return self.s[start..self.i];
-    }
-
-    fn peekWord(self: *Lex) ?S {
-        const save = self.i;
-        defer self.i = save;
-        return self.word() catch null;
-    }
-
-    fn eatWord(self: *Lex, w: S) bool {
-        const save = self.i;
-        const got = self.word() catch {
-            self.i = save;
-            return false;
-        };
-        if (eq(got, w)) return true;
-        self.i = save;
-        return false;
-    }
-
-    fn expectWord(self: *Lex, w: S) Error!void {
-        if (!self.eatWord(w)) return error.Malformed;
-    }
-
-    fn number(self: *Lex) Error!u64 {
-        return std.fmt.parseInt(u64, try self.word(), 10) catch error.Malformed;
-    }
-};
 
 const Kind = enum { int, bf16, f32, ptr, vec, arr, void_ };
 
@@ -144,26 +88,37 @@ const Ty = struct {
     kind: Kind,
     /// Integer width or pointer address space.
     width: u32 = 0,
-    /// Vector element kind and width.
-    elem: Kind = .void_,
-    elem_width: u32 = 0,
     lean: S,
+    /// For a vector, the element type's Lean text.
+    elem: S = "",
 };
 
-const GlobalRef = struct { name: S, lean: S };
+const GlobalRef = struct { index: u32, lean: S };
+
+/// A register used as an operand of type `ty`.
+const Use = struct { reg: u32, ty: S, at: Tok };
 
 pub const Translator = struct {
     a: Allocator,
-    mod: *const root.Module,
-    func: *const root.Function,
+    mod: *const module.Module,
+    func: *const module.Function,
     fail: *Failure,
-    regs: std.StringHashMapUnmanaged(u32) = .empty,
-    reg_names: std.ArrayList(S) = .empty,
-    labels: std.StringHashMapUnmanaged(u32) = .empty,
+    /// Referenced globals, in first-use order: module global index and Lean text.
     globals: std.ArrayList(GlobalRef) = .empty,
+    /// The type of each register at its definition (a parameter or an instruction result).
+    def_tys: std.AutoHashMapUnmanaged(u32, S) = .empty,
+    /// Every register operand with the type its use states; checked against `def_tys` after the
+    /// whole function, so forward references (phi) are checked too.
+    uses: std.ArrayList(Use) = .empty,
 
-    fn reject(self: *Translator, err: Error, reason: S) Error {
-        if (self.fail.reason.len == 0) self.fail.reason = reason;
+    fn reject(self: *Translator, err: Error, at: ?Tok, reason: S) Error {
+        if (self.fail.reason.len == 0) {
+            self.fail.reason = reason;
+            if (at) |t| {
+                self.fail.line = t.line;
+                self.fail.col = t.col;
+            }
+        }
         return err;
     }
 
@@ -171,543 +126,609 @@ pub const Translator = struct {
         return std.fmt.allocPrint(self.a, fmt, args);
     }
 
-    fn parseTy(self: *Translator, lx: *Lex) Error!Ty {
-        if (lx.eat('<')) {
-            const n = try lx.number();
-            try lx.expectWord("x");
-            const e = try self.parseTy(lx);
-            try lx.expect('>');
-            if (e.kind != .int and e.kind != .bf16 and e.kind != .f32) return self.reject(error.Unsupported, "vector of non-scalar type");
-            return .{ .kind = .vec, .elem = e.kind, .elem_width = e.width, .width = @intCast(n), .lean = try self.print("(.vec {d} {s})", .{ n, e.lean }) };
+    fn next(self: *Translator, c: *Cur) Error!Tok {
+        return c.next() catch self.reject(error.Malformed, if (c.toks.len > 0) c.toks[c.toks.len - 1] else null, "unexpected end of instruction");
+    }
+
+    fn expectPunct(self: *Translator, c: *Cur, ch: u8) Error!void {
+        if (!c.eatPunct(ch)) return self.reject(error.Malformed, c.peek(), "unexpected token");
+    }
+
+    fn expectWord(self: *Translator, c: *Cur, w: S) Error!void {
+        if (!c.eatWord(w)) return self.reject(error.Malformed, c.peek(), "unexpected token");
+    }
+
+    fn uint(self: *Translator, c: *Cur) Error!u64 {
+        const t = c.peek();
+        return c.uint() catch self.reject(error.Malformed, t, "expected an integer");
+    }
+
+    fn parseTy(self: *Translator, c: *Cur) Error!Ty {
+        if (c.eatPunct('<')) {
+            const n = try self.uint(c);
+            try self.expectWord(c, "x");
+            const e = try self.parseTy(c);
+            try self.expectPunct(c, '>');
+            if (e.kind != .int and e.kind != .bf16 and e.kind != .f32) return self.reject(error.Unsupported, c.peek(), "vector of non-scalar type");
+            return .{ .kind = .vec, .width = @intCast(n), .lean = try self.print("(.vec {d} {s})", .{ n, e.lean }), .elem = e.lean };
         }
-        if (lx.eat('[')) {
-            const n = try lx.number();
-            try lx.expectWord("x");
-            const e = try self.parseTy(lx);
-            try lx.expect(']');
-            if (e.kind == .void_) return error.Malformed;
+        if (c.eatPunct('[')) {
+            const n = try self.uint(c);
+            try self.expectWord(c, "x");
+            const e = try self.parseTy(c);
+            try self.expectPunct(c, ']');
+            if (e.kind == .void_) return self.reject(error.Malformed, c.peek(), "array of void");
             return .{ .kind = .arr, .lean = try self.print("(.arr {d} {s})", .{ n, e.lean }) };
         }
-        const w = try lx.word();
-        if (eq(w, "bfloat")) return .{ .kind = .bf16, .lean = ".bf16" };
-        if (eq(w, "float")) return .{ .kind = .f32, .lean = ".f32" };
-        if (eq(w, "void")) return .{ .kind = .void_, .lean = "void" };
-        if (eq(w, "ptr")) {
+        const t = try self.next(c);
+        if (t.kind != .word) return self.reject(error.Malformed, t, "expected a type");
+        if (eq(t.text, "bfloat")) return .{ .kind = .bf16, .lean = ".bf16" };
+        if (eq(t.text, "float")) return .{ .kind = .f32, .lean = ".f32" };
+        if (eq(t.text, "void")) return .{ .kind = .void_, .lean = "void" };
+        if (eq(t.text, "ptr")) {
             var space: u32 = 0;
-            if (lx.eatWord("addrspace")) {
-                try lx.expect('(');
-                space = @intCast(try lx.number());
-                try lx.expect(')');
+            if (c.eatWord("addrspace")) {
+                try self.expectPunct(c, '(');
+                space = @intCast(try self.uint(c));
+                try self.expectPunct(c, ')');
             }
-            if (space > 3) return self.reject(error.Unsupported, "address space other than 0-3");
+            if (space > 3) return self.reject(error.Unsupported, t, "address space other than 0-3");
             return .{ .kind = .ptr, .width = space, .lean = try self.print("(.ptr {d})", .{space}) };
         }
-        if (w.len > 1 and w[0] == 'i') {
-            const bits = std.fmt.parseInt(u32, w[1..], 10) catch return self.reject(error.Unsupported, "unknown type");
-            if (bits == 0 or bits > 64) return self.reject(error.Unsupported, "integer wider than 64 bits");
+        // `iN`: digits only after the `i`.
+        if (t.text.len > 1 and t.text[0] == 'i') {
+            for (t.text[1..]) |ch| if (!std.ascii.isDigit(ch)) return self.reject(error.Unsupported, t, "unknown type");
+            const bits = std.fmt.parseInt(u32, t.text[1..], 10) catch return self.reject(error.Unsupported, t, "unknown type");
+            if (bits == 0 or bits > 64) return self.reject(error.Unsupported, t, "integer wider than 64 bits");
             return .{ .kind = .int, .width = bits, .lean = try self.print("(.int {d})", .{bits}) };
         }
-        return self.reject(error.Unsupported, "unknown type");
+        return self.reject(error.Unsupported, t, "unknown type");
     }
 
-    fn parseValue(self: *Translator, lx: *Lex, ty: Ty) Error!S {
-        const w = try lx.word();
-        if (w[0] == '%') {
-            const idx = self.regs.get(w) orelse return self.reject(error.UnknownValue, "undefined value");
-            return self.print("(.reg {d})", .{idx});
-        }
-        if (w[0] == '@') return self.print("(.glob {d})", .{try self.globalIndex(w)});
-        if (eq(w, "zeroinitializer")) return self.print("(.zero {s})", .{ty.lean});
-        if (eq(w, "poison")) return self.print("(.poison {s})", .{ty.lean});
-        switch (ty.kind) {
-            .int => {
-                if (ty.width == 1 and eq(w, "true")) return "(.int 1 1)";
-                if (ty.width == 1 and eq(w, "false")) return "(.int 1 0)";
-                const v = std.fmt.parseInt(i128, w, 10) catch return self.reject(error.BadLiteral, "bad integer constant");
-                const modulus = @as(i128, 1) << @intCast(ty.width);
-                if (v >= modulus or v < -@divExact(modulus, 2)) return self.reject(error.BadLiteral, "integer constant out of range");
-                const u: i128 = if (v < 0) v + modulus else v;
-                return self.print("(.int {d} {d})", .{ ty.width, u });
+    /// What a local name in the body denotes. The front end owns name resolution: `module.parse`
+    /// fails on any local name that its function does not define, so the lookup cannot miss.
+    fn local(self: *Translator, t: Tok) Error!module.Local {
+        return (self.func.local(self.a, t) catch |e| if (e == error.OutOfMemory) return error.OutOfMemory else unreachable) orelse unreachable;
+    }
+
+    /// The function or global a `@name` denotes; `module.parse` fails on an undefined one.
+    fn symbol(self: *Translator, t: Tok) Error!module.Symbol {
+        return (self.mod.symbol(self.a, t) catch |e| if (e == error.OutOfMemory) return error.OutOfMemory else unreachable) orelse unreachable;
+    }
+
+    /// The register a local value denotes; a label fails.
+    fn register(self: *Translator, t: Tok) Error!u32 {
+        return switch (try self.local(t)) {
+            .param => |i| i,
+            .value => |r| r,
+            .block => self.reject(error.UnknownValue, t, "a label used as a value"),
+        };
+    }
+
+    fn parseValue(self: *Translator, c: *Cur, ty: Ty) Error!S {
+        const t = try self.next(c);
+        switch (t.kind) {
+            .local => {
+                const r = try self.register(t);
+                try self.uses.append(self.a, .{ .reg = r, .ty = ty.lean, .at = t });
+                return self.print("(.reg {d})", .{r});
             },
-            .f32 => return self.print("(.flt .f32 {d})", .{try self.f32Bits(w)}),
-            .bf16 => return self.print("(.flt .bf16 {d})", .{try self.bf16Bits(w)}),
-            else => return self.reject(error.Unsupported, "constant of this type"),
+            .global => return self.print("(.glob {d})", .{try self.globalIndex(t)}),
+            .word => {
+                if (eq(t.text, "zeroinitializer")) return self.print("(.zero {s})", .{ty.lean});
+                if (eq(t.text, "poison")) return self.print("(.poison {s})", .{ty.lean});
+                if (ty.kind == .int and ty.width == 1 and eq(t.text, "true")) return "(.int 1 1)";
+                if (ty.kind == .int and ty.width == 1 and eq(t.text, "false")) return "(.int 1 0)";
+                return self.reject(error.BadLiteral, t, "bad constant");
+            },
+            .int => {
+                if (ty.kind != .int) return self.reject(error.BadLiteral, t, "integer constant for a non-integer type");
+                const v = std.fmt.parseInt(i128, t.text, 10) catch return self.reject(error.BadLiteral, t, "bad integer constant");
+                const modulus = @as(i128, 1) << @intCast(ty.width);
+                if (v >= modulus or v < -@divExact(modulus, 2)) return self.reject(error.BadLiteral, t, "integer constant out of range");
+                return self.print("(.int {d} {d})", .{ ty.width, if (v < 0) v + modulus else v });
+            },
+            .float => switch (ty.kind) {
+                .f32 => return self.print("(.flt .f32 {d})", .{try self.f32Bits(t)}),
+                .bf16 => return self.print("(.flt .bf16 {d})", .{try self.bf16Bits(t)}),
+                else => return self.reject(error.BadLiteral, t, "float constant for a non-float type"),
+            },
+            else => return self.reject(error.BadLiteral, t, "bad operand"),
         }
     }
 
-    fn f32Bits(self: *Translator, w: S) Error!u32 {
+    fn f32Bits(self: *Translator, t: Tok) Error!u32 {
+        const w = t.text;
         const d: f64 = if (std.mem.startsWith(u8, w, "0x")) blk: {
-            if (w.len != 18) return self.reject(error.BadLiteral, "float hex constant must be 16 hex digits");
-            const raw = std.fmt.parseInt(u64, w[2..], 16) catch return self.reject(error.BadLiteral, "bad float hex constant");
+            if (w.len != 18) return self.reject(error.BadLiteral, t, "float hex constant must be 16 hex digits");
+            const raw = std.fmt.parseInt(u64, w[2..], 16) catch return self.reject(error.BadLiteral, t, "bad float hex constant");
             break :blk @bitCast(raw);
-        } else std.fmt.parseFloat(f64, w) catch return self.reject(error.BadLiteral, "bad float constant");
-        if (std.math.isNan(d)) return self.reject(error.BadLiteral, "NaN constant");
+        } else std.fmt.parseFloat(f64, w) catch return self.reject(error.BadLiteral, t, "bad float constant");
+        if (std.math.isNan(d)) return self.reject(error.BadLiteral, t, "NaN constant");
         const f: f32 = @floatCast(d);
-        if (@as(f64, f) != d) return self.reject(error.BadLiteral, "float constant not exact in binary32");
+        if (@as(f64, f) != d) return self.reject(error.BadLiteral, t, "float constant not exact in binary32");
         return @bitCast(f);
     }
 
-    fn bf16Bits(self: *Translator, w: S) Error!u16 {
-        if (!std.mem.startsWith(u8, w, "0xR") or w.len != 7) return self.reject(error.BadLiteral, "bfloat constant must be 0xRhhhh");
-        return std.fmt.parseInt(u16, w[3..], 16) catch return self.reject(error.BadLiteral, "bad bfloat constant");
+    fn bf16Bits(self: *Translator, t: Tok) Error!u16 {
+        if (!std.mem.startsWith(u8, t.text, "0xR") or t.text.len != 7) return self.reject(error.BadLiteral, t, "bfloat constant must be 0xRhhhh");
+        return std.fmt.parseInt(u16, t.text[3..], 16) catch return self.reject(error.BadLiteral, t, "bad bfloat constant");
     }
 
-    fn globalIndex(self: *Translator, name: S) Error!usize {
-        for (self.globals.items, 0..) |g, i| if (eq(g.name, name)) return i;
-        const lean = try self.translateGlobal(name);
-        try self.globals.append(self.a, .{ .name = name, .lean = lean });
+    fn globalIndex(self: *Translator, t: Tok) Error!usize {
+        const gi = switch (try self.symbol(t)) {
+            .global => |i| i,
+            .function => return self.reject(error.Unsupported, t, "function used as a value"),
+        };
+        for (self.globals.items, 0..) |g, i| if (g.index == gi) return i;
+        try self.globals.append(self.a, .{ .index = gi, .lean = try self.translateGlobal(&self.mod.globals[gi]) });
         return self.globals.items.len - 1;
     }
 
-    /// A referenced global must be a threadgroup (`addrspace(3)`) variable. Its initializer is not
-    /// modelled: threadgroup memory starts uninitialized, so a read before a write fails in Lean.
-    fn translateGlobal(self: *Translator, name: S) Error!S {
-        var it = std.mem.splitScalar(u8, self.mod.ir, '\n');
-        while (it.next()) |raw| {
-            const line = std.mem.trim(u8, raw, " \t\r");
-            if (!std.mem.startsWith(u8, line, name) or !std.mem.startsWith(u8, line[name.len..], " = ")) continue;
-            var lx: Lex = .{ .s = line[name.len + 3 ..] };
-            while (lx.peekWord()) |w| {
-                if (!inList(w, &LINKAGE) and !eq(w, "unnamed_addr") and !eq(w, "local_unnamed_addr")) break;
-                _ = try lx.word();
-            }
-            if (!lx.eatWord("addrspace")) return self.reject(error.Unsupported, "global outside threadgroup memory");
-            try lx.expect('(');
-            if (try lx.number() != 3) return self.reject(error.Unsupported, "global outside threadgroup memory");
-            try lx.expect(')');
-            if (!lx.eatWord("global")) return self.reject(error.Unsupported, "constant global");
-            const ty = try self.parseTy(&lx);
-            const comma = std.mem.lastIndexOf(u8, lx.s, ", align ") orelse return self.reject(error.Unsupported, "global without align");
-            // Metal does not initialize threadgroup memory; accept only initializers that say nothing.
-            const init = std.mem.trim(u8, lx.s[lx.i..comma], " \t");
-            if (!inList(init, &.{ "", "zeroinitializer", "undef", "poison" }) and !isZeroLiteral(init))
-                return self.reject(error.Unsupported, "threadgroup global with an initializer");
-            var tail: Lex = .{ .s = lx.s[comma + ", align ".len ..] };
-            const al = try tail.number();
-            if (!tail.atEnd()) return self.reject(error.Unsupported, "global attribute after align");
-            return self.print("{{ name := {f}, ty := {s}, space := 3, align := {d} }}", .{ leanStr(name), ty.lean, al });
-        }
-        return self.reject(error.UnknownValue, "undefined global");
+    /// A referenced global must be a threadgroup (`addrspace(3)`) variable without an
+    /// initializing value: threadgroup memory starts uninitialized, so a read before a write fails
+    /// in Lean. The module parsed the global's grammar; this checks the subset: internal-style
+    /// linkage, `addrspace(3)`, `global`, a zero-like initializer, `align N` and nothing else.
+    fn translateGlobal(self: *Translator, g: *const module.GlobalVar) Error!S {
+        for (g.prefix) |t| if (!(inList(t.text, &LINKAGE) or eq(t.text, "unnamed_addr") or eq(t.text, "local_unnamed_addr"))) return self.reject(error.Unsupported, t, "global linkage");
+        if (g.space != 3) return self.reject(error.Unsupported, g.name, "global outside threadgroup memory");
+        if (g.constant) return self.reject(error.Unsupported, g.name, "constant global");
+        var c: Cur = .{ .toks = g.ty };
+        const ty = try self.parseTy(&c);
+        if (!c.atEnd()) return self.reject(error.Unsupported, c.peek(), "global type");
+        if (g.init.len != 1) return self.reject(error.Unsupported, g.name, "threadgroup global with an initializer");
+        const init = g.init[0];
+        const zero = switch (init.kind) {
+            .word => inList(init.text, &.{ "zeroinitializer", "undef", "poison" }),
+            .int => eq(init.text, "0"),
+            .float => blk: {
+                if (ty.kind == .f32) break :blk (self.f32Bits(init) catch break :blk false) == 0;
+                if (ty.kind == .bf16) break :blk (self.bf16Bits(init) catch break :blk false) == 0;
+                break :blk false;
+            },
+            else => false,
+        };
+        if (!zero) return self.reject(error.Unsupported, init, "threadgroup global with an initializer");
+        if (g.extra.len != 0) return self.reject(error.Unsupported, g.extra[0], "global attribute");
+        const al = g.alignment orelse return self.reject(error.Unsupported, g.name, "global without align");
+        return self.print("{{ name := {f}, ty := {s}, space := 3, align := {d} }}", .{ leanStr(try self.displayName('@', g.name)), ty.lean, al });
     }
 
-    fn label(self: *Translator, lx: *Lex) Error!u32 {
-        try lx.expectWord("label");
-        const w = try lx.word();
-        return self.labels.get(w) orelse return self.reject(error.UnknownLabel, "unknown label");
+    /// `label %name` (branch operands) to a block id. The entry block has no predecessors
+    /// (an LLVM verifier rule), so a branch to it fails.
+    fn label(self: *Translator, c: *Cur) Error!u32 {
+        try self.expectWord(c, "label");
+        const at = c.peek();
+        const b = try self.labelName(c);
+        if (b == 0) return self.reject(error.Malformed, at, "branch to the entry block");
+        return b;
     }
 
-    fn rejectFastMath(self: *Translator, lx: *Lex) Error!void {
-        if (lx.peekWord()) |w| if (inList(w, &FAST_MATH_FLAGS)) return self.reject(error.FastMathFlag, w);
+    /// `%name` that must denote a block, to its block id.
+    fn labelName(self: *Translator, c: *Cur) Error!u32 {
+        const t = try self.next(c);
+        if (t.kind != .local) return self.reject(error.Malformed, t, "expected a label");
+        return switch (try self.local(t)) {
+            .block => |b| b,
+            else => self.reject(error.UnknownLabel, t, "a value used as a label"),
+        };
     }
 
-    /// Splits `body, !kind !N, ...` and checks every metadata kind against MD_KINDS.
-    fn stripMetadata(self: *Translator, rhs: S) Error!S {
-        const cut = std.mem.indexOf(u8, rhs, ", !") orelse return rhs;
-        var it = std.mem.splitSequence(u8, rhs[cut + 2 ..], ", ");
-        while (it.next()) |att| {
-            const sp = std.mem.indexOfScalar(u8, att, ' ') orelse return error.Malformed;
-            if (!inList(att[0..sp], &MD_KINDS)) return self.reject(error.Unsupported, "metadata kind");
-        }
-        return rhs[0..cut];
+    fn rejectFastMath(self: *Translator, c: *Cur) Error!void {
+        if (c.peek()) |t| if (t.kind == .word and inList(t.text, &FAST_MATH_FLAGS)) return self.reject(error.FastMathFlag, t, t.text);
     }
 
-    fn checkAttrGroup(self: *Translator, ref: S) Error!void {
-        const text = self.mod.attr_groups.get(ref) orelse return self.reject(error.Malformed, "missing attribute group");
-        var i: usize = 0;
-        while (i < text.len) {
-            const c = text[i];
-            if (c == ' ' or c == '{' or c == '}') {
-                i += 1;
-                continue;
-            }
-            if (c == '"') {
-                const close = std.mem.indexOfScalarPos(u8, text, i + 1, '"') orelse return error.Malformed;
-                const key = text[i + 1 .. close];
-                i = close + 1;
-                var value: S = "";
-                if (i < text.len and text[i] == '=') {
-                    const vclose = std.mem.indexOfScalarPos(u8, text, i + 2, '"') orelse return error.Malformed;
-                    value = text[i + 2 .. vclose];
-                    i = vclose + 1;
-                }
-                const ok = inList(key, &FN_ATTR_KEYS) or (eq(key, "no-trapping-math") and eq(value, "true"));
-                if (!ok) return self.reject(error.Unsupported, "function attribute");
-                continue;
-            }
-            const end = std.mem.indexOfAnyPos(u8, text, i, " }") orelse text.len;
-            if (!inList(text[i..end], &FN_ATTR_WORDS)) return self.reject(error.Unsupported, "function attribute");
-            i = end;
+    fn checkAttachments(self: *Translator, attach: []const module.Attach) Error!void {
+        for (attach) |at| if (!inList(at.kind, &MD_KINDS)) return self.reject(error.Unsupported, at.node, "metadata kind");
+    }
+
+    /// Checks attribute group `#N` (all of its lines, merged) against the allowlists. `module.parse`
+    /// fails on a reference to an undefined group, so the lookup cannot miss.
+    fn checkAttrGroup(self: *Translator, t: Tok, use: AttrUse) Error!void {
+        const attrs = self.mod.attr_groups.get(std.fmt.parseInt(u32, t.text[1..], 10) catch unreachable) orelse unreachable;
+        for (attrs) |at| {
+            const ok = if (at.is_string)
+                inList(at.key, &FN_ATTR_KEYS) or (eq(at.key, "no-trapping-math") and at.value != null and eq(at.value.?, "true"))
+            else if (at.args.len == 0)
+                inList(at.key, &FN_ATTR_WORDS) or (use == .declaration and inList(at.key, &DECL_ATTR_WORDS))
+            else
+                use == .declaration and eq(at.key, "memory") and at.args.len == 1 and at.args[0].is(.word, "none");
+            if (!ok) return self.reject(error.Unsupported, t, if (use == .declaration) "callee declaration attribute" else "function attribute");
         }
     }
 
-    fn lhsReg(self: *Translator, lhs: S) Error!S {
-        if (lhs.len == 0) return "none";
-        return self.print("some {d}", .{self.regs.get(lhs).?});
-    }
-
-    fn intFlags(self: *Translator, lx: *Lex, allowed: []const S) Error!S {
+    fn intFlags(self: *Translator, c: *Cur, allowed: []const S) Error!S {
         var out: std.ArrayList(u8) = .empty;
-        while (lx.peekWord()) |w| {
-            if (!inList(w, &.{ "nuw", "nsw", "exact", "disjoint", "nneg", "samesign" })) break;
-            if (!inList(w, allowed)) return self.reject(error.Unsupported, "integer flag");
-            _ = try lx.word();
+        while (c.peek()) |t| {
+            if (t.kind != .word or !inList(t.text, &.{ "nuw", "nsw", "exact", "disjoint", "nneg", "samesign" })) break;
+            if (!inList(t.text, allowed)) return self.reject(error.Unsupported, t, "integer flag");
+            c.i += 1;
             if (out.items.len > 0) try out.appendSlice(self.a, ", ");
-            try out.appendSlice(self.a, try self.print("{s} := true", .{w}));
+            try out.appendSlice(self.a, try self.print("{s} := true", .{t.text}));
         }
         if (out.items.len == 0) return "{}";
         return self.print("{{ {s} }}", .{out.items});
     }
 
-    fn scalarInt(self: *Translator, ty: Ty) Error!void {
-        if (ty.kind != .int) return self.reject(error.Unsupported, "integer operation on non-integer type");
+    fn scalarInt(self: *Translator, c: *Cur, ty: Ty) Error!void {
+        if (ty.kind != .int) return self.reject(error.Unsupported, c.peek(), "integer operation on non-integer type");
     }
 
-    fn scalarFloat(self: *Translator, ty: Ty) Error!void {
-        if (ty.kind != .bf16 and ty.kind != .f32) return self.reject(error.Unsupported, "float operation on non-float type");
+    fn scalarFloat(self: *Translator, c: *Cur, ty: Ty) Error!void {
+        if (ty.kind != .bf16 and ty.kind != .f32) return self.reject(error.Unsupported, c.peek(), "float operation on non-float type");
     }
 
-    fn twoOperands(self: *Translator, lx: *Lex, ty: Ty) Error![2]S {
-        const x = try self.parseValue(lx, ty);
-        try lx.expect(',');
-        return .{ x, try self.parseValue(lx, ty) };
+    fn twoOperands(self: *Translator, c: *Cur, ty: Ty) Error![2]S {
+        const x = try self.parseValue(c, ty);
+        try self.expectPunct(c, ',');
+        return .{ x, try self.parseValue(c, ty) };
     }
 
     /// Translates one non-terminator instruction to `(dest, Inst)` Lean text.
-    fn translateInst(self: *Translator, lhs: S, rhs_full: S) Error!S {
-        const rhs = try self.stripMetadata(rhs_full);
-        var lx: Lex = .{ .s = rhs };
-        const dest = try self.lhsReg(lhs);
-        var op = try lx.word();
-        if (eq(op, "tail")) op = try lx.word();
+    fn translateInst(self: *Translator, inst: module.Inst) Error!S {
+        try self.checkAttachments(inst.attach);
+        var c: Cur = .{ .toks = inst.toks };
+        const dest = if (inst.result) |r| try self.print("some {d}", .{try self.register(r)}) else "none";
+        const op_tok = try self.next(&c);
+        var op = op_tok.text;
+        // `tail` is allowed only before `call`.
+        if (eq(op, "tail")) {
+            if (!c.isWord("call")) return self.reject(error.Malformed, op_tok, "tail before an instruction other than call");
+            op = (try self.next(&c)).text;
+        }
+        // The result type; empty for an instruction without a value.
+        var res_ty: S = "";
         const body: S = if (inList(op, &.{ "add", "sub", "mul", "shl", "lshr", "ashr", "and", "or", "xor", "udiv", "urem", "sdiv", "srem" })) blk: {
             const allowed: []const S = if (inList(op, &.{ "add", "sub", "mul", "shl" }))
                 &.{ "nuw", "nsw" }
             else if (inList(op, &.{ "udiv", "sdiv", "lshr", "ashr" }))
                 &.{"exact"}
             else if (eq(op, "or")) &.{"disjoint"} else &.{};
-            const fl = try self.intFlags(&lx, allowed);
-            const ty = try self.parseTy(&lx);
-            try self.scalarInt(ty);
-            const xy = try self.twoOperands(&lx, ty);
+            const fl = try self.intFlags(&c, allowed);
+            const ty = try self.parseTy(&c);
+            try self.scalarInt(&c, ty);
+            const xy = try self.twoOperands(&c, ty);
+            res_ty = ty.lean;
             break :blk try self.print(".ibin .{s} {s} {d} {s} {s}", .{ op, fl, ty.width, xy[0], xy[1] });
         } else if (eq(op, "icmp")) blk: {
-            const fl = try self.intFlags(&lx, &.{"samesign"});
-            const pred = try lx.word();
-            if (!inList(pred, &.{ "eq", "ne", "ugt", "uge", "ult", "ule", "sgt", "sge", "slt", "sle" })) return self.reject(error.Malformed, "icmp predicate");
-            const ty = try self.parseTy(&lx);
-            try self.scalarInt(ty);
-            const xy = try self.twoOperands(&lx, ty);
-            break :blk try self.print(".icmp .{s} {s} {s} {s} {s}", .{ pred, fl, ty.lean, xy[0], xy[1] });
+            const fl = try self.intFlags(&c, &.{"samesign"});
+            const pred = try self.next(&c);
+            if (pred.kind != .word or !inList(pred.text, &.{ "eq", "ne", "ugt", "uge", "ult", "ule", "sgt", "sge", "slt", "sle" })) return self.reject(error.Malformed, pred, "icmp predicate");
+            const ty = try self.parseTy(&c);
+            try self.scalarInt(&c, ty);
+            const xy = try self.twoOperands(&c, ty);
+            res_ty = "(.int 1)";
+            break :blk try self.print(".icmp .{s} {s} {s} {s} {s}", .{ pred.text, fl, ty.lean, xy[0], xy[1] });
         } else if (inList(op, &.{ "fadd", "fsub", "fmul", "fdiv" })) blk: {
-            try self.rejectFastMath(&lx);
-            const ty = try self.parseTy(&lx);
-            try self.scalarFloat(ty);
-            const xy = try self.twoOperands(&lx, ty);
+            try self.rejectFastMath(&c);
+            const ty = try self.parseTy(&c);
+            try self.scalarFloat(&c, ty);
+            const xy = try self.twoOperands(&c, ty);
+            res_ty = ty.lean;
             break :blk try self.print(".fbin .{s} {s} {s} {s}", .{ op, ty.lean, xy[0], xy[1] });
         } else if (eq(op, "fneg")) blk: {
-            try self.rejectFastMath(&lx);
-            const ty = try self.parseTy(&lx);
-            try self.scalarFloat(ty);
-            break :blk try self.print(".fneg {s} {s}", .{ ty.lean, try self.parseValue(&lx, ty) });
+            try self.rejectFastMath(&c);
+            const ty = try self.parseTy(&c);
+            try self.scalarFloat(&c, ty);
+            res_ty = ty.lean;
+            break :blk try self.print(".fneg {s} {s}", .{ ty.lean, try self.parseValue(&c, ty) });
         } else if (inList(op, &.{ "zext", "sext", "trunc", "fpext", "fptrunc", "uitofp", "sitofp", "ptrtoint" })) blk: {
-            try self.rejectFastMath(&lx);
+            try self.rejectFastMath(&c);
             const allowed: []const S = if (eq(op, "zext") or eq(op, "uitofp")) &.{"nneg"} else if (eq(op, "trunc")) &.{ "nuw", "nsw" } else &.{};
-            const fl = try self.intFlags(&lx, allowed);
-            const src = try self.parseTy(&lx);
-            const v = try self.parseValue(&lx, src);
-            try lx.expectWord("to");
-            const dst = try self.parseTy(&lx);
-            if (src.kind == .vec or dst.kind == .vec) return self.reject(error.Unsupported, "vector cast");
+            const fl = try self.intFlags(&c, allowed);
+            const src = try self.parseTy(&c);
+            const v = try self.parseValue(&c, src);
+            try self.expectWord(&c, "to");
+            const dst = try self.parseTy(&c);
+            if (src.kind == .vec or dst.kind == .vec) return self.reject(error.Unsupported, op_tok, "vector cast");
+            res_ty = dst.lean;
             break :blk try self.print(".cast .{s} {s} {s} {s} {s}", .{ op, fl, src.lean, dst.lean, v });
         } else if (eq(op, "select")) blk: {
-            try self.rejectFastMath(&lx);
-            const cty = try self.parseTy(&lx);
-            if (cty.kind != .int or cty.width != 1) return self.reject(error.Unsupported, "select on a non-i1 condition");
-            const c = try self.parseValue(&lx, cty);
-            try lx.expect(',');
-            const ty = try self.parseTy(&lx);
-            const x = try self.parseValue(&lx, ty);
-            try lx.expect(',');
-            const ty2 = try self.parseTy(&lx);
-            if (!eq(ty.lean, ty2.lean)) return error.Malformed;
-            break :blk try self.print(".select {s} {s} {s} {s}", .{ ty.lean, c, x, try self.parseValue(&lx, ty) });
+            try self.rejectFastMath(&c);
+            const cty = try self.parseTy(&c);
+            if (cty.kind != .int or cty.width != 1) return self.reject(error.Unsupported, op_tok, "select on a non-i1 condition");
+            const cond = try self.parseValue(&c, cty);
+            try self.expectPunct(&c, ',');
+            const ty = try self.parseTy(&c);
+            const x = try self.parseValue(&c, ty);
+            try self.expectPunct(&c, ',');
+            const ty2 = try self.parseTy(&c);
+            if (!eq(ty.lean, ty2.lean)) return self.reject(error.Malformed, op_tok, "select arms of different types");
+            res_ty = ty.lean;
+            break :blk try self.print(".select {s} {s} {s} {s}", .{ ty.lean, cond, x, try self.parseValue(&c, ty) });
         } else if (eq(op, "phi")) blk: {
-            try self.rejectFastMath(&lx);
-            const ty = try self.parseTy(&lx);
+            try self.rejectFastMath(&c);
+            const ty = try self.parseTy(&c);
             var inc: std.ArrayList(u8) = .empty;
             while (true) {
-                try lx.expect('[');
-                const v = try self.parseValue(&lx, ty);
-                try lx.expect(',');
-                const lbl = try lx.word();
-                const b = self.labels.get(lbl) orelse return self.reject(error.UnknownLabel, "unknown label");
-                try lx.expect(']');
+                try self.expectPunct(&c, '[');
+                const v = try self.parseValue(&c, ty);
+                try self.expectPunct(&c, ',');
+                const b = try self.labelName(&c);
+                try self.expectPunct(&c, ']');
                 if (inc.items.len > 0) try inc.appendSlice(self.a, ", ");
                 try inc.appendSlice(self.a, try self.print("({s}, {d})", .{ v, b }));
-                if (!lx.eat(',')) break;
+                if (!c.eatPunct(',')) break;
             }
+            res_ty = ty.lean;
             break :blk try self.print(".phi {s} [{s}]", .{ ty.lean, inc.items });
         } else if (eq(op, "load")) blk: {
-            if (lx.peekWord()) |w| if (eq(w, "volatile") or eq(w, "atomic")) return self.reject(error.Unsupported, "volatile or atomic load");
-            const ty = try self.parseTy(&lx);
-            try lx.expect(',');
-            const pty = try self.parseTy(&lx);
-            if (pty.kind != .ptr) return error.Malformed;
-            const p = try self.parseValue(&lx, pty);
-            try lx.expect(',');
-            try lx.expectWord("align");
-            break :blk try self.print(".load {s} {s} {d}", .{ ty.lean, p, try lx.number() });
+            if (c.isWord("volatile") or c.isWord("atomic")) return self.reject(error.Unsupported, op_tok, "volatile or atomic load");
+            const ty = try self.parseTy(&c);
+            try self.expectPunct(&c, ',');
+            const pty = try self.parseTy(&c);
+            if (pty.kind != .ptr) return self.reject(error.Malformed, op_tok, "load through a non-pointer");
+            const p = try self.parseValue(&c, pty);
+            try self.expectPunct(&c, ',');
+            try self.expectWord(&c, "align");
+            res_ty = ty.lean;
+            break :blk try self.print(".load {s} {s} {d}", .{ ty.lean, p, try self.uint(&c) });
         } else if (eq(op, "store")) blk: {
-            if (lx.peekWord()) |w| if (eq(w, "volatile") or eq(w, "atomic")) return self.reject(error.Unsupported, "volatile or atomic store");
-            const ty = try self.parseTy(&lx);
-            if (ty.kind == .ptr) return self.reject(error.Unsupported, "store of a pointer");
-            const v = try self.parseValue(&lx, ty);
-            try lx.expect(',');
-            const pty = try self.parseTy(&lx);
-            if (pty.kind != .ptr) return error.Malformed;
-            const p = try self.parseValue(&lx, pty);
-            try lx.expect(',');
-            try lx.expectWord("align");
-            break :blk try self.print(".store {s} {s} {s} {d}", .{ ty.lean, v, p, try lx.number() });
+            if (c.isWord("volatile") or c.isWord("atomic")) return self.reject(error.Unsupported, op_tok, "volatile or atomic store");
+            const ty = try self.parseTy(&c);
+            if (ty.kind == .ptr) return self.reject(error.Unsupported, op_tok, "store of a pointer");
+            const v = try self.parseValue(&c, ty);
+            try self.expectPunct(&c, ',');
+            const pty = try self.parseTy(&c);
+            if (pty.kind != .ptr) return self.reject(error.Malformed, op_tok, "store through a non-pointer");
+            const p = try self.parseValue(&c, pty);
+            try self.expectPunct(&c, ',');
+            try self.expectWord(&c, "align");
+            break :blk try self.print(".store {s} {s} {s} {d}", .{ ty.lean, v, p, try self.uint(&c) });
         } else if (eq(op, "getelementptr")) blk: {
             var inbounds = false;
             var nuw = false;
-            while (lx.peekWord()) |w| {
-                if (eq(w, "inbounds")) inbounds = true else if (eq(w, "nuw")) nuw = true else if (eq(w, "nusw") or eq(w, "inrange")) return self.reject(error.Unsupported, "getelementptr flag") else break;
-                _ = try lx.word();
+            while (c.peek()) |t| {
+                if (t.is(.word, "inbounds")) inbounds = true else if (t.is(.word, "nuw")) nuw = true else if (t.is(.word, "nusw") or t.is(.word, "inrange")) return self.reject(error.Unsupported, t, "getelementptr flag") else break;
+                c.i += 1;
             }
-            const src = try self.parseTy(&lx);
-            try lx.expect(',');
-            const pty = try self.parseTy(&lx);
-            if (pty.kind != .ptr) return self.reject(error.Unsupported, "vector getelementptr");
-            const base = try self.parseValue(&lx, pty);
+            const src = try self.parseTy(&c);
+            try self.expectPunct(&c, ',');
+            const pty = try self.parseTy(&c);
+            if (pty.kind != .ptr) return self.reject(error.Unsupported, op_tok, "vector getelementptr");
+            const base = try self.parseValue(&c, pty);
             var idx: std.ArrayList(u8) = .empty;
-            while (lx.eat(',')) {
-                const ity = try self.parseTy(&lx);
-                try self.scalarInt(ity);
-                const v = try self.parseValue(&lx, ity);
+            while (c.eatPunct(',')) {
+                const ity = try self.parseTy(&c);
+                try self.scalarInt(&c, ity);
+                const v = try self.parseValue(&c, ity);
                 if (idx.items.len > 0) try idx.appendSlice(self.a, ", ");
                 try idx.appendSlice(self.a, try self.print("({s}, {s})", .{ ity.lean, v }));
             }
+            res_ty = pty.lean;
             break :blk try self.print(".gep {s} {s} {s} {s} [{s}]", .{ leanBool(inbounds), leanBool(nuw), src.lean, base, idx.items });
         } else if (eq(op, "extractelement")) blk: {
-            const vty = try self.parseTy(&lx);
-            if (vty.kind != .vec) return error.Malformed;
-            const v = try self.parseValue(&lx, vty);
-            try lx.expect(',');
-            const ity = try self.parseTy(&lx);
-            try self.scalarInt(ity);
-            break :blk try self.print(".extract {s} {s} {s}", .{ vty.lean, v, try self.parseValue(&lx, ity) });
+            const vty = try self.parseTy(&c);
+            if (vty.kind != .vec) return self.reject(error.Malformed, op_tok, "extractelement from a non-vector");
+            const v = try self.parseValue(&c, vty);
+            try self.expectPunct(&c, ',');
+            const ity = try self.parseTy(&c);
+            try self.scalarInt(&c, ity);
+            res_ty = vty.elem;
+            break :blk try self.print(".extract {s} {s} {s}", .{ vty.lean, v, try self.parseValue(&c, ity) });
         } else if (eq(op, "insertelement")) blk: {
-            const vty = try self.parseTy(&lx);
-            if (vty.kind != .vec) return error.Malformed;
-            const v = try self.parseValue(&lx, vty);
-            try lx.expect(',');
-            const ety = try self.parseTy(&lx);
-            const x = try self.parseValue(&lx, ety);
-            try lx.expect(',');
-            const ity = try self.parseTy(&lx);
-            try self.scalarInt(ity);
-            break :blk try self.print(".insert {s} {s} {s} {s}", .{ vty.lean, v, x, try self.parseValue(&lx, ity) });
+            const vty = try self.parseTy(&c);
+            if (vty.kind != .vec) return self.reject(error.Malformed, op_tok, "insertelement into a non-vector");
+            const v = try self.parseValue(&c, vty);
+            try self.expectPunct(&c, ',');
+            const ety = try self.parseTy(&c);
+            if (!eq(ety.lean, vty.elem)) return self.reject(error.Malformed, op_tok, "inserted element of another type");
+            const x = try self.parseValue(&c, ety);
+            try self.expectPunct(&c, ',');
+            const ity = try self.parseTy(&c);
+            try self.scalarInt(&c, ity);
+            res_ty = vty.lean;
+            break :blk try self.print(".insert {s} {s} {s} {s}", .{ vty.lean, v, x, try self.parseValue(&c, ity) });
         } else if (eq(op, "call")) blk: {
-            break :blk try self.translateCall(&lx);
-        } else return self.reject(error.Unsupported, "instruction");
-        if (!lx.atEnd()) return self.reject(error.Unsupported, "trailing operands");
+            break :blk try self.translateCall(&c, &res_ty);
+        } else return self.reject(error.Unsupported, op_tok, "instruction");
+        if (!c.atEnd()) return self.reject(error.Unsupported, c.peek(), "trailing operands");
+        if (inst.result) |r| {
+            if (res_ty.len == 0 or eq(res_ty, "void")) return self.reject(error.Malformed, r, "a result name on an instruction without a value");
+            try self.def_tys.put(self.a, try self.register(r), res_ty);
+        }
         return self.print("({s}, {s})", .{ dest, body });
     }
 
-    fn translateCall(self: *Translator, lx: *Lex) Error!S {
-        try self.rejectFastMath(lx);
-        while (lx.eatWord("noundef")) {}
-        const ret = try self.parseTy(lx);
-        const name = try lx.word();
-        const callee = for (CALLEES) |c| {
-            if (eq(c.name, name)) break c;
-        } else return self.reject(error.UnknownCallee, name);
-        if (!eq(ret.lean, callee.ret)) return self.reject(error.Malformed, "callee return type");
-        try lx.expect('(');
+    /// The type text of a declaration's parameter (its type, without attributes or name).
+    fn declParamTy(self: *Translator, p: module.Param) Error!S {
+        var c: Cur = .{ .toks = p.ty };
+        const ty = try self.parseTy(&c);
+        while (c.peek()) |t| {
+            if (t.kind != .word or !inList(t.text, &.{ "noundef", "zeroext", "signext", "nocapture", "readnone", "readonly" })) return self.reject(error.Unsupported, t, "declaration parameter attribute");
+            c.i += 1;
+        }
+        return ty.lean;
+    }
+
+    /// A call is a primitive only for a direct `@name` that the module declares, not defines,
+    /// with the primitive's exact type, the default calling convention and no varargs.
+    fn translateCall(self: *Translator, c: *Cur, res_ty: *S) Error!S {
+        try self.rejectFastMath(c);
+        while (c.eatWord("noundef")) {}
+        const ret = try self.parseTy(c);
+        const name = try self.next(c);
+        if (name.kind != .global) return self.reject(error.UnknownCallee, name, "indirect call");
+        const decl = switch (try self.symbol(name)) {
+            .function => |i| &self.mod.functions[i],
+            .global => return self.reject(error.UnknownCallee, name, "call through a global variable"),
+        };
+        const callee = for (CALLEES) |k| {
+            if (eq(k.name, decl.ident.bytes) and !decl.ident.numbered) break k;
+        } else return self.reject(error.UnknownCallee, name, name.text);
+        if (decl.defined) return self.reject(error.UnknownCallee, name, "callee is defined in the module, not a primitive");
+        if (decl.varargs or decl.prefix.len != 0) return self.reject(error.UnknownCallee, name, "callee declaration is not a plain declaration");
+        // The declaration must have the primitive's type.
+        var rc: Cur = .{ .toks = decl.ret };
+        while (rc.eatWord("noundef")) {}
+        const dret = try self.parseTy(&rc);
+        if (!rc.atEnd() or !eq(dret.lean, callee.ret) or decl.params.len != callee.args.len) return self.reject(error.Malformed, name, "callee declaration type");
+        for (decl.params, callee.args) |p, want| if (!eq(try self.declParamTy(p), want)) return self.reject(error.Malformed, name, "callee declaration type");
+        for (decl.post) |t| if (t.kind == .attr) try self.checkAttrGroup(t, .declaration) else if (!t.is(.word, "local_unnamed_addr") and !t.is(.word, "unnamed_addr")) return self.reject(error.Unsupported, t, "callee declaration attribute");
+        if (!eq(ret.lean, callee.ret)) return self.reject(error.Malformed, name, "callee return type");
+        try self.expectPunct(c, '(');
         var args: std.ArrayList(u8) = .empty;
         var n: usize = 0;
-        if (!lx.eat(')')) {
+        if (!c.eatPunct(')')) {
             while (true) : (n += 1) {
-                const ty = try self.parseTy(lx);
-                if (n >= callee.args.len or !eq(ty.lean, callee.args[n])) return self.reject(error.Malformed, "callee argument type");
-                while (lx.peekWord()) |w| {
-                    if (!eq(w, "noundef") and !eq(w, "zeroext") and !eq(w, "signext")) break;
-                    _ = try lx.word();
+                const ty = try self.parseTy(c);
+                if (n >= callee.args.len or !eq(ty.lean, callee.args[n])) return self.reject(error.Malformed, name, "callee argument type");
+                while (c.peek()) |t| {
+                    if (!t.is(.word, "noundef") and !t.is(.word, "zeroext") and !t.is(.word, "signext")) break;
+                    c.i += 1;
                 }
                 if (args.items.len > 0) try args.appendSlice(self.a, ", ");
-                try args.appendSlice(self.a, try self.parseValue(lx, ty));
-                if (lx.eat(')')) {
+                try args.appendSlice(self.a, try self.parseValue(c, ty));
+                if (c.eatPunct(')')) {
                     n += 1;
                     break;
                 }
-                try lx.expect(',');
+                try self.expectPunct(c, ',');
             }
         }
-        if (n != callee.args.len) return self.reject(error.Malformed, "callee argument count");
-        if (!lx.atEnd()) {
-            const grp = try lx.word();
-            if (grp[0] != '#') return self.reject(error.Unsupported, "call attribute");
-            try self.checkAttrGroup(grp);
+        if (n != callee.args.len) return self.reject(error.Malformed, name, "callee argument count");
+        if (c.peek()) |grp| {
+            if (grp.kind != .attr) return self.reject(error.Unsupported, grp, "call attribute");
+            c.i += 1;
+            try self.checkAttrGroup(grp, .function);
         }
+        res_ty.* = callee.ret;
         return self.print(".call {s} [{s}]", .{ callee.prim, args.items });
     }
 
-    fn translateTerm(self: *Translator, rhs_full: S) Error!S {
-        const rhs = try self.stripMetadata(rhs_full);
-        var lx: Lex = .{ .s = rhs };
-        const op = try lx.word();
-        const out: S = if (eq(op, "br")) blk: {
-            if (lx.peekWord()) |w| if (eq(w, "label")) break :blk try self.print(".br {d}", .{try self.label(&lx)});
-            const cty = try self.parseTy(&lx);
-            if (cty.kind != .int or cty.width != 1) return error.Malformed;
-            const c = try self.parseValue(&lx, cty);
-            try lx.expect(',');
-            const t = try self.label(&lx);
-            try lx.expect(',');
-            break :blk try self.print(".condbr {s} {d} {d}", .{ c, t, try self.label(&lx) });
-        } else if (eq(op, "ret")) blk: {
-            try lx.expectWord("void");
+    fn translateTerm(self: *Translator, inst: module.Inst) Error!S {
+        try self.checkAttachments(inst.attach);
+        if (inst.result) |r| return self.reject(error.Unsupported, r, "terminator with a result");
+        var c: Cur = .{ .toks = inst.toks };
+        const op = try self.next(&c);
+        const out: S = if (op.is(.word, "br")) blk: {
+            if (c.isWord("label")) break :blk try self.print(".br {d}", .{try self.label(&c)});
+            const cty = try self.parseTy(&c);
+            if (cty.kind != .int or cty.width != 1) return self.reject(error.Malformed, op, "branch on a non-i1 value");
+            const cond = try self.parseValue(&c, cty);
+            try self.expectPunct(&c, ',');
+            const t = try self.label(&c);
+            try self.expectPunct(&c, ',');
+            break :blk try self.print(".condbr {s} {d} {d}", .{ cond, t, try self.label(&c) });
+        } else if (op.is(.word, "ret")) blk: {
+            try self.expectWord(&c, "void");
             break :blk ".retVoid";
-        } else if (eq(op, "unreachable")) ".unreachable" else return self.reject(error.Unsupported, "terminator");
-        if (!lx.atEnd()) return self.reject(error.Unsupported, "trailing operands");
+        } else if (op.is(.word, "unreachable")) ".unreachable" else return self.reject(error.Unsupported, op, "terminator");
+        if (!c.atEnd()) return self.reject(error.Unsupported, c.peek(), "trailing operands");
         return out;
     }
 
     fn translateParams(self: *Translator, out: *std.ArrayList(u8)) Error!void {
-        const header = self.func.header;
-        const at = std.mem.indexOf(u8, header, self.func.name) orelse return error.Malformed;
-        var lx: Lex = .{ .s = header[0..at] };
-        try lx.expectWord("define");
-        while (lx.peekWord()) |w| {
-            if (!inList(w, &LINKAGE)) break;
-            _ = try lx.word();
-        }
-        const ret = try self.parseTy(&lx);
-        if (ret.kind != .void_) return self.reject(error.Unsupported, "kernel with a return value");
-
-        const open = std.mem.indexOfScalarPos(u8, header, at + self.func.name.len, '(') orelse return error.Malformed;
-        lx = .{ .s = header, .i = open + 1 };
-        var unnamed: u32 = 0;
-        var more = !lx.eat(')');
-        while (more) {
-            const ty = try self.parseTy(&lx);
+        const f = self.func;
+        for (f.prefix) |t| if (!inList(t.text, &LINKAGE)) return self.reject(error.Unsupported, t, "linkage or visibility");
+        var rc: Cur = .{ .toks = f.ret };
+        const ret = try self.parseTy(&rc);
+        if (ret.kind != .void_ or !rc.atEnd()) return self.reject(error.Unsupported, f.name, "kernel with a return value");
+        if (f.varargs) return self.reject(error.Unsupported, f.name, "varargs kernel");
+        for (f.params, 0..) |p, i| {
+            var c: Cur = .{ .toks = p.ty };
+            const ty = try self.parseTy(&c);
+            if (ty.kind == .void_) return self.reject(error.Malformed, p.ty[0], "void parameter");
+            try self.def_tys.put(self.a, @intCast(i), ty.lean);
             var attrs: std.ArrayList(u8) = .empty;
-            while (true) {
-                const w = lx.peekWord() orelse return error.Malformed;
-                if (w[0] == '%') break;
-                _ = try lx.word();
-                if (eq(w, "align")) {
-                    try attrs.appendSlice(self.a, try self.print(", align := some {d}", .{try lx.number()}));
-                } else if (eq(w, "dereferenceable")) {
-                    try lx.expect('(');
-                    try attrs.appendSlice(self.a, try self.print(", deref := some {d}", .{try lx.number()}));
-                    try lx.expect(')');
-                } else if (eq(w, "captures")) {
-                    try lx.expect('(');
-                    try lx.expectWord("none");
-                    try lx.expect(')');
+            while (c.peek()) |t| {
+                c.i += 1;
+                if (t.is(.word, "align")) {
+                    try attrs.appendSlice(self.a, try self.print(", align := some {d}", .{try self.uint(&c)}));
+                } else if (t.is(.word, "dereferenceable")) {
+                    try self.expectPunct(&c, '(');
+                    try attrs.appendSlice(self.a, try self.print(", deref := some {d}", .{try self.uint(&c)}));
+                    try self.expectPunct(&c, ')');
+                } else if (t.is(.word, "captures")) {
+                    try self.expectPunct(&c, '(');
+                    try self.expectWord(&c, "none");
+                    try self.expectPunct(&c, ')');
                     try attrs.appendSlice(self.a, ", nocapture := true");
-                } else if (eq(w, "readonly")) {
+                } else if (t.is(.word, "readonly")) {
                     try attrs.appendSlice(self.a, ", readonly := true");
-                } else if (!eq(w, "noundef")) return self.reject(error.Unsupported, "parameter attribute");
+                } else if (!t.is(.word, "noundef")) return self.reject(error.Unsupported, t, "parameter attribute");
             }
-            const name = try lx.word();
-            if (std.fmt.parseInt(u32, name[1..], 10)) |_| {
-                unnamed += 1;
-            } else |_| {}
-            try self.addReg(name);
             if (out.items.len > 0) try out.appendSlice(self.a, ",\n    ");
             try out.appendSlice(self.a, try self.print("{{ ty := {s}{s} }}", .{ ty.lean, attrs.items }));
-            more = !lx.eat(')');
-            if (more) try lx.expect(',');
         }
-        while (!lx.atEnd()) {
-            if (lx.eat('{')) break;
-            const w = try lx.word();
-            if (eq(w, "local_unnamed_addr") or eq(w, "unnamed_addr")) continue;
-            if (w[0] == '#') {
-                try self.checkAttrGroup(w);
-                continue;
-            }
-            if (eq(w, "!dbg")) {
-                _ = try lx.word();
-                continue;
-            }
-            return self.reject(error.Unsupported, "function attribute");
+        for (f.post) |t| {
+            if (t.kind == .attr) {
+                try self.checkAttrGroup(t, .function);
+            } else if (!t.is(.word, "local_unnamed_addr") and !t.is(.word, "unnamed_addr")) return self.reject(error.Unsupported, t, "function attribute");
         }
-        if (!lx.atEnd()) return error.Malformed;
-
-        // An unlabelled entry block takes the next unnamed number after the parameters.
-        const has_entry_label = for (self.func.blocks) |b| {
-            if (b.id == 0) break true;
-        } else false;
-        if (!has_entry_label) try self.labels.put(self.a, try self.print("%{d}", .{unnamed}), 0);
+        try self.checkAttachments(f.attach);
     }
 
-    fn addReg(self: *Translator, name: S) Error!void {
-        if (self.regs.contains(name)) return self.reject(error.Malformed, "value defined twice");
-        try self.regs.put(self.a, name, @intCast(self.reg_names.items.len));
-        try self.reg_names.append(self.a, name);
+    fn isTerminator(inst: module.Inst) bool {
+        return inst.toks.len > 0 and inList(inst.toks[0].text, &.{ "br", "ret", "unreachable", "switch", "indirectbr", "invoke", "resume", "callbr" });
     }
 
-    fn isTerminator(opcode: S) bool {
-        return inList(opcode, &.{ "br", "ret", "unreachable", "switch", "indirectbr", "invoke", "resume", "callbr" });
+    /// The one spelling of a name in messages and `regNames`: `%5`, `%x`, or `%"..."` with
+    /// LLVM escapes, so `%x` and `%"x"` print alike.
+    fn displayName(self: *Translator, sigil: u8, t: Tok) Error!S {
+        const n = lex.name(self.a, t) catch return self.reject(error.Malformed, t, "bad name");
+        var plain = n.numbered;
+        if (!plain and n.bytes.len > 0 and !std.ascii.isDigit(n.bytes[0])) {
+            plain = true;
+            for (n.bytes) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '$' or ch == '.' or ch == '_')) {
+                plain = false;
+            };
+        }
+        if (plain) return self.print("{c}{s}", .{ sigil, n.bytes });
+        var out: std.ArrayList(u8) = .empty;
+        try out.append(self.a, sigil);
+        try out.append(self.a, '"');
+        for (n.bytes) |ch| {
+            if (ch == '"' or ch == '\\' or ch < 0x20 or ch >= 0x7f) try out.appendSlice(self.a, try self.print("\\{X:0>2}", .{ch})) else try out.append(self.a, ch);
+        }
+        try out.append(self.a, '"');
+        return out.items;
     }
 
     pub fn run(self: *Translator, w: *std.Io.Writer, def_name: S) Error!void {
+        const f = self.func;
         var params: std.ArrayList(u8) = .empty;
-        for (self.func.blocks) |b| try self.labels.put(self.a, try self.print("%{s}", .{b.label}), b.id);
         try self.translateParams(&params);
-        for (self.func.insts) |inst| if (inst.lhs.len > 0) try self.addReg(inst.lhs);
 
+        var names: std.ArrayList(u8) = .empty;
+        for (f.params) |p| {
+            if (names.items.len > 0) try names.appendSlice(self.a, ", ");
+            try names.appendSlice(self.a, try self.print("{f}", .{leanStr(try self.displayName('%', p.name.?))}));
+        }
         var blocks: std.ArrayList(u8) = .empty;
-        var block: u32 = 0;
-        var insts: std.ArrayList(u8) = .empty;
-        var closed = false;
-        for (self.func.insts) |inst| {
-            self.fail.line = lineOf(self.mod.ir, inst.start);
-            self.fail.text = inst.raw;
-            self.fail.loc = inst.loc;
-            if (inst.block != block) {
-                if (!closed) return self.reject(error.Malformed, "block without terminator");
-                // Branch targets are block ids; the Lean array index must be the same number.
-                if (inst.block != block + 1) return self.reject(error.Malformed, "block ids are not consecutive");
-                block = inst.block;
-                closed = false;
-            }
-            if (closed) return self.reject(error.Malformed, "instruction after terminator");
-            if (isTerminator(inst.opcode)) {
-                if (inst.lhs.len > 0) return self.reject(error.Unsupported, "terminator with a result");
-                const term = try self.translateTerm(inst.rhs);
-                if (blocks.items.len > 0) try blocks.appendSlice(self.a, ",\n    ");
-                try blocks.appendSlice(self.a, try self.print("{{ label := {f}, insts := #[{s}], term := {s} }}", .{ leanStr(self.blockLabel(block)), insts.items, term }));
-                insts = .empty;
-                closed = true;
-            } else {
-                if (insts.items.len > 0) try insts.appendSlice(self.a, ",\n        ");
-                try insts.appendSlice(self.a, try self.translateInst(inst.lhs, inst.rhs));
+        for (f.blocks) |b| {
+            var insts: std.ArrayList(u8) = .empty;
+            const lbl = if (b.label) |l| try self.displayName('%', l) else try self.print("%{d}", .{f.entry_number.?});
+            for (b.insts, 0..) |inst, ii| {
+                self.fail.loc = inst.loc;
+                if (inst.result) |r| {
+                    if (names.items.len > 0) try names.appendSlice(self.a, ", ");
+                    try names.appendSlice(self.a, try self.print("{f}", .{leanStr(try self.displayName('%', r))}));
+                }
+                if (ii + 1 == b.insts.len) {
+                    if (!isTerminator(inst)) return self.reject(error.Malformed, inst.first, "block without terminator");
+                    const term = try self.translateTerm(inst);
+                    if (blocks.items.len > 0) try blocks.appendSlice(self.a, ",\n    ");
+                    try blocks.appendSlice(self.a, try self.print("{{ label := {f}, insts := #[{s}], term := {s} }}", .{ leanStr(lbl), insts.items, term }));
+                } else {
+                    if (isTerminator(inst)) return self.reject(error.Malformed, inst.first, "terminator before the end of a block");
+                    if (insts.items.len > 0) try insts.appendSlice(self.a, ",\n        ");
+                    try insts.appendSlice(self.a, try self.translateInst(inst));
+                }
             }
         }
-        if (!closed) return self.reject(error.Malformed, "block without terminator");
-        var lit = self.labels.valueIterator();
-        while (lit.next()) |id| if (id.* > block) return self.reject(error.Malformed, "label of an empty block");
-        self.fail.* = .{};
+        self.fail.loc = .{};
+        // Every register operand has the type of its definition (an LLVM verifier rule).
+        for (self.uses.items) |u| {
+            if (!eq(self.def_tys.get(u.reg).?, u.ty)) return self.reject(error.Malformed, u.at, "operand type differs from its definition");
+        }
+        const layout = try self.translateLayout();
 
         var globals: std.ArrayList(u8) = .empty;
         for (self.globals.items) |g| {
             if (globals.items.len > 0) try globals.appendSlice(self.a, ",\n    ");
             try globals.appendSlice(self.a, g.lean);
         }
-        var names: std.ArrayList(u8) = .empty;
-        for (self.reg_names.items) |n| {
-            if (names.items.len > 0) try names.appendSlice(self.a, ", ");
-            try names.appendSlice(self.a, try self.print("{f}", .{leanStr(n)}));
-        }
-        self.fail.* = .{};
-        const layout = try self.translateLayout();
-        self.fail.* = .{};
         w.print(
             \\def {s} : Llvmlean.Func where
             \\  name := {f}
@@ -719,23 +740,13 @@ pub const Translator = struct {
             \\  blocks := #[
             \\    {s}]
             \\
-        , .{ def_name, leanStr(self.func.name), layout, params.items, globals.items, names.items, blocks.items }) catch return error.OutOfMemory;
+        , .{ def_name, leanStr(f.ident.bytes), layout, params.items, globals.items, names.items, blocks.items }) catch return error.OutOfMemory;
     }
 
-    /// The module's single `target datalayout`, as LLVM's default tables overridden by its spec.
-    /// A missing or repeated layout, big-endian, and any spec this model does not know fail.
+    /// The module's `target datalayout` (the front end allows one), as LLVM's default tables
+    /// overridden by its spec. A missing layout, big-endian, and any unknown spec fail.
     fn translateLayout(self: *Translator) Error!S {
-        var spec: ?S = null;
-        var it = std.mem.splitScalar(u8, self.mod.ir, '\n');
-        while (it.next()) |raw| {
-            const line = std.mem.trim(u8, raw, " \t\r");
-            const prefix = "target datalayout = \"";
-            if (!std.mem.startsWith(u8, line, prefix)) continue;
-            if (spec != null) return self.reject(error.Malformed, "two target datalayout lines");
-            if (line.len < prefix.len + 1 or line[line.len - 1] != '"') return self.reject(error.Malformed, "target datalayout");
-            spec = line[prefix.len .. line.len - 1];
-        }
-        const s = spec orelse return self.reject(error.Unsupported, "no target datalayout");
+        const s = self.mod.datalayout orelse return self.reject(error.Unsupported, self.func.name, "no target datalayout");
         var ints: Table = .{ .a = self.a };
         var floats: Table = .{ .a = self.a };
         var vecs: Table = .{ .a = self.a };
@@ -746,15 +757,15 @@ pub const Translator = struct {
         try ptrs.append(self.a, .{ 0, 8, 8 });
         var toks = std.mem.splitScalar(u8, s, '-');
         while (toks.next()) |tok| {
-            if (tok.len == 0) return self.reject(error.Malformed, "target datalayout");
+            if (tok.len == 0) return self.reject(error.Malformed, self.func.name, "target datalayout");
             var parts = std.mem.splitScalar(u8, tok, ':');
             const head = parts.next().?;
-            if (head.len == 0) return self.reject(error.Malformed, "target datalayout");
+            if (head.len == 0) return self.reject(error.Malformed, self.func.name, "target datalayout");
             // e: little-endian. m, n, S, Fi/Fn, a: mangling, native widths, stack, function and
             // aggregate alignment, which no accepted instruction depends on.
             if (eq(tok, "e") or std.mem.startsWith(u8, tok, "m:") or head[0] == 'n' or head[0] == 'S' or head[0] == 'F' or eq(head, "a")) continue;
             if (head[0] == 'p') {
-                const space = if (head.len == 1) 0 else std.fmt.parseInt(u32, head[1..], 10) catch return self.reject(error.Unsupported, "target datalayout spec");
+                const space = if (head.len == 1) 0 else std.fmt.parseInt(u32, head[1..], 10) catch return self.reject(error.Unsupported, self.func.name, "target datalayout spec");
                 const size = try self.layoutBits(parts.next());
                 const abi = try self.layoutBits(parts.next());
                 var found = false;
@@ -770,9 +781,9 @@ pub const Translator = struct {
                 'i' => &ints,
                 'f' => &floats,
                 'v' => &vecs,
-                else => return self.reject(error.Unsupported, "target datalayout spec"),
+                else => return self.reject(error.Unsupported, self.func.name, "target datalayout spec"),
             };
-            const width = std.fmt.parseInt(u32, head[1..], 10) catch return self.reject(error.Unsupported, "target datalayout spec");
+            const width = std.fmt.parseInt(u32, head[1..], 10) catch return self.reject(error.Unsupported, self.func.name, "target datalayout spec");
             try table.set(width, try self.layoutBits(parts.next()));
         }
         var p_text: std.ArrayList(u8) = .empty;
@@ -787,26 +798,13 @@ pub const Translator = struct {
 
     /// A datalayout size or alignment in bits, as whole bytes.
     fn layoutBits(self: *Translator, field: ?S) Error!u32 {
-        const f = field orelse return self.reject(error.Malformed, "target datalayout");
-        const bits = std.fmt.parseInt(u32, f, 10) catch return self.reject(error.Malformed, "target datalayout");
-        if (bits == 0 or bits % 8 != 0) return self.reject(error.Unsupported, "target datalayout spec");
+        const f = field orelse return self.reject(error.Malformed, self.func.name, "target datalayout");
+        for (f) |ch| if (!std.ascii.isDigit(ch)) return self.reject(error.Malformed, self.func.name, "target datalayout");
+        const bits = std.fmt.parseInt(u32, f, 10) catch return self.reject(error.Malformed, self.func.name, "target datalayout");
+        if (bits == 0 or bits % 8 != 0) return self.reject(error.Unsupported, self.func.name, "target datalayout spec");
         return bits / 8;
     }
-
-    fn blockLabel(self: *Translator, id: u32) S {
-        var it = self.labels.iterator();
-        while (it.next()) |e| if (e.value_ptr.* == id) return e.key_ptr.*;
-        return "";
-    }
 };
-
-/// `0`, `0.000000e+00`, `0x0000000000000000` or `0xR0000`: a zero that the hardware would not write.
-fn isZeroLiteral(w: S) bool {
-    if (w.len == 0) return false;
-    const digits = if (std.mem.startsWith(u8, w, "0xR")) w[3..] else if (std.mem.startsWith(u8, w, "0x")) w[2..] else w;
-    for (digits) |c| if (c != '0' and c != '.' and c != 'e' and c != '+') return false;
-    return true;
-}
 
 /// A datalayout table: bit width to ABI alignment in bytes, in insertion order.
 const Table = struct {
@@ -835,10 +833,6 @@ fn leanBool(b: bool) S {
     return if (b) "true" else "false";
 }
 
-fn lineOf(ir: S, offset: usize) u32 {
-    return @intCast(std.mem.count(u8, ir[0..offset], "\n") + 1);
-}
-
 const LeanStr = struct {
     s: S,
     pub fn format(self: LeanStr, w: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -858,14 +852,22 @@ fn leanStr(s: S) LeanStr {
     return .{ .s = s };
 }
 
-/// Translates the function named exactly `fn_name` (no substring match) to a Lean definition.
-pub fn translate(a: Allocator, mod: *const root.Module, fn_name: S, def_name: S, w: *std.Io.Writer, fail: *Failure) Error!void {
-    var found: ?*const root.Function = null;
-    for (mod.functions) |*f| {
-        if (!eq(f.name, fn_name)) continue;
-        if (found != null) return error.DuplicateFunction;
-        found = f;
-    }
-    var t: Translator = .{ .a = a, .mod = mod, .func = found orelse return error.FunctionNotFound, .fail = fail };
+/// The function named by `fn_name`, parsed as an LLVM global name (`k`, `"k k"`, `12`).
+pub fn findFunction(a: Allocator, mod: *const module.Module, fn_name: S) Error!*const module.Function {
+    var lf: lex.Failure = .{};
+    const text = try std.fmt.allocPrint(a, "@{s}", .{fn_name});
+    const toks = lex.lex(a, text, &lf) catch return error.FunctionNotFound;
+    if (toks.len != 1 or toks[0].kind != .global) return error.FunctionNotFound;
+    const sym = (mod.symbol(a, toks[0]) catch return error.FunctionNotFound) orelse return error.FunctionNotFound;
+    return switch (sym) {
+        .function => |i| if (mod.functions[i].defined) &mod.functions[i] else error.FunctionNotFound,
+        .global => error.FunctionNotFound,
+    };
+}
+
+/// Translates the function named `fn_name` (an LLVM name; no substring match) to a Lean definition.
+pub fn translate(a: Allocator, mod: *const module.Module, fn_name: S, def_name: S, w: *std.Io.Writer, fail: *Failure) Error!void {
+    fail.* = .{};
+    var t: Translator = .{ .a = a, .mod = mod, .func = try findFunction(a, mod, fn_name), .fail = fail };
     try t.run(w, def_name);
 }

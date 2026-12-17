@@ -8,6 +8,7 @@ scripts:
   test: zig test tests.zig && ruby test-category.rb && bash test-cli.sh
   lean-test: bash test-lean.sh
   coverage: ruby coverage.rb
+  oracle: bash test-oracle.sh
   extract: zig run extract.zig --
   dump: bash dump.sh
   mutate: bash mutate.sh
