@@ -63,6 +63,11 @@ if "$x" --lean "$work/fast_rsqrt.ll" "$fn" qs >/dev/null 2>&1; then
     echo "expected air.fast_rsqrt.f32 to be rejected" >&2
     exit 1
 fi
+if "$x" --audit "$work/fast_rsqrt.ll" >"$work/fast_rsqrt.log" 2>&1; then
+    echo "expected --audit to reject air.fast_rsqrt.f32" >&2
+    exit 1
+fi
+grep -Fq "UnknownCallee" "$work/fast_rsqrt.log"
 
 # 4. Inventory.
 "$x" --inventory "$work/kernel.ll" | grep -Fq $'\tfmul\tfmul\t'
