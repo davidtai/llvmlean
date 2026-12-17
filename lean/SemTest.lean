@@ -1,5 +1,5 @@
 /-
-  Tests of the interpreter rules on small hand-built functions.
+  Tests of the interpreter rules on small hand-built functions, under the free model.
 -/
 import Llvmlean
 
@@ -7,11 +7,11 @@ open Llvmlean
 
 namespace SemTest
 
-def isErr {α} : Except String α → Bool
+def isErr {ε α} : Except ε α → Bool
   | .error _ => true
   | .ok _ => false
 
-def okIs (r : Except String Val) (v : Val) : Bool :=
+def okIs (r : Except String (Val FT)) (v : Val FT) : Bool :=
   match r with
   | .ok x => x == v
   | .error _ => false
@@ -27,20 +27,23 @@ def okIs (r : Except String Val) (v : Val) : Bool :=
 #guard okIs (evalIBin .lshr { exact := true } 8 3 1) .poison
 #guard okIs (evalIBin .or { disjoint := true } 8 1 3) .poison
 #guard okIs (evalIBin .or { disjoint := true } 8 1 2) (.int 8 3)
-#guard isErr (evalIBin .udiv {} 8 1 0)
-#guard isErr (evalIBin .sdiv {} 8 0x80 0xFF)
+#guard isErr (evalIBin (F := FT) .udiv {} 8 1 0)
+#guard isErr (evalIBin (F := FT) .sdiv {} 8 0x80 0xFF)
 #guard okIs (evalIBin .srem {} 8 0xF9 2) (.int 8 0xFF)
-#guard evalICmp .slt {} 8 0xFF 0 == .int 1 1
-#guard evalICmp .ult {} 8 0xFF 0 == .int 1 0
-#guard evalICmp .ult { samesign := true } 8 0xFF 0 == .poison
+#guard evalICmp (F := FT) .slt {} 8 0xFF 0 == .int 1 1
+#guard evalICmp (F := FT) .ult {} 8 0xFF 0 == .int 1 0
+#guard evalICmp (F := FT) .ult { samesign := true } 8 0xFF 0 == .poison
+
+def x (i : Nat) : FT := FT.input 0 i
+def add (a b : FT) : FT := .node (.bin .fadd .f32) [a, b]
 
 /-- Parameters: `%0` = out (device f32 buffer), `%1` = tid. -/
 def params : Array Param := #[{ ty := .ptr 1 }, { ty := .int 32 }]
 
-def launch (n : Nat) : Launch where
+def launch (n : Nat) : Launch FT where
   lsize := n
   tgid := 0
-  regions := #[floatRegion 1 0x1000 0 64 .f32]
+  regions := #[floatRegion 1 0x1000 64 .f32 x]
   args := #[.buf 0, .tid]
 
 def tgGlobal : Array Global := #[{ name := "@tg", ty := .arr 32 .f32, space := 3, align := 4 }]
@@ -58,25 +61,28 @@ def perThread : Func where
     (some 5, .fbin .fadd .f32 (.reg 4) (.reg 4)),
     (none, .store .f32 (.reg 5) (.reg 3) 4)] }]
 
-#guard match run perThread (launch 4) with
+#guard match runFree perThread (launch 4) with
   | .ok mem => (readFloats mem 0 .f32).take 5 ==
-      [some (.bin .fadd .f32 (.input 0 0) (.input 0 0)), some (.bin .fadd .f32 (.input 0 1) (.input 0 1)),
-       some (.bin .fadd .f32 (.input 0 2) (.input 0 2)), some (.bin .fadd .f32 (.input 0 3) (.input 0 3)),
-       some (.input 0 4)]
+      [some (add (x 0) (x 0)), some (add (x 1) (x 1)), some (add (x 2) (x 2)), some (add (x 3) (x 3)), some (x 4)]
   | .error _ => false
 
 /-- Every thread writes element 0: a data race. -/
 def race : Func := { perThread with blocks := #[{ label := "%e", term := .retVoid, insts := #[
   (none, .store .f32 (.flt .f32 0) (.reg 0) 4)] }] }
 
-#guard isErr (run race (launch 2))
-#guard !isErr (run race (launch 1))
+#guard isErr (runFree race (launch 2))
+#guard !isErr (runFree race (launch 1))
+
+-- An error names the thread and the instruction.
+#guard match runFree race (launch 2) with
+  | .error e => e.tid == some 1 && e.loc == some { blk := 0, pc := 0 }
+  | .ok _ => false
 
 /-- Reads threadgroup memory before any write. -/
 def uninit : Func := { perThread with globals := tgGlobal, blocks := #[{ label := "%e", term := .retVoid, insts := #[
   (some 2, .load .f32 (.glob 0) 4)] }] }
 
-#guard isErr (run uninit (launch 1))
+#guard isErr (runFree uninit (launch 1))
 
 /-- Only thread 0 reaches the barrier. -/
 def divergentBarrier : Func := { perThread with blocks := #[
@@ -84,11 +90,11 @@ def divergentBarrier : Func := { perThread with blocks := #[
   { label := "%b", insts := #[(none, .call .wgBarrier [.int 32 2])], term := .br 2 },
   { label := "%r", insts := #[], term := .retVoid }] }
 
-#guard isErr (run divergentBarrier (launch 2))
-#guard !isErr (run divergentBarrier (launch 1))
+#guard isErr (runFree divergentBarrier (launch 2))
+#guard !isErr (runFree divergentBarrier (launch 1))
 
 /-- Each thread stores to threadgroup memory, a barrier ends the phase, then thread 0 reads
-    every slot and adds the first two; out[0] holds the sum. Without the barrier it is a race. -/
+    the first two slots and writes their sum to out[0]. Without the barrier it is a race. -/
 def phased (withBarrier : Bool) : Func :=
   let store : Array (Option Nat × Inst) := #[
     (some 2, .cast .zext {} (.int 32) (.int 64) (.reg 1)),
@@ -110,13 +116,13 @@ def phased (withBarrier : Bool) : Func :=
         (none, .store .f32 (.reg 9) (.reg 0) 4)] },
       { label := "%r", insts := #[], term := .retVoid }] }
 
-#guard match run (phased true) (launch 2) with
-  | .ok mem => (readFloats mem 0 .f32).head? == some (some (.bin .fadd .f32 (.ofUInt .f32 32 0) (.ofUInt .f32 32 1)))
+#guard match runFree (phased true) (launch 2) with
+  | .ok mem => (readFloats mem 0 .f32).head? == some (some (add (.node (.ofUInt .f32 32 0) []) (.node (.ofUInt .f32 32 1) [])))
   | .error _ => false
-#guard isErr (run (phased false) (launch 2))
+#guard isErr (runFree (phased false) (launch 2))
 
 /-- `simd_sum` over the active lanes, written to out[63] by thread 32 (lane 0 of simdgroup 1).
-    With 40 threads the second simdgroup has 8 active lanes; lanes 8..31 are `none`.
+    With 40 threads the second simdgroup has 8 active lanes; lanes 8..31 are `inactive`.
     Writing out[0] instead would race with thread 0, which reads it. -/
 def simdSum : Func := { perThread with
   regNames := #["%0", "%1", "%2", "%3", "%4", "%5", "%6", "%7"]
@@ -132,28 +138,40 @@ def simdSum : Func := { perThread with
       (none, .store .f32 (.reg 5) (.reg 7) 4)] },
     { label := "%r", insts := #[], term := .retVoid }] }
 
-#guard match run simdSum (launch 40) with
-  | .ok mem => (readFloats mem 0 .f32)[63]? == some (some (.simdSum .f32
-      ((List.range 32).map fun l => if l < 8 then some (.input 0 (32 + l)) else none)))
+#guard match runFree simdSum (launch 40) with
+  | .ok mem => (readFloats mem 0 .f32)[63]? == some (some (.node (.simdSum .f32)
+      ((List.range 32).map fun l => if l < 8 then x (32 + l) else .node .inactive [])))
+  | .error _ => false
+
+/-- `llvm.fmuladd` is one opaque operation, not a multiply followed by an add. -/
+def fmuladd : Func := { perThread with blocks := #[{ label := "%e", term := .retVoid, insts := #[
+  (some 2, .cast .zext {} (.int 32) (.int 64) (.reg 1)),
+  (some 3, .gep true true .f32 (.reg 0) [(.int 64, .reg 2)]),
+  (some 4, .load .f32 (.reg 3) 4),
+  (some 5, .call (.fmuladd .f32) [.reg 4, .reg 4, .reg 4]),
+  (none, .store .f32 (.reg 5) (.reg 3) 4)] }] }
+
+#guard match runFree fmuladd (launch 1) with
+  | .ok mem => (readFloats mem 0 .f32).head? == some (some (.node (.call (.fmuladd .f32)) [x 0, x 0, x 0]))
   | .error _ => false
 
 -- Poison: a branch on poison and a store of poison fail.
 def branchPoison : Func := { perThread with blocks := #[
   { label := "%e", insts := #[], term := .condbr (.poison (.int 1)) 0 0 }] }
-#guard isErr (run branchPoison (launch 1))
+#guard isErr (runFree branchPoison (launch 1))
 
 def storePoison : Func := { perThread with blocks := #[{ label := "%e", term := .retVoid, insts := #[
   (none, .store .f32 (.poison .f32) (.reg 0) 4)] }] }
-#guard isErr (run storePoison (launch 1))
+#guard isErr (runFree storePoison (launch 1))
 
 -- A misaligned access and a store to a constant buffer fail.
 def misaligned : Func := { perThread with blocks := #[{ label := "%e", term := .retVoid, insts := #[
   (some 2, .gep true true (.int 8) (.reg 0) [(.int 64, .int 64 2)]),
   (some 3, .load .f32 (.reg 2) 4)] }] }
-#guard isErr (run misaligned (launch 1))
+#guard isErr (runFree misaligned (launch 1))
 
 def constStore : Func := { perThread with params := #[{ ty := .ptr 2 }, { ty := .int 32 }], blocks := #[
   { label := "%e", term := .retVoid, insts := #[(none, .store .f32 (.flt .f32 0) (.reg 0) 4)] }] }
-#guard isErr (run constStore { launch 1 with regions := #[floatRegion 2 0x1000 0 4 .f32] })
+#guard isErr (runFree constStore { launch 1 with regions := #[floatRegion 2 0x1000 4 .f32 x] })
 
 end SemTest

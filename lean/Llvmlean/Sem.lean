@@ -1,10 +1,11 @@
 /-
   Interpreter for `Func`: one threadgroup of a kernel.
 
-  Integers are concrete and follow LLVM exactly, including poison-generating flags. Floats are
-  terms over the inputs (`FT`): every float operation and every rounding point (`fpext`,
-  `fptrunc`) is a node, so two kernels give equal terms only if they do the same operations in
-  the same order with the same rounding points. Apple primitives are opaque nodes.
+  Integers are concrete and follow LLVM exactly, including poison-generating flags. Float values
+  live in a `FloatModel`: a carrier `F` and monadic operations. `Free` is the model whose values are
+  terms (`FT`). Every float operation and every rounding point (`fpext`, `fptrunc`) is a node, so
+  two kernels give equal terms only if they do the same operations in the same order with the same
+  rounding points. Apple primitives are opaque operations of the model.
 
   The interpreter fails rather than guess. A run that returns a memory is a run in which LLVM has
   no undefined behaviour along the path taken: no poison stored, branched on or used as an
@@ -15,29 +16,93 @@ import Llvmlean.Ir
 
 namespace Llvmlean
 
-/-- A float value as a term over the kernel inputs. -/
-inductive FT where
+/-- Position of an instruction: block index and index within the block. -/
+structure InstLoc where
+  blk : Nat
+  pc : Nat
+  deriving DecidableEq, Repr, Inhabited
+
+/-- The operation at the root of a float term. -/
+inductive Head where
   /-- Element `idx` of input `buf` (scalars use index 0). -/
   | input (buf idx : Nat)
   | lit (t : FTy) (bits : Nat)
-  | bin (op : FBin) (t : FTy) (a b : FT)
-  | neg (t : FTy) (a : FT)
-  | ext (src dst : FTy) (a : FT)
-  | trunc (src dst : FTy) (a : FT)
+  | bin (op : FBin) (t : FTy)
+  | neg (t : FTy)
+  | ext (src dst : FTy)
+  | trunc (src dst : FTy)
   | ofUInt (t : FTy) (w n : Nat)
   | ofSInt (t : FTy) (w n : Nat)
-  | rsqrt (t : FTy) (a : FT)
-  /-- Lane `i` holds `some` value if lane `i` is active. -/
-  | simdSum (t : FTy) (lanes : List (Option FT))
-  | simdBroadcast (t : FTy) (lanes : List (Option FT)) (lane : Nat)
-  deriving Repr, BEq, Inhabited
+  /-- A pure primitive call (`rsqrt`, `fmuladd`). -/
+  | call (p : Prim)
+  /-- Arguments: the 32 lanes in lane order; an inactive lane is `inactive`. -/
+  | simdSum (t : FTy)
+  | simdBroadcast (t : FTy) (lane : Nat)
+  | inactive
+  deriving DecidableEq, Repr, Inhabited
 
-inductive Val where
+/-- A float value as a term over the kernel inputs. -/
+inductive FT where
+  | node (h : Head) (args : List FT)
+  deriving Repr, Inhabited
+
+mutual
+def FT.decEq : (a b : FT) → Decidable (a = b)
+  | .node h as, .node h' bs =>
+    if hh : h = h' then
+      match FT.decEqList as bs with
+      | isTrue ha => isTrue (by subst hh; subst ha; rfl)
+      | isFalse ha => isFalse (by intro e; injection e with _ e2; exact ha e2)
+    else isFalse (by intro e; injection e with e1; exact hh e1)
+
+def FT.decEqList : (as bs : List FT) → Decidable (as = bs)
+  | [], [] => isTrue rfl
+  | [], _ :: _ => isFalse (by intro e; cases e)
+  | _ :: _, [] => isFalse (by intro e; cases e)
+  | a :: as, b :: bs =>
+    match FT.decEq a b, FT.decEqList as bs with
+    | isTrue h1, isTrue h2 => isTrue (by subst h1; subst h2; rfl)
+    | isFalse h1, _ => isFalse (by intro e; injection e with e1; exact h1 e1)
+    | _, isFalse h2 => isFalse (by intro e; injection e with _ e2; exact h2 e2)
+end
+
+instance : DecidableEq FT := FT.decEq
+
+/-- Float operations. `loc` is the instruction that performs the operation; value models ignore it. -/
+structure FloatModel (m : Type → Type) (F : Type) where
+  lit : FTy → Nat → m F
+  bin : InstLoc → FBin → FTy → F → F → m F
+  neg : InstLoc → FTy → F → m F
+  ext : InstLoc → FTy → FTy → F → m F
+  trunc : InstLoc → FTy → FTy → F → m F
+  ofUInt : InstLoc → FTy → Nat → Nat → m F
+  ofSInt : InstLoc → FTy → Nat → Nat → m F
+  /-- `rsqrt` (one argument) or `fmuladd` (three). -/
+  call : InstLoc → Prim → List F → m F
+  simdSum : InstLoc → FTy → List (Option F) → m F
+  simdBroadcast : InstLoc → FTy → List (Option F) → Nat → m F
+
+/-- The model whose values are the terms themselves. -/
+def Free : FloatModel Id FT where
+  lit t b := pure (.node (.lit t b) [])
+  bin _ op t a b := pure (.node (.bin op t) [a, b])
+  neg _ t a := pure (.node (.neg t) [a])
+  ext _ s d a := pure (.node (.ext s d) [a])
+  trunc _ s d a := pure (.node (.trunc s d) [a])
+  ofUInt _ t w n := pure (.node (.ofUInt t w n) [])
+  ofSInt _ t w n := pure (.node (.ofSInt t w n) [])
+  call _ p xs := pure (.node (.call p) xs)
+  simdSum _ t lanes := pure (.node (.simdSum t) (lanes.map (·.getD (.node .inactive []))))
+  simdBroadcast _ t lanes k := pure (.node (.simdBroadcast t k) (lanes.map (·.getD (.node .inactive []))))
+
+def FT.input (buf idx : Nat) : FT := .node (.input buf idx) []
+
+inductive Val (F : Type) where
   | int (w v : Nat)
-  | flt (t : FTy) (x : FT)
+  | flt (t : FTy) (x : F)
   /-- Byte offset `off` into memory region `r`. -/
   | ptr (r : Nat) (off : Int)
-  | vec (xs : List Val)
+  | vec (xs : List (Val F))
   | poison
   deriving Repr, BEq, Inhabited
 
@@ -59,8 +124,11 @@ def Ty.size : Ty → Option Nat
   | .vec n t => t.size.map (n * ·)
   | .arr n t => t.size.map (n * ·)
 
+section
+variable {F : Type}
+
 mutual
-def Val.hasTy : Val → Ty → Bool
+def Val.hasTy : Val F → Ty → Bool
   | .poison, _ => true
   | .int w _, .int w' => w == w'
   | .flt .bf16 _, .bf16 => true
@@ -69,19 +137,19 @@ def Val.hasTy : Val → Ty → Bool
   | .vec xs, .vec n t => xs.length == n && Val.allTy xs t
   | _, _ => false
 
-def Val.allTy : List Val → Ty → Bool
+def Val.allTy : List (Val F) → Ty → Bool
   | [], _ => true
   | x :: xs, t => x.hasTy t && Val.allTy xs t
 end
 
 mutual
 /-- True if the value is or contains poison. -/
-def Val.hasPoison : Val → Bool
+def Val.hasPoison : Val F → Bool
   | .poison => true
   | .vec xs => Val.anyPoison xs
   | _ => false
 
-def Val.anyPoison : List Val → Bool
+def Val.anyPoison : List (Val F) → Bool
   | [] => false
   | x :: xs => x.hasPoison || Val.anyPoison xs
 end
@@ -92,11 +160,11 @@ def wrap (w : Nat) (x : Int) : Nat := (x % ((2 ^ w : Nat) : Int)).toNat
 
 def inSigned (w : Nat) (x : Int) : Bool := -((2 ^ (w - 1) : Nat) : Int) ≤ x && x < ((2 ^ (w - 1) : Nat) : Int)
 
-def evalIBin (op : IBin) (fl : IntFlags) (w a b : Nat) : Except String Val :=
+def evalIBin (op : IBin) (fl : IntFlags) (w a b : Nat) : Except String (Val F) :=
   let m := 2 ^ w
   let sa := sgn w a
   let sb := sgn w b
-  let res (poisoned : Bool) (r : Nat) : Except String Val := pure (if poisoned then .poison else .int w r)
+  let res (poisoned : Bool) (r : Nat) : Except String (Val F) := pure (if poisoned then .poison else .int w r)
   match op with
   | .add => res ((fl.nuw && a + b ≥ m) || (fl.nsw && !inSigned w (sa + sb))) ((a + b) % m)
   | .sub => res ((fl.nuw && a < b) || (fl.nsw && !inSigned w (sa - sb))) (wrap w ((a : Int) - b))
@@ -119,7 +187,7 @@ def evalIBin (op : IBin) (fl : IntFlags) (w a b : Nat) : Except String Val :=
     if b == 0 || (sb == -1 && !inSigned w (-sa)) then throw "srem by zero or overflow"
     else res false (wrap w (Int.tmod sa sb))
 
-def evalICmp (p : IPred) (fl : IntFlags) (w a b : Nat) : Val :=
+def evalICmp (p : IPred) (fl : IntFlags) (w a b : Nat) : Val F :=
   if fl.samesign && (decide (a < 2 ^ (w - 1)) != decide (b < 2 ^ (w - 1))) then .poison else
   let r : Bool := match p with
     | .eq => a == b
@@ -134,31 +202,24 @@ def evalICmp (p : IPred) (fl : IntFlags) (w a b : Nat) : Val :=
     | .sle => decide (sgn w a ≤ sgn w b)
   .int 1 (if r then 1 else 0)
 
-def zeroOf : Ty → Except String Val
-  | .int w => pure (.int w 0)
-  | .bf16 => pure (.flt .bf16 (.lit .bf16 0))
-  | .f32 => pure (.flt .f32 (.lit .f32 0))
-  | .vec n t => do
-    let z ← zeroOf t
-    pure (.vec (List.replicate n z))
-  | _ => throw "zeroinitializer of an unsupported type"
-
-def poisonOf : Ty → Val
+def poisonOf : Ty → Val F
   | .vec n _ => .vec (List.replicate n .poison)
   | _ => .poison
 
-inductive Cell where
+end
+
+inductive Cell (F : Type) where
   | empty
   /-- A byte inside a value that starts at a lower offset. -/
   | cont
-  | val (t : Ty) (v : Val)
+  | val (t : Ty) (v : Val F)
   deriving Repr, Inhabited
 
-structure Region where
+structure Region (F : Type) where
   space : Nat
   /-- Address of byte 0. -/
   base : Nat
-  cells : Array Cell
+  cells : Array (Cell F)
   readonly : Bool
   /-- `ptrtoint` is refused (threadgroup memory, or a `captures(none)` parameter). -/
   noAddr : Bool
@@ -167,44 +228,21 @@ structure Region where
   readers : Array (List Nat)
   deriving Repr, Inhabited
 
-def Region.new (space base : Nat) (cells : Array Cell) (readonly : Bool := false) : Region :=
+def Region.new {F : Type} (space base : Nat) (cells : Array (Cell F)) (readonly : Bool := false) : Region F :=
   { space, base, cells, readonly, noAddr := false,
     writer := Array.replicate cells.size none, readers := Array.replicate cells.size [] }
 
-abbrev Mem := Array Region
+abbrev Mem (F : Type) := Array (Region F)
 
-def evalCast (mem : Mem) (op : CastOp) (fl : IntFlags) (src dst : Ty) (v : Val) : Except String Val :=
-  if !v.hasTy src then throw "cast operand does not have the source type" else
-  match v with
-  | .poison => pure .poison
-  | _ =>
-  match op, src, dst, v with
-  | .zext, .int w1, .int w2, .int _ a =>
-    if w2 ≤ w1 then throw "zext must widen"
-    else pure (if fl.nneg && a ≥ 2 ^ (w1 - 1) then .poison else .int w2 a)
-  | .sext, .int w1, .int w2, .int _ a =>
-    if w2 ≤ w1 then throw "sext must widen" else pure (.int w2 (wrap w2 (sgn w1 a)))
-  | .trunc, .int w1, .int w2, .int _ a =>
-    if w2 ≥ w1 then throw "trunc must narrow" else
-    let r := a % 2 ^ w2
-    pure (if (fl.nuw && a ≥ 2 ^ w2) || (fl.nsw && sgn w2 r != sgn w1 a) then .poison else .int w2 r)
-  | .fpext, .bf16, .f32, .flt .bf16 x => pure (.flt .f32 (.ext .bf16 .f32 x))
-  | .fptrunc, .f32, .bf16, .flt .f32 x => pure (.flt .bf16 (.trunc .f32 .bf16 x))
-  | .uitofp, .int w, d, .int _ a =>
-    match d.fty with
-    | some t => pure (if fl.nneg && a ≥ 2 ^ (w - 1) then .poison else .flt t (.ofUInt t w a))
-    | none => throw "uitofp to a non-float type"
-  | .sitofp, .int w, d, .int _ a =>
-    match d.fty with
-    | some t => pure (.flt t (.ofSInt t w a))
-    | none => throw "sitofp to a non-float type"
-  | .ptrtoint, .ptr _, .int w, .ptr r off =>
-    match mem[r]? with
-    | some reg =>
-      if reg.noAddr then throw "ptrtoint of a pointer whose address is not modelled"
-      else pure (.int w (wrap w ((reg.base : Int) + off)))
-    | none => throw "ptrtoint of a dangling pointer"
-  | _, _, _, _ => throw "unsupported or ill-typed cast"
+/-- Errors carry the thread and the instruction when known. -/
+structure Err where
+  msg : String
+  tid : Option Nat := none
+  loc : Option InstLoc := none
+  deriving Repr
+
+section
+variable {F : Type}
 
 /-- Byte offsets and scalar types of the cells a load or store of `t` touches. -/
 def cellsOf (t : Ty) : Except String (List (Nat × Ty)) :=
@@ -215,14 +253,14 @@ def cellsOf (t : Ty) : Except String (List (Nat × Ty)) :=
   | .int _ | .bf16 | .f32 => pure [(0, t)]
   | _ => throw "load or store of an unsupported type"
 
-def Region.noteRead (r : Region) (pos tid : Nat) : Except String Region :=
+def Region.noteRead (r : Region F) (pos tid : Nat) : Except String (Region F) :=
   match r.writer[pos]? with
   | some (some w) => if w != tid then throw s!"data race: thread {tid} reads byte {pos} written by thread {w}" else pure r
   | _ =>
     let rs := r.readers[pos]?.getD []
     pure { r with readers := r.readers.set! pos (if rs.contains tid then rs else tid :: rs) }
 
-def Region.noteWrite (r : Region) (pos tid : Nat) : Except String Region :=
+def Region.noteWrite (r : Region F) (pos tid : Nat) : Except String (Region F) :=
   match r.writer[pos]? with
   | some (some w) => if w != tid then throw s!"data race: threads {w} and {tid} write byte {pos}" else pure r
   | _ =>
@@ -230,7 +268,7 @@ def Region.noteWrite (r : Region) (pos tid : Nat) : Except String Region :=
     else pure { r with writer := r.writer.set! pos (some tid) }
 
 /-- Checks bounds and alignment of an access of `size` bytes at `p`. -/
-def access (mem : Mem) (p : Val) (size align : Nat) : Except String (Nat × Region × Nat) :=
+def access (mem : Mem F) (p : Val F) (size align : Nat) : Except String (Nat × Region F × Nat) :=
   match p with
   | .ptr r off =>
     match mem[r]? with
@@ -244,12 +282,12 @@ def access (mem : Mem) (p : Val) (size align : Nat) : Except String (Nat × Regi
   | .poison => throw "access through a poison pointer"
   | _ => throw "access through a non-pointer"
 
-def load (mem : Mem) (tid : Nat) (t : Ty) (p : Val) (align : Nat) : Except String (Mem × Val) := do
+def load (mem : Mem F) (tid : Nat) (t : Ty) (p : Val F) (align : Nat) : Except String (Mem F × Val F) := do
   let some size := t.size | throw "load of an unsized type"
   let (r, reg, o) ← access mem p size align
   let parts ← cellsOf t
   let mut reg := reg
-  let mut vals : List Val := []
+  let mut vals : List (Val F) := []
   for (d, e) in parts do
     match reg.cells[o + d]? with
     | some (.val e' v) =>
@@ -264,7 +302,7 @@ def load (mem : Mem) (tid : Nat) (t : Ty) (p : Val) (align : Nat) : Except Strin
     | _, _ => throw "scalar load touched more than one cell"
   pure (mem.set! r reg, v)
 
-def store (mem : Mem) (tid : Nat) (t : Ty) (v p : Val) (align : Nat) : Except String Mem := do
+def store (mem : Mem F) (tid : Nat) (t : Ty) (v p : Val F) (align : Nat) : Except String (Mem F) := do
   if !v.hasTy t then throw "stored value does not have the stored type"
   if v.hasPoison then throw "store of poison"
   let some size := t.size | throw "store of an unsized type"
@@ -293,7 +331,7 @@ def store (mem : Mem) (tid : Nat) (t : Ty) (v p : Val) (align : Nat) : Except St
   pure (mem.set! r reg)
 
 /-- Byte offset added by a `getelementptr`, or `none` for poison. -/
-def gepOffset (src : Ty) (nuw : Bool) (idx : List (Ty × Val)) : Except String (Option Int) := do
+def gepOffset (src : Ty) (nuw : Bool) (idx : List (Ty × Val F)) : Except String (Option Int) := do
   let mut ty := src
   let mut total : Int := 0
   let mut first := true
@@ -314,21 +352,23 @@ def gepOffset (src : Ty) (nuw : Bool) (idx : List (Ty × Val)) : Except String (
     first := false
   pure (some total)
 
-inductive Status where
+end
+
+inductive Status (F : Type) where
   | run
   /-- Waiting at a simdgroup collective. -/
-  | coll (dest : Option Nat) (p : Prim) (args : List Val)
+  | coll (dest : Option Nat) (p : Prim) (args : List (Val F))
   /-- Waiting at a threadgroup barrier with these memory flags. -/
   | bar (flags : Nat)
   | done
   deriving Repr, Inhabited
 
-structure Thread where
+structure Thread (F : Type) where
   tid : Nat
   blk : Nat
   pc : Nat
-  regs : Array (Option Val)
-  status : Status
+  regs : Array (Option (Val F))
+  status : Status F
   deriving Repr, Inhabited
 
 structure Ctx where
@@ -336,34 +376,83 @@ structure Ctx where
   /-- Region index of `f.globals[0]`. -/
   globBase : Nat
 
-def evalOpnd (c : Ctx) (regs : Array (Option Val)) : Opnd → Except String Val
+section
+variable {m : Type → Type} [Monad m] {F : Type} (M : FloatModel m F)
+
+/-- Lifts a pure check into the interpreter monad. -/
+def liftE {α} (e : Except String α) : ExceptT String m α := ExceptT.mk (pure e)
+
+def zeroOf : Ty → ExceptT String m (Val F)
+  | .int w => pure (.int w 0)
+  | .bf16 => do pure (.flt .bf16 (← M.lit .bf16 0))
+  | .f32 => do pure (.flt .f32 (← M.lit .f32 0))
+  | .vec n t => do
+    let z ← zeroOf t
+    pure (.vec (List.replicate n z))
+  | _ => throw "zeroinitializer of an unsupported type"
+
+def evalOpnd (c : Ctx) (regs : Array (Option (Val F))) : Opnd → ExceptT String m (Val F)
   | .reg i => match regs[i]? with
     | some (some v) => pure v
     | _ => throw s!"use of {c.f.regNames[i]?.getD (toString i)} before its definition"
   | .glob g => if g < c.f.globals.size then pure (.ptr (c.globBase + g) 0) else throw "unknown global"
   | .int w v => pure (.int w v)
-  | .flt t b => pure (.flt t (.lit t b))
-  | .zero t => zeroOf t
+  | .flt t b => do pure (.flt t (← M.lit t b))
+  | .zero t => zeroOf M t
   | .poison t => pure (poisonOf t)
 
-def Thread.set (th : Thread) (d : Option Nat) (v : Val) : Thread :=
+def evalCast (mem : Mem F) (loc : InstLoc) (op : CastOp) (fl : IntFlags) (src dst : Ty) (v : Val F) :
+    ExceptT String m (Val F) :=
+  if !v.hasTy src then throw "cast operand does not have the source type" else
+  match v with
+  | .poison => pure .poison
+  | _ =>
+  match op, src, dst, v with
+  | .zext, .int w1, .int w2, .int _ a =>
+    if w2 ≤ w1 then throw "zext must widen"
+    else pure (if fl.nneg && a ≥ 2 ^ (w1 - 1) then .poison else .int w2 a)
+  | .sext, .int w1, .int w2, .int _ a =>
+    if w2 ≤ w1 then throw "sext must widen" else pure (.int w2 (wrap w2 (sgn w1 a)))
+  | .trunc, .int w1, .int w2, .int _ a =>
+    if w2 ≥ w1 then throw "trunc must narrow" else
+    let r := a % 2 ^ w2
+    pure (if (fl.nuw && a ≥ 2 ^ w2) || (fl.nsw && sgn w2 r != sgn w1 a) then .poison else .int w2 r)
+  | .fpext, .bf16, .f32, .flt .bf16 x => do pure (.flt .f32 (← M.ext loc .bf16 .f32 x))
+  | .fptrunc, .f32, .bf16, .flt .f32 x => do pure (.flt .bf16 (← M.trunc loc .f32 .bf16 x))
+  | .uitofp, .int w, d, .int _ a =>
+    match d.fty with
+    | some t => if fl.nneg && a ≥ 2 ^ (w - 1) then pure .poison else do pure (.flt t (← M.ofUInt loc t w a))
+    | none => throw "uitofp to a non-float type"
+  | .sitofp, .int w, d, .int _ a =>
+    match d.fty with
+    | some t => do pure (.flt t (← M.ofSInt loc t w a))
+    | none => throw "sitofp to a non-float type"
+  | .ptrtoint, .ptr _, .int w, .ptr r off =>
+    match mem[r]? with
+    | some reg =>
+      if reg.noAddr then throw "ptrtoint of a pointer whose address is not modelled"
+      else pure (.int w (wrap w ((reg.base : Int) + off)))
+    | none => throw "ptrtoint of a dangling pointer"
+  | _, _, _, _ => throw "unsupported or ill-typed cast"
+
+def Thread.set (th : Thread F) (d : Option Nat) (v : Val F) : Thread F :=
   match d with
   | some i => { th with regs := th.regs.set! i (some v) }
   | none => th
 
 /-- Enters block `target`, evaluating its leading phis against the block the thread came from. -/
-def enterBlock (c : Ctx) (th : Thread) (target : Nat) : Except String Thread := do
+def enterBlock (c : Ctx) (th : Thread F) (target : Nat) : ExceptT String m (Thread F) := do
   let some b := c.f.blocks[target]? | throw s!"branch to unknown block {target}"
   let phis := b.insts.toList.takeWhile fun (_, i) => match i with
     | .phi .. => true
     | _ => false
-  let mut vals : List (Option Nat × Val) := []
+  let mut vals : List (Option Nat × Val F) := []
   for (d, i) in phis do
     match i with
     | .phi t inc =>
       match inc.find? (·.2 == th.blk) with
       | some (o, _) =>
-        let v ← evalOpnd c th.regs o
+        let v ← evalOpnd M c th.regs o
         if !v.hasTy t then throw "phi value does not have the phi type"
         vals := vals ++ [(d, v)]
       | none => throw s!"phi in {b.label} has no value for the predecessor {th.blk}"
@@ -371,18 +460,20 @@ def enterBlock (c : Ctx) (th : Thread) (target : Nat) : Except String Thread := 
   let th := vals.foldl (fun th (d, v) => th.set d v) th
   pure { th with blk := target, pc := phis.length }
 
-def needFloat (t : FTy) : Val → Except String FT
+def needFloat (t : FTy) : Val F → Except String F
   | .flt t' x => if t' == t then pure x else throw "float operand of the wrong format"
   | .poison => throw "poison passed to a primitive"
   | _ => throw "non-float operand"
 
-def execInst (c : Ctx) (mem : Mem) (th : Thread) (d : Option Nat) (i : Inst) : Except String (Mem × Thread) := do
-  let ev := evalOpnd c th.regs
-  let next (v : Val) : Except String (Mem × Thread) := pure (mem, { th.set d v with pc := th.pc + 1 })
+def execInst (c : Ctx) (mem : Mem F) (th : Thread F) (d : Option Nat) (i : Inst) :
+    ExceptT String m (Mem F × Thread F) := do
+  let loc : InstLoc := { blk := th.blk, pc := th.pc }
+  let ev := evalOpnd M c th.regs
+  let next (v : Val F) : ExceptT String m (Mem F × Thread F) := pure (mem, { th.set d v with pc := th.pc + 1 })
   match i with
   | .ibin op fl w a b =>
     match ← ev a, ← ev b with
-    | .int w1 x, .int w2 y => if w1 == w && w2 == w then next (← evalIBin op fl w x y) else throw "integer width mismatch"
+    | .int w1 x, .int w2 y => if w1 == w && w2 == w then next (← liftE (evalIBin op fl w x y)) else throw "integer width mismatch"
     | _, .poison =>
       match op with
       | .udiv | .urem | .sdiv | .srem => throw "division by poison"
@@ -396,15 +487,15 @@ def execInst (c : Ctx) (mem : Mem) (th : Thread) (d : Option Nat) (i : Inst) : E
     | _, _, _ => throw "icmp on non-integers"
   | .fbin op t a b =>
     match ← ev a, ← ev b with
-    | .flt t1 x, .flt t2 y => if t1 == t && t2 == t then next (.flt t (.bin op t x y)) else throw "float format mismatch"
+    | .flt t1 x, .flt t2 y => if t1 == t && t2 == t then next (.flt t (← M.bin loc op t x y)) else throw "float format mismatch"
     | .poison, _ | _, .poison => next .poison
     | _, _ => throw "float operation on non-floats"
   | .fneg t a =>
     match ← ev a with
-    | .flt t1 x => if t1 == t then next (.flt t (.neg t x)) else throw "float format mismatch"
+    | .flt t1 x => if t1 == t then next (.flt t (← M.neg loc t x)) else throw "float format mismatch"
     | .poison => next .poison
     | _ => throw "fneg of a non-float"
-  | .cast op fl src dst a => next (← evalCast mem op fl src dst (← ev a))
+  | .cast op fl src dst a => next (← evalCast M mem loc op fl src dst (← ev a))
   | .select t cnd a b =>
     let x ← ev a
     let y ← ev b
@@ -416,16 +507,16 @@ def execInst (c : Ctx) (mem : Mem) (th : Thread) (d : Option Nat) (i : Inst) : E
     | _ => throw "select on a non-i1 condition"
   | .phi .. => throw "phi after the start of its block"
   | .load t p al =>
-    let (mem, v) ← load mem th.tid t (← ev p) al
+    let (mem, v) ← liftE (load mem th.tid t (← ev p) al)
     pure (mem, { th.set d v with pc := th.pc + 1 })
   | .store t v p al =>
-    let mem ← store mem th.tid t (← ev v) (← ev p) al
+    let mem ← liftE (store mem th.tid t (← ev v) (← ev p) al)
     pure (mem, { th with pc := th.pc + 1 })
   | .gep inb nuw src base idx =>
     let idxv ← idx.mapM fun (t, o) => do pure (t, ← ev o)
     match ← ev base with
     | .ptr r off =>
-      match ← gepOffset src nuw idxv with
+      match ← liftE (gepOffset src nuw idxv) with
       | none => next .poison
       | some delta =>
         let off' := off + delta
@@ -452,47 +543,57 @@ def execInst (c : Ctx) (mem : Mem) (th : Thread) (d : Option Nat) (i : Inst) : E
   | .call p args =>
     let vs ← args.mapM ev
     match p, vs with
-    | .rsqrt t, [x] => next (.flt t (.rsqrt t (← needFloat t x)))
+    | .rsqrt t, [x] => next (.flt t (← M.call loc p [← liftE (needFloat t x)]))
+    | .fmuladd t, [x, y, z] =>
+      let xs ← liftE ([x, y, z].mapM (needFloat t))
+      next (.flt t (← M.call loc p xs))
     | .wgBarrier, [.int 32 flags] => pure (mem, { th with status := .bar flags })
     | .simdSum _, [_] | .simdBroadcast _, [_, _] => pure (mem, { th with status := .coll d p vs })
     | _, _ => throw "primitive called with the wrong arguments"
 
-def execTerm (c : Ctx) (th : Thread) : Term → Except String Thread
-  | .br b => enterBlock c th b
+def execTerm (c : Ctx) (th : Thread F) : Term → ExceptT String m (Thread F)
+  | .br b => enterBlock M c th b
   | .condbr cnd t f => do
-    match ← evalOpnd c th.regs cnd with
-    | .int 1 1 => enterBlock c th t
-    | .int 1 0 => enterBlock c th f
+    match ← evalOpnd M c th.regs cnd with
+    | .int 1 1 => enterBlock M c th t
+    | .int 1 0 => enterBlock M c th f
     | .poison => throw "branch on poison"
     | _ => throw "branch on a non-i1 value"
   | .retVoid => pure { th with status := .done }
   | .unreachable => throw "reached unreachable"
 
+/-- Runs a step, attaching the thread and instruction to any error. -/
+def located {α} (tid : Nat) (loc : InstLoc) (x : ExceptT String m α) : ExceptT Err m α :=
+  ExceptT.mk do
+    match ← x.run with
+    | .ok a => pure (.ok a)
+    | .error msg => pure (.error { msg, tid := some tid, loc := some loc })
+
 /-- Runs one thread until it finishes or waits at a barrier or collective. -/
-def runThread (c : Ctx) : Nat → Mem → Thread → Except String (Mem × Thread)
-  | 0, _, th => throw s!"thread {th.tid} ran out of fuel"
+def runThread (c : Ctx) : Nat → Mem F → Thread F → ExceptT Err m (Mem F × Thread F)
+  | 0, _, th => throw { msg := "out of fuel", tid := some th.tid }
   | fuel + 1, mem, th =>
     match th.status with
     | .run => do
-      let some b := c.f.blocks[th.blk]? | throw "unknown block"
+      let some b := c.f.blocks[th.blk]? | throw { msg := "unknown block", tid := some th.tid }
+      let loc : InstLoc := { blk := th.blk, pc := th.pc }
       match b.insts[th.pc]? with
       | some (d, i) =>
-        let (mem, th) ← (execInst c mem th d i).mapError fun e =>
-          s!"thread {th.tid}, block {b.label}, instruction {th.pc}: {e}"
+        let (mem, th) ← located th.tid loc (execInst M c mem th d i)
         runThread c fuel mem th
       | none =>
-        let th ← (execTerm c th b.term).mapError fun e => s!"thread {th.tid}, block {b.label}: {e}"
+        let th ← located th.tid loc (execTerm M c th b.term)
         runThread c fuel mem th
     | _ => pure (mem, th)
 
-def Thread.site (th : Thread) : Nat × Nat := (th.blk, th.pc)
+def Thread.loc (th : Thread F) : InstLoc := { blk := th.blk, pc := th.pc }
 
-def Status.isDone : Status → Bool
+def Status.isDone : Status F → Bool
   | .done => true
   | _ => false
 
 /-- Resolves every simdgroup whose active lanes all wait at the same collective. -/
-def resolveSimd (ths : Array Thread) : Except String (Option (Array Thread)) := do
+def resolveSimd (ths : Array (Thread F)) : ExceptT Err m (Option (Array (Thread F))) := do
   let n := ths.size
   let mut out := ths
   let mut progressed := false
@@ -503,14 +604,15 @@ def resolveSimd (ths : Array Thread) : Except String (Option (Array Thread)) := 
       | .coll .. => true
       | _ => false
     if waiting.isEmpty then continue
-    if waiting.length != live.length then throw s!"simdgroup {g}: collective not reached by every active lane"
     let t0 := ths[waiting.head!]!
+    let fail (msg : String) : Err := { msg := s!"simdgroup {g}: {msg}", tid := some t0.tid, loc := some t0.loc }
+    if waiting.length != live.length then throw (fail "collective not reached by every active lane")
     let .coll _ p _ := t0.status | continue
     for t in waiting do
       match ths[t]!.status with
-      | .coll _ p' _ => if p' != p || ths[t]!.site != t0.site then throw s!"simdgroup {g}: lanes wait at different collectives"
+      | .coll _ p' _ => if p' != p || ths[t]!.loc != t0.loc then throw (fail "lanes wait at different collectives")
       | _ => pure ()
-    let laneArg (k : Nat) : Except String (Option FT) :=
+    let laneArg (k : Nat) : Except String (Option F) :=
       if 32 * g + k < n then
         match ths[32 * g + k]!.status with
         | .coll _ _ (x :: _) => match p with
@@ -518,20 +620,22 @@ def resolveSimd (ths : Array Thread) : Except String (Option (Array Thread)) := 
           | _ => throw "unknown collective"
         | _ => pure none
       else pure none
-    let vals ← (List.range 32).mapM laneArg
+    let vals ← match (List.range 32).mapM laneArg with
+      | .ok v => pure v
+      | .error e => throw (fail e)
     let res ← match p with
-      | .simdSum t => pure (Val.flt t (.simdSum t vals))
+      | .simdSum t => do pure (Val.flt t (← M.simdSum t0.loc t vals))
       | .simdBroadcast t =>
         let ks := waiting.map fun t => match ths[t]!.status with
           | .coll _ _ [_, .int 16 k] => some k
           | _ => none
         match ks.head? with
         | some (some k) =>
-          if ks.any (· != some k) then throw s!"simdgroup {g}: broadcast lane is not uniform"
-          else if (vals[k]?.join).isNone then throw s!"simdgroup {g}: broadcast from an inactive lane"
-          else pure (Val.flt t (.simdBroadcast t vals k))
-        | _ => throw "broadcast lane is not an i16 constant"
-      | _ => throw "unknown collective"
+          if ks.any (· != some k) then throw (fail "broadcast lane is not uniform")
+          else if (vals[k]?.join).isNone then throw (fail "broadcast from an inactive lane")
+          else do pure (Val.flt t (← M.simdBroadcast t0.loc t vals k))
+        | _ => throw (fail "broadcast lane is not an i16 value")
+      | _ => throw (fail "unknown collective")
     for t in waiting do
       match out[t]!.status with
       | .coll d _ _ => out := out.set! t { out[t]!.set d res with status := .run, pc := out[t]!.pc + 1 }
@@ -540,34 +644,36 @@ def resolveSimd (ths : Array Thread) : Except String (Option (Array Thread)) := 
   pure (if progressed then some out else none)
 
 /-- Releases a barrier that every thread reached at the same point; ends the memory phase. -/
-def resolveBarrier (mem : Mem) (ths : Array Thread) : Except String (Mem × Array Thread) := do
-  let some t0 := ths[0]? | throw "empty threadgroup"
-  let .bar flags := t0.status | throw "deadlock: threads wait at different points"
+def resolveBarrier (mem : Mem F) (ths : Array (Thread F)) : ExceptT Err m (Mem F × Array (Thread F)) := do
+  let some t0 := ths[0]? | throw { msg := "empty threadgroup" }
+  let .bar flags := t0.status | throw { msg := "deadlock: threads wait at different points", tid := some t0.tid, loc := some t0.loc }
   for th in ths do
     match th.status with
-    | .bar f => if f != flags || th.site != t0.site then throw "threads wait at different barriers"
-    | _ => throw s!"barrier not reached by thread {th.tid}"
-  let clear (r : Region) : Region :=
+    | .bar f => if f != flags || th.loc != t0.loc then throw { msg := "threads wait at different barriers", tid := some th.tid, loc := some th.loc }
+    | _ => throw { msg := "barrier not reached by every thread", tid := some th.tid, loc := some t0.loc }
+  let clear (r : Region F) : Region F :=
     if (r.space == 3 && flags &&& 2 != 0) || (r.space == 1 && flags &&& 1 != 0) then
       { r with writer := Array.replicate r.cells.size none, readers := Array.replicate r.cells.size [] }
     else r
   pure (mem.map clear, ths.map fun th => { th with status := .run, pc := th.pc + 1 })
 
-def runGroup (c : Ctx) (fuel : Nat) : Nat → Mem → Array Thread → Except String Mem
-  | 0, _, _ => throw "threadgroup ran out of fuel"
+def runGroup (c : Ctx) (fuel : Nat) : Nat → Mem F → Array (Thread F) → ExceptT Err m (Mem F)
+  | 0, _, _ => throw { msg := "threadgroup ran out of fuel" }
   | rounds + 1, mem, ths => do
     let mut mem := mem
-    let mut out : Array Thread := #[]
+    let mut out : Array (Thread F) := #[]
     for th in ths do
-      let (m, t) ← runThread c fuel mem th
-      mem := m
+      let (m', t) ← runThread M c fuel mem th
+      mem := m'
       out := out.push t
     if out.all (·.status.isDone) then return mem
-    match ← resolveSimd out with
+    match ← resolveSimd M out with
     | some ths' => runGroup c fuel rounds mem ths'
     | none =>
       let (mem', ths') ← resolveBarrier mem out
       runGroup c fuel rounds mem' ths'
+
+end
 
 /-- What a kernel parameter is bound to. -/
 inductive Arg where
@@ -580,34 +686,36 @@ inductive Arg where
   | sgi
   deriving Repr
 
-structure Launch where
+structure Launch (F : Type) where
   lsize : Nat
   tgid : Nat
-  regions : Array Region
+  regions : Array (Region F)
   args : Array Arg
 
 /-- Runs one threadgroup and returns the final memory: launch regions first, then globals. -/
-def run (f : Func) (l : Launch) (fuel : Nat := 1000000) (rounds : Nat := 1000) : Except String Mem := do
-  if f.params.size != l.args.size then throw "parameter count does not match the launch"
+def run {m : Type → Type} [Monad m] {F : Type} (M : FloatModel m F) (f : Func) (l : Launch F)
+    (fuel : Nat := 1000000) (rounds : Nat := 1000) : ExceptT Err m (Mem F) := do
+  let bad (msg : String) : Err := { msg }
+  if f.params.size != l.args.size then throw (bad "parameter count does not match the launch")
   let mut regions := l.regions
   for (p, a) in f.params.toList.zip l.args.toList do
     match a, p.ty with
     | .buf r, .ptr s =>
-      let some reg := regions[r]? | throw s!"unknown region {r}"
-      if reg.space != s then throw s!"region {r} is not in address space {s}"
-      if let some al := p.align then if reg.base % al != 0 then throw s!"region {r} breaks the align attribute"
-      if let some n := p.deref then if reg.cells.size < n then throw s!"region {r} breaks the dereferenceable attribute"
+      let some reg := regions[r]? | throw (bad s!"unknown region {r}")
+      if reg.space != s then throw (bad s!"region {r} is not in address space {s}")
+      if let some al := p.align then if reg.base % al != 0 then throw (bad s!"region {r} breaks the align attribute")
+      if let some n := p.deref then if reg.cells.size < n then throw (bad s!"region {r} breaks the dereferenceable attribute")
       regions := regions.set! r { reg with readonly := reg.readonly || p.readonly || s == 2, noAddr := reg.noAddr || p.nocapture }
-    | .buf _, _ => throw "buffer bound to a non-pointer parameter"
+    | .buf _, _ => throw (bad "buffer bound to a non-pointer parameter")
     | _, .int 32 => pure ()
-    | _, _ => throw "builtin bound to a non-i32 parameter"
+    | _, _ => throw (bad "builtin bound to a non-i32 parameter")
   let globBase := regions.size
   for g in f.globals do
-    if g.space != 3 then throw "global outside threadgroup memory"
-    let some size := g.ty.size | throw "global of an unsized type"
+    if g.space != 3 then throw (bad "global outside threadgroup memory")
+    let some size := g.ty.size | throw (bad "global of an unsized type")
     regions := regions.push { Region.new 3 0 (Array.replicate size .empty) with noAddr := true }
   let c : Ctx := { f, globBase }
-  let argVal (tid : Nat) : Arg → Val
+  let argVal (tid : Nat) : Arg → Val F
     | .buf r => .ptr r 0
     | .tgid => .int 32 l.tgid
     | .tid => .int 32 tid
@@ -616,27 +724,30 @@ def run (f : Func) (l : Launch) (fuel : Nat := 1000000) (rounds : Nat := 1000) :
     | .sgi => .int 32 (tid / 32)
   let nregs := f.regNames.size
   let ths := (Array.range l.lsize).map fun tid =>
-    let regs : Array (Option Val) := (Array.range nregs).map fun i => (l.args[i]?).map (argVal tid)
-    { tid, blk := 0, pc := 0, regs, status := .run : Thread }
-  runGroup c fuel rounds regions ths
+    let regs : Array (Option (Val F)) := (Array.range nregs).map fun i => (l.args[i]?).map (argVal tid)
+    { tid, blk := 0, pc := 0, regs, status := .run : Thread F }
+  runGroup M c fuel rounds regions ths
 
-/-- Region of `n` symbolic float elements: element `i` is `FT.input buf i`. -/
-def floatRegion (space base buf n : Nat) (t : FTy) : Region :=
+/-- `run` under the free model: output values are terms. -/
+def runFree (f : Func) (l : Launch FT) : Except Err (Mem FT) := (run Free f l).run
+
+/-- Region of `n` float elements of format `t`; element `i` holds `x i`. -/
+def floatRegion {F : Type} (space base n : Nat) (t : FTy) (x : Nat → F) : Region F :=
   let s := (t.ty.size).getD 1
   let cells := (Array.range (n * s)).map fun b =>
-    if b % s == 0 then Cell.val t.ty (.flt t (.input buf (b / s))) else Cell.cont
+    if b % s == 0 then Cell.val t.ty (.flt t (x (b / s))) else Cell.cont
   Region.new space base cells
 
 /-- Region holding the given scalar values at the given byte offsets. -/
-def scalarRegion (space base size : Nat) (vals : List (Nat × Ty × Val)) : Region :=
+def scalarRegion {F : Type} (space base size : Nat) (vals : List (Nat × Ty × Val F)) : Region F :=
   let cells := vals.foldl (fun cs (o, t, v) =>
     let s := (t.size).getD 1
     let cs := cs.set! o (.val t v)
     (List.range (s - 1)).foldl (fun cs k => cs.set! (o + k + 1) .cont) cs) (Array.replicate size Cell.empty)
   Region.new space base cells
 
-/-- The float values in region `r`, one per element. -/
-def readFloats (mem : Mem) (r : Nat) (t : FTy) : List (Option FT) :=
+/-- The float values in region `r`, one per element; `none` where a cell holds no float. -/
+def readFloats {F : Type} (mem : Mem F) (r : Nat) (t : FTy) : List (Option F) :=
   match mem[r]? with
   | none => []
   | some reg =>

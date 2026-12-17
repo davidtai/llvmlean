@@ -14,17 +14,15 @@ emit() {
     "$work/llvmlean-extract" --lean "$dir/testdata/rms/$ir" "$fn" "$def" > "$work/$module.lean"
     printf 'import Llvmlean\n\n' | cat - "$work/$module.lean" > "$gen/$module.lean"
 }
-emit qs_rms_bf16.contract-off.ll _Z20qs_rms_norm_mlx_bf16PU3AS1Ku6__bf16S0_PU3AS1u6__bf16RU3AS215QsRmsNormParamsjjjjj qsRmsNormBf16 QsRms
-emit mlx_rms_bf16.contract-off.ll _Z14rms_single_rowIu6__bf16Li4EEvPU3AS1KT_S2_PU3AS1S0_RU3AS2fRU3AS2jS8_jjjj mlxRmsSingleRowBf16 MlxRmsSingleRow
-emit mlx_rms_bf16.contract-off.ll _Z10rms_loopedIu6__bf16Li4EEvPU3AS1KT_S2_PU3AS1S0_RU3AS2fRU3AS2jS8_jjjjj mlxRmsLoopedBf16 MlxRmsLooped
-
-# Contraction on: llvm.fmuladd is not an accepted callee, so translation must fail.
-if "$work/llvmlean-extract" --lean "$dir/testdata/rms/qs_rms_bf16.contract-on.ll" \
-    _Z20qs_rms_norm_mlx_bf16PU3AS1Ku6__bf16S0_PU3AS1u6__bf16RU3AS215QsRmsNormParamsjjjjj x 2>"$work/on.log" >/dev/null; then
-    echo "expected contract-on IR to be rejected" >&2
-    exit 1
-fi
-grep -Fq "UnknownCallee: @llvm.fmuladd.f32" "$work/on.log"
+qs=_Z20qs_rms_norm_mlx_bf16PU3AS1Ku6__bf16S0_PU3AS1u6__bf16RU3AS215QsRmsNormParamsjjjjj
+single=_Z14rms_single_rowIu6__bf16Li4EEvPU3AS1KT_S2_PU3AS1S0_RU3AS2fRU3AS2jS8_jjjj
+looped=_Z10rms_loopedIu6__bf16Li4EEvPU3AS1KT_S2_PU3AS1S0_RU3AS2fRU3AS2jS8_jjjjj
+for fc in off on; do
+    sfx=$([[ $fc == on ]] && echo On || true)
+    emit qs_rms_bf16.contract-$fc.ll $qs qsRmsNormBf16$sfx QsRms$sfx
+    emit mlx_rms_bf16.contract-$fc.ll $single mlxRmsSingleRowBf16$sfx MlxRmsSingleRow$sfx
+    emit mlx_rms_bf16.contract-$fc.ll $looped mlxRmsLoopedBf16$sfx MlxRmsLooped$sfx
+done
 
 cd "$dir/lean"
 lake build

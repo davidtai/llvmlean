@@ -60,11 +60,13 @@ structure IntFlags where
   samesign : Bool := false
   deriving DecidableEq, Repr
 
-/-- Apple GPU primitives. The interpreter treats them as opaque. -/
+/-- Called primitives: Apple GPU primitives and `llvm.fmuladd`. Float models treat them as opaque. -/
 inductive Prim where
   | simdSum (t : FTy)
   | simdBroadcast (t : FTy)
   | rsqrt (t : FTy)
+  /-- `llvm.fmuladd`: the compiler may fuse it or not, so it is its own operation. -/
+  | fmuladd (t : FTy)
   | wgBarrier
   deriving DecidableEq, Repr
 

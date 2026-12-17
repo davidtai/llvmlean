@@ -51,6 +51,7 @@ const CALLEES = [_]Callee{
     .{ .name = "@\"\\01air.simd_broadcast.f32\"", .prim = "(.simdBroadcast .f32)", .ret = ".f32", .args = &.{ ".f32", "(.int 16)" } },
     .{ .name = "@\"\\01air.rsqrt.f32\"", .prim = "(.rsqrt .f32)", .ret = ".f32", .args = &.{".f32"} },
     .{ .name = "@\"\\01air.wg.barrier\"", .prim = ".wgBarrier", .ret = "void", .args = &.{"(.int 32)"} },
+    .{ .name = "@llvm.fmuladd.f32", .prim = "(.fmuladd .f32)", .ret = ".f32", .args = &.{ ".f32", ".f32", ".f32" } },
 };
 
 fn eq(a: S, b: S) bool {

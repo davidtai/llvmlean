@@ -208,6 +208,7 @@ test "every translation rule: expected Lean term, and a mutation changes it" {
         .{ "  %r = tail call noundef float @\"\\01air.simd_sum.f32\"(float noundef %x) #1", ".call (.simdSum .f32) [(.reg 2)]", "  %r = tail call noundef float @\"\\01air.rsqrt.f32\"(float noundef %x) #1" },
         .{ "  %r = call float @\"\\01air.simd_broadcast.f32\"(float %x, i16 noundef zeroext 0)", ".call (.simdBroadcast .f32) [(.reg 2), (.int 16 0)]", "  %r = call float @\"\\01air.simd_broadcast.f32\"(float %x, i16 1)" },
         .{ "  call void @\"\\01air.wg.barrier\"(i32 2)", "(none, .call .wgBarrier [(.int 32 2)])", "  call void @\"\\01air.wg.barrier\"(i32 1)" },
+        .{ "  %r = call float @llvm.fmuladd.f32(float %x, float 2.000000e+00, float %x)", ".call (.fmuladd .f32) [(.reg 2), (.flt .f32 1073741824), (.reg 2)]", "  %r = call float @llvm.fmuladd.f32(float 2.000000e+00, float %x, float %x)" },
     };
     for (rules) |r| try expectRule(a, r[0], r[1], r[2]);
 }
@@ -278,8 +279,10 @@ test "anything outside the subset fails: no default leaf, no dropped construct" 
     try expectReject(a, "  %r = phi nsz float [ %x, %0 ]", error.FastMathFlag);
     try expectReject(a, "  %r = fneg fast float %x", error.FastMathFlag);
 
-    // Only the listed callees exist (llvmlean#1 finding: llvm.fmuladd, air.fast_*).
-    try expectReject(a, "  %r = call float @llvm.fmuladd.f32(float %x, float %x, float %x)", error.UnknownCallee);
+    // Only the listed callees exist (llvmlean#1 finding: air.fast_*). llvm.fmuladd is an opaque
+    // primitive of its own, never `fadd(fmul)`; other llvm intrinsics fail.
+    try expectReject(a, "  %r = call float @llvm.fma.f32(float %x, float %x, float %x)", error.UnknownCallee);
+    try expectReject(a, "  %r = call bfloat @llvm.fmuladd.bf16(bfloat %b, bfloat %b, bfloat %b)", error.UnknownCallee);
     try expectReject(a, "  %r = call float @air.fast_exp.f32(float %x)", error.UnknownCallee);
     try expectReject(a, "  %r = call float @\"\\01air.fast_rsqrt.f32\"(float %x)", error.UnknownCallee);
     try expectReject(a, "  %r = call float @\"\\01air.rsqrt.f32\"(float %x, float %x)", error.Malformed);

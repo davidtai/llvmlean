@@ -13,12 +13,13 @@ The translation is exact or it fails. Each accepted LLVM construct prints as one
   - `load`, `store` and `getelementptr` in address spaces 0-3;
   - `extractelement` and `insertelement`;
   - `br` and `ret void`;
-  - calls to the listed Apple primitives only (`air.simd_sum.f32`, `air.simd_broadcast.f32`, `air.rsqrt.f32`, `air.wg.barrier`).
+  - calls to the listed primitives only: `air.simd_sum.f32`, `air.simd_broadcast.f32`, `air.rsqrt.f32`, `air.wg.barrier`, and `llvm.fmuladd.f32` (its own opaque operation, since the compiler may fuse it or not).
 - **`lean/Llvmlean/Ir.lean`**: the Lean syntax of that subset.
 - **`lean/Llvmlean/Sem.lean`**: an interpreter for one threadgroup.
   - Integers follow LLVM exactly, including poison.
-  - Floats are terms over the inputs. Every operation and every rounding point (`fpext`, `fptrunc`) is a node, so two kernels have equal terms only if they compute the same operations in the same order with the same rounding points.
-  - Apple primitives are opaque nodes.
+  - Floats live in a `FloatModel` (a carrier and monadic operations, each given the instruction's `InstLoc`). In the `Free` model, values are terms over the inputs (`FT = node Head args`). Every operation and every rounding point (`fpext`, `fptrunc`) is a node, so two kernels have equal terms only if they compute the same operations in the same order with the same rounding points.
+  - Apple primitives and `fmuladd` are opaque operations of the model.
+  - Errors carry the thread and the `InstLoc`.
   - A run fails instead of guessing on any of these: poison stored, branched on or used as an address; an out-of-bounds or misaligned access; a read of uninitialized threadgroup memory; a data race; a barrier or simdgroup collective that is not reached uniformly.
 - **`root.zig`**: module scanner, `!dbg` locations, and the standalone fast-math auditor.
 - **`extract.zig`**: the CLI:
