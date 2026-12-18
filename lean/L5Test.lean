@@ -39,35 +39,39 @@ def exportFile : String := "RmsNorm.lean"
 
 -- A duplicate field, an unknown field and an unknown constructor are compile errors.
 /--
-error: Field `chip` has already been specified
+error: field `chip` has already been specified
 -/
 #guard_msgs in
 example : Binding.Device := { Vendored.device with chip := "a", chip := "b" }
 
 /--
-error: 'note' is not a field of structure 'Llvmlean.Binding.Device'
+error: `note` is not a field of structure `Binding.Device`
 -/
 #guard_msgs in
 example : Binding.Device := { Vendored.device with note := "x" }
 
 /--
 error: Unknown constant `Llvmlean.Binding.Origin.measured`
+
+Note: Inferred this name from the expected resulting type of `.measured`:
+  Binding.Origin
 -/
 #guard_msgs in
 example : Binding.Device := { Vendored.device with maxThreadsPerGroupOrigin := .measured }
 
--- `Vendored` checks each module's schema with `rfl`; another schema does not check.
-/--
-error: The rfl tactic failed. Possible reasons:
-- The goal is not a reflexive relation (neither `=` nor a relation with a @[refl] lemma).
-- The arguments of the relation are not equal.
-Try using the reflexivity lemma for your relation explicitly, e.g. `exact Eq.refl _` or
-`exact HEq.rfl` etc.
-⊢ "quicksilver/homology-binding-parsed/v1" = Binding.exportSchema
--/
-#guard_msgs in
-example : ({ Bindings.RmsNorm.exported with schema := "quicksilver/homology-binding-parsed/v1" } : Binding.Export).schema
-    = Binding.exportSchema := by rfl
+-- `Vendored` checks each module's schema with `rfl`: the vendored schema checks, another does
+-- not elaborate.
+example : Bindings.RmsNorm.exported.schema = Binding.exportSchema := rfl
+example : True := by
+  fail_if_success
+    have : ({ Bindings.RmsNorm.exported with schema := "quicksilver/homology-binding-parsed/v1" } : Binding.Export).schema
+      = Binding.exportSchema := rfl
+  trivial
+example : True := by
+  fail_if_success
+    have : ({ Vendored.device with schema := "quickdevice/probe-lean/v0" } : Binding.Device).schema
+      = Binding.deviceSchema := rfl
+  trivial
 
 -- A float is its exact bit pattern: -0.0 keeps its sign.
 #guard (Binding.FloatBits.bf16 0x8000).bits == 0x8000 && (Binding.FloatBits.f32 0x80000000).bits == 0x80000000
@@ -447,10 +451,10 @@ def litFills (plan : Binding.Plan) (key vname : String) : List (FTy × Nat × Na
       throw (IO.userError s!"single-row domain {d.text}")
   -- A constant buffer holds the export's bits on both sides: 1.0, and -0.0 with its sign.
   unless litFills base alignedE "unweighted" == [(.bf16, 1, 0x3F80), (.bf16, 1, 0x3F80)] do
-    throw (IO.userError s!"const fills: {litFills base alignedE "unweighted"}")
+    throw (IO.userError s!"const fills: {repr (litFills base alignedE "unweighted")}")
   let negZero ← resolveEx (modVariant ex0 alignedE "unweighted" (setBuf "w" (.const (.bf16 0x8000) 1 (some "w"))))
   unless litFills negZero alignedE "unweighted" == [(.bf16, 1, 0x8000), (.bf16, 1, 0x8000)] do
-    throw (IO.userError s!"-0.0 fills: {litFills negZero alignedE "unweighted"}")
+    throw (IO.userError s!"-0.0 fills: {repr (litFills negZero alignedE "unweighted")}")
   -- A constant buffer of another format than its MLX buffer is refused.
   expectRefused "f32 const in a bf16 buffer" (modVariant ex0 alignedE "unweighted" (setBuf "w" (.const (.f32 0x3F800000) 1 (some "w"))))
     "const_buffer type differs"
@@ -506,8 +510,8 @@ def litFills (plan : Binding.Plan) (key vname : String) : List (FTy × Nat × Na
   let big (n : Nat) := modVariant ex0 alignedE "weighted" (setScalar "w_stride" (.num n))
   expectRefused "scalar 2^31" (big (2 ^ 31)) "literal 2147483648 in scalar"
   expectRefused "scalar 2^31 bound" (big (2 ^ 31)) i32Bound
-  expectRefused "domain 2^31" (modEntry ex0 tailE fun e => { e with domain :=
-      .and [.cmp .le H (.num 4096), .cmp .ne (.binop .mod H (.num (2 ^ 31))) (.num 0), atom] })
+  let bigDomain : Expr.Ex := .and [.cmp .le H (.num 4096), .cmp .ne (.binop .mod H (.num (2 ^ 31))) (.num 0), atom]
+  expectRefused "domain 2^31" (modEntry ex0 tailE fun e => { e with domain := bigDomain })
     "literal 2147483648 in domain"
   expectRefused "precondition 2^40" (modVariant ex0 alignedE "weighted" fun v => { v with preconditions :=
       (.cmp .ne (.var "p.has_weight") (.num (2 ^ 40))) :: v.preconditions.tail })
@@ -648,14 +652,15 @@ def runnerOf (p : Pair) (f : Func) : Cases.Runner :=
     throw (IO.userError "the looped launch region")
   -- The atom reads the builtin by its role: under another QS argument name in the builtin rows,
   -- the same atom over that name means the same; over a name no row gives, it does not evaluate.
-  let renamed := modEntry ex0 alignedE fun e => { e with
-    domain := .and [.cmp .le H (.num 4096), .cmp .eq (.binop .mod H (.num 4)) (.num 0),
-      .cmp .ge (.binop .mul (.var "threads") (.num 4)) H],
-    builtins := e.builtins.map fun r => if r.role == "threads_per_threadgroup" then { r with qsParam := some "threads" } else r }
+  let threadsAtom : Expr.Ex := .cmp .ge (.binop .mul (.var "threads") (.num 4)) H
+  let renamedDomain : Expr.Ex := .and [.cmp .le H (.num 4096), .cmp .eq (.binop .mod H (.num 4)) (.num 0), threadsAtom]
+  let renameRow (r : Binding.BuiltinRow) : Binding.BuiltinRow :=
+    if r.role == "threads_per_threadgroup" then { r with qsParam := some "threads" } else r
+  let renamed := modEntry ex0 alignedE fun e => { e with domain := renamedDomain, builtins := e.builtins.map renameRow }
   let rp ← pairPlan (← resolveEx renamed) single
   unless !Cases.inScope rp k0 low && Cases.inScope rp k0 s0 do throw (IO.userError "the atom under a renamed builtin")
-  let unnamed := modEntry ex0 alignedE fun e => { e with
-    domain := .and [.cmp .le H (.num 4096), .cmp .ge (.binop .mul (.var "threads") (.num 4)) H] }
+  let unnamedDomain : Expr.Ex := .and [.cmp .le H (.num 4096), threadsAtom]
+  let unnamed := modEntry ex0 alignedE fun e => { e with domain := unnamedDomain }
   let up ← pairPlan (← resolveEx unnamed) single
   let u0 := Cases.run up k0 (runnerOf single (qsFunc single)) s0
   unless Cases.inScope up k0 s0 && u0.verdict == .unsupported && contains u0.detail "name `threads`" do
@@ -681,8 +686,8 @@ def runnerOf (p : Pair) (f : Func) : Cases.Runner :=
   let d := Cases.run (← withPre (.cmp .eq (.var "threadgroup_dim_y") (.num 1))) k0 (runnerOf single (qsFunc single)) s0
   unless d.verdict == .unsupported && contains d.detail "name `threadgroup_dim_y`" do
     throw (IO.userError s!"unknown name: {d.verdict.name} {d.detail}")
-  let unk ← pairPlan (← resolveEx (modEntry ex0 alignedE fun e => { e with domain :=
-    .and [.cmp .le H (.num 4096), .cmp .eq (.binop .mod (.var "p.Q") (.num 4)) (.num 0), atom] })) single
+  let qDomain : Expr.Ex := .and [.cmp .le H (.num 4096), .cmp .eq (.binop .mod (.var "p.Q") (.num 4)) (.num 0), atom]
+  let unk ← pairPlan (← resolveEx (modEntry ex0 alignedE fun e => { e with domain := qDomain })) single
   let u := Cases.run unk k0 (runnerOf single (qsFunc single)) s0
   unless u.verdict == .unsupported && contains u.detail "`p.Q`" do
     throw (IO.userError s!"unknown name in a domain: {u.verdict.name} {u.detail}")
@@ -690,8 +695,8 @@ def runnerOf (p : Pair) (f : Func) : Cases.Runner :=
   -- is not counted outside the claimed scope. (No other domain of the pair holds at either shape.)
   unless Cases.inScope unk k0 s0 && contains u.detail "((p.Q % 4) == 0)" && contains u.detail "does not evaluate" do
     throw (IO.userError s!"a domain that does not evaluate: in scope {Cases.inScope unk k0 s0}, {u.detail}")
-  let byZero ← pairPlan (← resolveEx (modEntry ex0 tailE fun e => { e with domain :=
-    .and [.cmp .le H (.num 4096), .cmp .ne (.binop .div H (.num 0)) (.num 0)] })) single
+  let zeroDomain : Expr.Ex := .and [.cmp .le H (.num 4096), .cmp .ne (.binop .div H (.num 0)) (.num 0)]
+  let byZero ← pairPlan (← resolveEx (modEntry ex0 tailE fun e => { e with domain := zeroDomain })) single
   let bz := Cases.run byZero k0 (runnerOf single (qsFunc single)) { big with H := 4097 }
   unless Cases.inScope byZero k0 { big with H := 4097 } && bz.verdict == .unsupported
       && contains bz.detail "division by zero" && contains bz.detail "(p.H / 0)" do
