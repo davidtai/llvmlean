@@ -63,7 +63,8 @@ structure SpreadInput where
 /-- Legal values of each parameter, as candidates: the smallest legal values, the neighbours of
     the kernels' constants and of the domain boundaries, and powers of two up to the `lsize`
     bound (for `H`, up to `hPowMax`), each within its bound. `tgid` is filtered against `M` per
-    shape. -/
+    shape. `has_weight` takes only 0 and 1: the kernels and the binding test it as a boolean
+    (`p.has_weight != 0`), so other values repeat the case of 1. -/
 def candidates (si : SpreadInput) (param : String) : List Nat :=
   let pool := around (si.consts ++ si.domainLits) ++ pow2Upto si.lsizeMax
   match param with
@@ -71,7 +72,7 @@ def candidates (si : SpreadInput) (param : String) : List Nat :=
   | "M" => dedup ([1] ++ pool) |>.filter fun v => 1 ≤ v && v ≤ si.mCap
   | "lsize" => dedup ([1] ++ pool) |>.filter fun v => 1 ≤ v && v ≤ si.lsizeMax
   | "tgid" => dedup ([0] ++ pool ++ (List.range si.mCap)) |>.filter (· < si.mCap)
-  | "has_weight" => dedup ([0, 1] ++ pool) |>.filter (· < 2 ^ 32)
+  | "has_weight" => [0, 1]
   | "x_align" => (List.range (si.align / max si.elemAlign 1)).map (· * si.elemAlign)
   | _ => []
 

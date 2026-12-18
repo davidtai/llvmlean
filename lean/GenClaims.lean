@@ -1,9 +1,9 @@
 /-
-  `lake exe l5-claims <pairs dir> <lean dir> <device profile sha256> <scope probe sha256> <M bound> <sample size> <seed> <chunks>`:
-  stage 2 of the claim generator. It reads the device profile (`<pairs dir>/quickdevice-probe.json`,
-  whose sha256 `test-lean.sh` has checked and passes in for the report, as it does the admitted
-  scope probe module's). For every kernel pair it
-  computes the spread of shapes, runs the cases in
+  `lake exe l5-claims <pairs dir> <lean dir> <scope probe module> <M bound> <sample size> <seed> <chunks>`:
+  stage 2 of the claim generator. It reads exactly the vendored inputs `<pairs dir>/SHA256SUMS`
+  lists, checking their digests, and the device profile among them; it records the device
+  profile's and the admitted scope probe module's sha256 in the report. A malformed number
+  argument exits with code 2. For every kernel pair it computes the spread of shapes, runs the cases in
   the pair's claimed scope with the compiled evaluator (the code `native_decide` runs), counts
   the others, and writes:
   - `Gen/Proofs/<Family><k>.lean`: one theorem per PROVED case;
@@ -102,11 +102,29 @@ def basePoints (p : Binding.PairPlan) (si : Cases.SpreadInput) (k : Cases.Consts
   if out.detail.length == 0 && out.verdict == .unsupported then IO.eprintln s!"{s.fields}: empty detail"
   pure out
 
+/-- A command-line number: decimal digits only, at least `least`. -/
+def number (what s : String) (least : Nat) : Except String Nat :=
+  match s.toNat? with
+  | some n => if n ≥ least then pure n else throw s!"l5-claims: {what} is {n}, below {least}"
+  | none => throw s!"l5-claims: {what} `{s}` is not a natural number"
+
 def main (args : List String) : IO UInt32 := do
-  let [pairsDir, leanDir, deviceSha, probeSha, mCapS, sampleS, seedS, chunksS] := args | do
-    IO.eprintln "usage: l5-claims <pairs dir> <lean dir> <device profile sha256> <scope probe sha256> <M bound> <sample size> <seed> <chunks>"
+  let [pairsDir, leanDir, probePath, mCapS, sampleS, seedS, chunksS] := args | do
+    IO.eprintln "usage: l5-claims <pairs dir> <lean dir> <scope probe module> <M bound> <sample size> <seed> <chunks>"
     return 2
-  let (mCap, sampleN, seed, chunks) := (mCapS.toNat!, sampleS.toNat!, seedS.toNat!, max chunksS.toNat! 1)
+  let parsed : Except String (Nat × Nat × Nat × Nat) := do
+    pure (← number "M bound" mCapS 1, ← number "sample size" sampleS 0, ← number "seed" seedS 0,
+          ← number "chunks" chunksS 1)
+  if let .error e := parsed then
+    IO.eprintln e
+    return 2
+  let .ok (mCap, sampleN, seed, chunks) := parsed | return 2
+  -- The vendored inputs (exactly SHA256SUMS's list, digests checked here) and the probe module.
+  let files ← Binding.vendored pairsDir
+  let some deviceSha := files.lookup Binding.deviceFile | do
+    IO.eprintln s!"l5-claims: {Binding.deviceFile} is not listed in {Binding.sumsFile}"
+    return 1
+  let probeSha := Sha256.hex (← IO.FS.readBinFile probePath)
   let dev ← Binding.readDevice (System.FilePath.mk pairsDir / Binding.deviceFile)
   IO.println s!"device {dev.deviceId} ({dev.chip}, {dev.gpuFamily}, {dev.driverVersion}): max_threads_per_group {dev.maxThreads} (metal)"
   let plans ← Binding.loadPlans pairsDir Gen.kernels

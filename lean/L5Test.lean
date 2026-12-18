@@ -134,6 +134,45 @@ def deviceOf (text : String) : Option Binding.Device :=
 #guard (deviceOf (profile ", \"max_threads_per_group\": \"512\"" "metal")).isNone
 #guard (deviceOf (profile ", \"max_threads_per_group\": 0" "metal")).isNone
 #guard (deviceOf ((profile ", \"max_threads_per_group\": 512" "metal").replace "\"chip\": \"c\", " "")).isNone
+-- At most 2^16.
+#guard (deviceOf (profile ", \"max_threads_per_group\": 65536" "metal")).map (·.maxThreads) == some 65536
+#guard (deviceOf (profile ", \"max_threads_per_group\": 65537" "metal")).isNone
+#guard (match (Lean.Json.parse (profile ", \"max_threads_per_group\": 1000000" "metal")).toOption.map Binding.device with
+  | some (.error e) => (e.splitOn "1000000").length > 1
+  | _ => false)
+
+/-! ## SHA-256 and the vendored set -/
+
+def hexOf (s : String) : String := Sha256.hex s.toUTF8
+
+#guard hexOf "" == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+#guard hexOf "abc" == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+#guard hexOf "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+  == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+#guard hexOf "abd" != hexOf "abc"
+
+/-- `Binding.vendored` accepts the folder. -/
+def accepts (dir : System.FilePath) : IO Bool := (do discard <| Binding.vendored dir; pure true) <|> pure false
+
+#eval show IO Unit from do
+  let dir ← IO.FS.createTempDir
+  for f in ["rms_norm.json", Binding.deviceFile, Binding.sumsFile] do
+    IO.FS.writeBinFile (dir / f) (← IO.FS.readBinFile ("pairs" / f))
+  unless ← accepts dir do throw (IO.userError "a copy of pairs/ was refused")
+  -- An unlisted JSON file is refused.
+  IO.FS.writeFile (dir / "extra.json") "{}"
+  if ← accepts dir then throw (IO.userError "an unlisted extra.json was accepted")
+  IO.FS.removeFile (dir / "extra.json")
+  -- A listed file that differs is refused.
+  let original ← IO.FS.readBinFile (dir / "rms_norm.json")
+  IO.FS.writeBinFile (dir / "rms_norm.json") (original.push 10)
+  if ← accepts dir then throw (IO.userError "a changed rms_norm.json was accepted")
+  IO.FS.writeBinFile (dir / "rms_norm.json") original
+  unless ← accepts dir do throw (IO.userError "the restored copy was refused")
+  -- A listed file that is missing is refused.
+  IO.FS.removeFile (dir / Binding.deviceFile)
+  if ← accepts dir then throw (IO.userError "a missing device profile was accepted")
+  IO.FS.removeDirAll dir
 
 #eval show IO Unit from do
   let dir ← IO.FS.createTempDir
@@ -348,6 +387,13 @@ def runnerOf (p : Pair) (f : Func) : Cases.Runner :=
   -- A tgid outside the binding's grid is excluded too.
   let t := Cases.run sp k0 (runnerOf single (qsFunc single)) { s0 with tgid := 1 }
   unless t.verdict == .excluded do throw (IO.userError s!"tgid = M: {t.verdict.name} {t.detail}")
+  -- A runner whose MLX kernel is not the binding variant's is UNSUPPORTED.
+  let wrong := Cases.run sp k0 { runnerOf single (qsFunc single) with mlxFunc := mlxFunc looped } s0
+  unless wrong.verdict == .unsupported && contains wrong.detail "generated mlxFunc gives" do
+    throw (IO.userError s!"MLX kernel mismatch: {wrong.verdict.name} {wrong.detail}")
+
+-- has_weight takes 0 and 1 only.
+#guard Cases.candidates (siH 16384) "has_weight" == [0, 1]
 
 /-! ## `theorems.json` agrees with the generated theorems and the report -/
 
@@ -362,24 +408,40 @@ def shapeOf? (j : Lean.Json) : Option Shape :=
   Shape.fieldNames.foldlM (fun s f => (j.getObjValAs? Nat f).toOption.map (s.set f ·)) default
 
 open Lean Meta in
-/-- Problems of a manifest: each row is `{name, module}`; its theorem is in that module and has
-    type `Gen.Pairs.PairClaim .<pair> ⟨n₁, …, n₆⟩` with Nat literals; and the report has that
-    pair and shape as a PROVED case. -/
-def manifestProblems (j report : Json) : MetaM (List String) := do
+/-- The generated theorems: every constant of a `Gen.Proofs.*` module whose type is a
+    `Gen.Pairs.PairClaim`. -/
+def generatedTheorems : MetaM (List Name) := do
   let env ← getEnv
-  let rows ← match j.getObjValAs? (Array Json) "theorems" with
-    | .ok r => pure r.toList
-    | .error e => return [e]
+  let mut out : List Name := []
+  for (m, d) in env.header.moduleNames.toList.zip env.header.moduleData.toList do
+    if (`Gen.Proofs).isPrefixOf m then
+      for n in d.constNames do
+        if let some ci := env.find? n then
+          if ci.type.getAppFn.constName? == some ``Gen.Pairs.PairClaim then out := out ++ [n]
+  pure out
+
+open Lean Meta in
+/-- Problems of a manifest's rows: each row is `{name, module}`; its theorem is in that module and
+    has type `Gen.Pairs.PairClaim .<pair> ⟨n₁, …, n₆⟩` with Nat literals; and the rows, the
+    generated theorems and the report's PROVED cases correspond one to one. -/
+def manifestProblems (rows : List Json) (report : Json) : MetaM (List String) := do
+  let env ← getEnv
   let cases := (report.getObjValAs? (Array Json) "cases").toOption.getD #[]
   if rows.isEmpty then return ["no theorems"]
   let mut out : List String := []
+  let mut claimed : List (String × Shape) := []
+  let names := rows.map fun r => (r.getObjValAs? String "name").toOption.getD ""
+  for n in names do
+    if names.count n > 1 then out := out ++ [s!"{n}: listed {names.count n} times"]
+  for n in ← generatedTheorems do
+    unless names.contains n.toString do out := out ++ [s!"{n}: a generated theorem the manifest does not list"]
   for r in rows do
     let get (k : String) : String := (r.getObjValAs? String k).toOption.getD ""
     let name := get "name"
     match r with
     | .obj kvs => if kvs.toList.map (·.1) != ["module", "name"] then out := out ++ [s!"{name}: keys other than name and module"]
     | _ => out := out ++ ["a row is not an object"]
-    let some ci := env.find? (Name.mkSimple name) | out := out ++ [s!"{name}: no such theorem"]; continue
+    let some ci := env.find? name.toName | out := out ++ [s!"{name}: no such theorem"]; continue
     let ty ← instantiateMVars ci.type
     let args := ty.getAppArgs
     unless ty.getAppFn.constName? == some ``Gen.Pairs.PairClaim && args.size == 2 do
@@ -391,6 +453,7 @@ def manifestProblems (j report : Json) : MetaM (List String) := do
     match args[1]!.getAppFn.constName?, sargs with
     | some ``Llvmlean.Shape.mk, [h, m, l, t, w, x] =>
       let s : Shape := ⟨h, m, l, t, w, x⟩
+      claimed := claimed ++ [(pair, s)]
       let proved := cases.any fun c =>
         (c.getObjValAs? String "pair").toOption == some pair &&
         ((c.getObjVal? "shape").toOption.bind shapeOf?) == some s &&
@@ -400,24 +463,49 @@ def manifestProblems (j report : Json) : MetaM (List String) := do
     let modName := (env.getModuleIdxFor? ci.name).bind fun i => env.header.moduleNames[i.toNat]?
     if modName.map (·.toString) != some (get "module") then
       out := out ++ [s!"{name}: module {modName} against {get "module"}"]
+  for c in cases do
+    if (c.getObjValAs? String "verdict").toOption == some "PROVED" then
+      let pair := (c.getObjValAs? String "pair").toOption.getD ""
+      let s := (c.getObjVal? "shape").toOption.bind shapeOf?
+      let n := (claimed.filter fun (p, t) => p == pair && some t == s).length
+      unless n == 1 do out := out ++ [s!"PROVED case of {pair} at {s.map (·.fields)}: {n} theorems"]
   pure out
+
+/-- A theorem that is not a pair claim, for the manifest check. -/
+theorem notAClaim : True := trivial
+
+def hasProblem (ps : List String) (sub : String) : Bool := ps.any fun p => (p.splitOn sub).length > 1
 
 open Lean Meta in
 #eval show MetaM Unit from do
   let j ← IO.ofExcept (Json.parse (← IO.FS.readFile "theorems.json"))
   let report ← IO.ofExcept (Json.parse (← IO.FS.readFile "l5-report.json"))
-  let ps ← manifestProblems j report
+  let rows := ((j.getObjValAs? (Array Json) "theorems").toOption.getD #[]).toList
+  let ps ← manifestProblems rows report
   unless ps.isEmpty do throwError "theorems.json: {ps}"
+  unless (← generatedTheorems).length == rows.length do throwError "the generated theorems are not the rows"
+  -- No rows at all.
+  unless (← manifestProblems [] report) == ["no theorems"] do throwError "an empty manifest was not refused"
+  -- A missing row, and a repeated row, are refused.
+  unless hasProblem (← manifestProblems rows.tail report) "does not list" do throwError "a missing row was not caught"
+  unless hasProblem (← manifestProblems (rows.head! :: rows) report) "listed 2 times" do throwError "a repeated row was not caught"
+  -- A row naming a theorem whose type is not a pair claim is refused.
+  let other := Json.mkObj [("module", "L5Test"), ("name", "L5Test.notAClaim")]
+  unless hasProblem (← manifestProblems (rows ++ [other]) report) "type is not Gen.Pairs.PairClaim" do
+    throwError "a theorem of another type was not caught"
   -- Mutations of one row, or of the report, must each be caught.
-  let rows := (j.getObjValAs? (Array Json) "theorems").toOption.getD #[]
-  let row := rows[0]!
-  let one (r : Json) := Json.mkObj [("theorems", Json.arr #[r])]
+  let row := rows.head!
   for (k, v) in [("module", "Gen.Pairs"), ("name", "rms_norm_none"), ("proved_shape", "H=1")] do
-    if (← manifestProblems (one (row.setObjVal! k (Json.str v))) report).isEmpty then
+    if (← manifestProblems (rows.tail ++ [row.setObjVal! k (Json.str v)]) report).isEmpty then
       throwError "theorems.json mutation {k} := {v} was not caught"
   let cases := (report.getObjValAs? (Array Json) "cases").toOption.getD #[]
   let demoted := Json.mkObj [("cases", Json.arr (cases.map fun c =>
     if (c.getObjValAs? String "verdict").toOption == some "PROVED" then c.setObjVal! "verdict" (Json.str "DIFFERENT") else c))]
-  if (← manifestProblems (one row) demoted).isEmpty then throwError "a theorem without a PROVED case was not caught"
+  unless hasProblem (← manifestProblems rows demoted) "no PROVED case" do
+    throwError "a theorem without a PROVED case was not caught"
+  -- A PROVED case without its theorem is refused.
+  let extra := Json.mkObj [("cases", Json.arr (cases.push (Json.mkObj [("pair", "qs_rms_norm_mlx_bf16__rmsbfloat16"),
+    ("verdict", "PROVED"), ("shape", Json.mkObj (({ s0 with H := 3 } : Shape).fields.map fun (n, v) => (n, (v : Json))))])))]
+  unless hasProblem (← manifestProblems rows extra) "0 theorems" do throwError "a PROVED case without a theorem was not caught"
 
 end L5Test

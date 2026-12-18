@@ -49,10 +49,15 @@ start=$SECONDS
 lake exe l5-pairs pairs Gen/Pairs.lean
 echo "l5-pairs: $((SECONDS - start)) s (build and run)"
 start=$SECONDS
-device_sha=$(shasum -a 256 pairs/quickdevice-probe.json | cut -d' ' -f1)
-probe_sha=$(shasum -a 256 "$dir/admission/air/$probe" | cut -d' ' -f1)
-lake exe l5-claims pairs . "$device_sha" "$probe_sha" "${L5_M_BOUND:-3}" "${L5_SAMPLE:-16}" "${L5_SEED:-1}" "${L5_CHUNKS:-4}"
+lake exe l5-claims pairs . "$dir/admission/air/$probe" "${L5_M_BOUND:-3}" "${L5_SAMPLE:-16}" "${L5_SEED:-1}" "${L5_CHUNKS:-4}"
 echo "l5-claims: $((SECONDS - start)) s (build and run)"
+# A malformed or out-of-range number argument exits 2 with a message, before any work.
+for bad in "x 16 1 4" "3 -1 1 4" "0 16 1 4" "3 16 1 0" "3 16 1e3 4"; do
+    rc=0
+    # shellcheck disable=SC2086
+    lake exe l5-claims pairs . "$dir/admission/air/$probe" $bad > "$work/bad.log" 2>&1 || rc=$?
+    [[ $rc -eq 2 ]] || { echo "l5-claims with numbers '$bad' exited $rc, not 2" >&2; cat "$work/bad.log" >&2; exit 1; }
+done
 start=$SECONDS
 lake build
 echo "lake build: $((SECONDS - start)) s"

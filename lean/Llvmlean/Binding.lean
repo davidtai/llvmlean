@@ -14,6 +14,7 @@ import Lean.Data.Json
 import Std.Data.TreeMap.Raw
 import Llvmlean.Claim
 import Llvmlean.Expr
+import Llvmlean.Sha256
 
 namespace Llvmlean.Binding
 
@@ -577,14 +578,18 @@ structure Device where
   deriving Repr, BEq
 
 /-- Reads a quickdevice profile (`quickdevice probe --json --no-overlay`): the device identity
-    and `max_threads_per_group`, which must be a positive number measured on the device
-    (provenance `metal`). Any missing field or other provenance fails. -/
+    and `max_threads_per_group`, which must be a number from 1 to 2^16 measured on the device
+    (provenance `metal`). Any missing field, value outside that range or other provenance
+    fails. -/
 def device (j : Json) : Except String Device := do
   let need (k : String) : Except String String := match j.getObjValAs? String k with
     | .ok s => pure s
     | .error _ => throw s!"device profile: no string field `{k}`"
   let maxThreads ← match j.getObjValAs? Nat "max_threads_per_group" with
-    | .ok n => if n == 0 then throw "device profile: max_threads_per_group is 0" else pure n
+    | .ok n =>
+      if n == 0 then throw "device profile: max_threads_per_group is 0"
+      else if n > 2 ^ 16 then throw s!"device profile: max_threads_per_group {n} is above 2^16"
+      else pure n
     | .error _ => throw "device profile: no natural-number field `max_threads_per_group`"
   let prov ← match (j.getObjVal? "provenance").bind (·.getObjValAs? String "max_threads_per_group") with
     | .ok p => pure p
@@ -598,20 +603,44 @@ def readDevice (path : System.FilePath) : IO Device := do
   unless ← path.pathExists do throw (IO.userError s!"device profile {path} is absent")
   IO.ofExcept (device (← IO.ofExcept (Json.parse (← IO.FS.readFile path))))
 
-/-- The binding files of a folder (`*.json`), in name order, each with the family it names (the
-    file's stem). Other JSON files (the device profile) are named in `exclude`. -/
-def bindingFiles (dir : System.FilePath) (exclude : List String) : IO (List (String × System.FilePath)) := do
-  let es ← dir.readDir
-  let fs := (es.toList.filter fun e => e.path.extension == some "json" && !exclude.contains e.fileName).map fun e =>
-    (e.path.fileStem.getD "", e.path)
-  pure (fs.toArray.qsort (fun a b => a.1 < b.1)).toList
-
 /-- The device profile's file name in the bindings folder. -/
 def deviceFile : String := "quickdevice-probe.json"
 
+/-- The list of the vendored inputs in the bindings folder. -/
+def sumsFile : String := "SHA256SUMS"
+
+/-- The vendored inputs of a folder: exactly the files its `SHA256SUMS` lists (lines
+    `<sha256>  <name>`), each present with that digest (computed here). A listed file that is
+    missing or differs, a malformed line, or any `*.json` of the folder that is not listed
+    refuses the run. Returns each name with its digest, in list order. -/
+def vendored (dir : System.FilePath) : IO (List (String × String)) := do
+  let text ← IO.FS.readFile (dir / sumsFile)
+  let rows ← ((text.splitOn "\n").filter (!·.isEmpty)).mapM fun l =>
+    match l.splitOn "  " with
+    | [sha, name] =>
+      if sha.length == 64 && sha.all (fun c => c.isDigit || ('a' ≤ c && c ≤ 'f')) && !name.isEmpty && !name.contains '/'
+      then pure (name, sha) else throw (IO.userError s!"{sumsFile}: malformed line `{l}`")
+    | _ => throw (IO.userError s!"{sumsFile}: malformed line `{l}`")
+  for (name, sha) in rows do
+    let p := dir / name
+    unless ← p.pathExists do throw (IO.userError s!"vendored file {name} is listed in {sumsFile} but missing")
+    let got := Sha256.hex (← IO.FS.readBinFile p)
+    unless got == sha do throw (IO.userError s!"vendored file {name} has sha256 {got}, {sumsFile} lists {sha}")
+  for e in ← dir.readDir do
+    if e.path.extension == some "json" && !rows.any (·.1 == e.fileName) then
+      throw (IO.userError s!"{e.fileName} is not listed in {sumsFile}")
+  pure rows
+
+/-- The binding files of a folder: the vendored `*.json` other than the device profile, in name
+    order, each with the family it names (the file's stem). -/
+def bindingFiles (dir : System.FilePath) : IO (List (String × System.FilePath)) := do
+  let fs := ((← vendored dir).filter fun (n, _) => n.endsWith ".json" && n != deviceFile).map fun (n, _) =>
+    ((System.FilePath.mk n).fileStem.getD "", dir / n)
+  pure (fs.toArray.qsort (fun a b => a.1 < b.1)).toList
+
 /-- Reads and resolves every binding of a folder against the kernels. -/
 def loadPlans (dir : System.FilePath) (kernels : List Kernel) : IO (List Plan) := do
-  let plans ← (← bindingFiles dir [deviceFile]).mapM fun (family, path) => do
+  let plans ← (← bindingFiles dir).mapM fun (family, path) => do
     let json ← IO.ofExcept (Json.parse (← IO.FS.readFile path))
     match resolve family json kernels with
     | .ok p => pure p
