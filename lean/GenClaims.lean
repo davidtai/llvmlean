@@ -1,7 +1,8 @@
 /-
-  `lake exe l5-claims <pairs dir> <lean dir> <device profile sha256> <M bound> <sample size> <seed> <chunks>`:
+  `lake exe l5-claims <pairs dir> <lean dir> <device profile sha256> <scope probe sha256> <M bound> <sample size> <seed> <chunks>`:
   stage 2 of the claim generator. It reads the device profile (`<pairs dir>/quickdevice-probe.json`,
-  whose sha256 `test-lean.sh` has checked and passes in for the report). For every kernel pair it
+  whose sha256 `test-lean.sh` has checked and passes in for the report, as it does the admitted
+  scope probe module's). For every kernel pair it
   computes the spread of shapes, runs the cases in
   the pair's claimed scope with the compiled evaluator (the code `native_decide` runs), counts
   the others, and writes:
@@ -102,8 +103,8 @@ def basePoints (p : Binding.PairPlan) (si : Cases.SpreadInput) (k : Cases.Consts
   pure out
 
 def main (args : List String) : IO UInt32 := do
-  let [pairsDir, leanDir, deviceSha, mCapS, sampleS, seedS, chunksS] := args | do
-    IO.eprintln "usage: l5-claims <pairs dir> <lean dir> <device profile sha256> <M bound> <sample size> <seed> <chunks>"
+  let [pairsDir, leanDir, deviceSha, probeSha, mCapS, sampleS, seedS, chunksS] := args | do
+    IO.eprintln "usage: l5-claims <pairs dir> <lean dir> <device profile sha256> <scope probe sha256> <M bound> <sample size> <seed> <chunks>"
     return 2
   let (mCap, sampleN, seed, chunks) := (mCapS.toNat!, sampleS.toNat!, seedS.toNat!, max chunksS.toNat! 1)
   let dev ← Binding.readDevice (System.FilePath.mk pairsDir / Binding.deviceFile)
@@ -148,7 +149,7 @@ def main (args : List String) : IO UInt32 := do
           ("UNSUPPORTED", (counts[3]! : Json))]),
         ("lsize_bound", Json.mkObj [("value", (lsizeMax : Json)), ("source", boundSource)]),
         ("scope_constant", Json.mkObj [("value", (plan.scopeLimit : Json)),
-          ("source", "binding domain text (pending machine source)")]),
+          ("source", s!"MLX defines.h RMS_LOOPED_LIMIT at 266a9bd01 via admitted probe {probeSha}")]),
         ("constants", natsJson si.consts),
         ("bounds", Json.mkObj [("H", ((max si.hCap si.hPowMax : Nat) : Json)), ("H_base_points", (si.hCap : Json)),
           ("H_powers_of_two_up_to", (si.hPowMax : Json)), ("M", (si.mCap : Json)), ("lsize", (si.lsizeMax : Json))]),

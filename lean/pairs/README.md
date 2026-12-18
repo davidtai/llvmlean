@@ -19,8 +19,14 @@ the files against `SHA256SUMS` before it runs the generator.
   weighted and unweighted. The `f32` entries and `qs_rms_norm_bf16` are skipped and listed as
   skipped in the report.
 - A pair's claimed scope is the union of its entries' domains. The scope constant (4096 for
-  RMSNorm) is read from the domains' text (`Binding.scopeLimit`) until a machine source is
-  settled.
+  RMSNorm) is MLX's `RMS_LOOPED_LIMIT`, measured by running the admitted probe kernel
+  (`admission/probe/`, `admission/air/mlx_rms_looped_limit.mlxflags.ll`) in the interpreter
+  (`Binding.scopeLimit`). The literal the domains state must equal it; otherwise every variant
+  is UNSUPPORTED, naming both.
+- Pair ids: `<qs kernel>__<mlx AIR function name>`, and `<qs kernel>_op<N>__<mlx AIR function
+  name>` for a homology switch-arm entry (`<qs kernel>[op=<N>:<name>]`). Any byte outside
+  `[A-Za-z0-9_]` is written `_x` and two lowercase hex digits (`Binding.pairId`). A duplicate
+  id, or one that does not start with a letter, refuses the run.
 - `quickdevice-probe.json`: the device identity and `max_threads_per_group`, which must have
   provenance `metal` (measured on the device). A missing file or field, or another provenance,
   fails. The `lsize` bound of a pair is the minimum of this device maximum and the kernels'

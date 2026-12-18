@@ -14,7 +14,7 @@ def main (args : List String) : IO UInt32 := do
     return 2
   let plans ← Binding.loadPlans pairsDir Gen.kernels
   for p in plans do
-    IO.println s!"{p.family}: QS kernel {p.qs.func.name}, launch alignment {p.align}, scope constant {p.scopeLimit} (binding domain text)"
+    IO.println s!"{p.family}: QS kernel {p.qs.func.name}, launch alignment {p.align}, scope constant {p.scopeLimit} (measured by the probe kernel {Binding.scopeProbeKernel})"
     for q in p.pairs do
       IO.println s!"  pair {q.id}"
       for v in q.variants do

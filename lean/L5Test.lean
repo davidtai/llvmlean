@@ -51,14 +51,29 @@ def lsizeExpr := "min(max(32 * ceil(p.H / 128), 32), 1024)"
 #guard (Expr.parse "p.H >").toOption.isNone
 #guard (Expr.parse "p.H > 4096 4097").toOption.isNone
 
-/-! ## The scope constant: one literal the domains order a shape field against -/
+/-! ## The scope constant: measured by the probe kernel; the domains' literal is checked -/
 
 def parseAll (xs : List String) : List Expr.Ex := xs.filterMap (Expr.parse · |>.toOption)
 
-#guard (Binding.scopeLimit (parseAll ["p.H > 4096", "p.H <= 4096 && (p.H % 4 == 0)", "p.H <= 4096 && (p.H % 4 != 0)"])).toOption == some 4096
-#guard (Binding.scopeLimit (parseAll ["p.H > 5000", "p.H <= 4096 && (p.H % 4 == 0)"])).toOption == none
-#guard (Binding.scopeLimit (parseAll ["p.H % 4 == 0"])).toOption == none
-#guard (Binding.scopeLimit (parseAll ["4096 >= p.H"])).toOption == some 4096
+-- The probe (MLX's RMS_LOOPED_LIMIT, admitted and translated) runs in the interpreter.
+#guard (Binding.scopeLimit mlxRmsLoopedLimitProbe).toOption == some 4096
+
+/-- The probe with every stored integer constant replaced by `n`. -/
+def probeStoring (n : Nat) : Func :=
+  { mlxRmsLoopedLimitProbe with blocks := mlxRmsLoopedLimitProbe.blocks.map fun b =>
+      { b with insts := b.insts.map fun
+        | (d, .store t (.int w _) p al) => (d, .store t (.int w n) p al)
+        | x => x } }
+
+#guard (Binding.scopeLimit (probeStoring 4000)).toOption == some 4000
+-- A probe that stores nothing, or has another argument, fails closed.
+#guard (Binding.scopeLimit { mlxRmsLoopedLimitProbe with blocks := mlxRmsLoopedLimitProbe.blocks.map fun b => { b with insts := #[] } }).toOption == none
+#guard (Binding.scopeLimit { mlxRmsLoopedLimitProbe with argTypes := #["float"] }).toOption == none
+
+#guard (Binding.domainLimit (parseAll ["p.H > 4096", "p.H <= 4096 && (p.H % 4 == 0)", "p.H <= 4096 && (p.H % 4 != 0)"])).toOption == some 4096
+#guard (Binding.domainLimit (parseAll ["p.H > 5000", "p.H <= 4096 && (p.H % 4 == 0)"])).toOption == none
+#guard (Binding.domainLimit (parseAll ["p.H % 4 == 0"])).toOption == none
+#guard (Binding.domainLimit (parseAll ["4096 >= p.H"])).toOption == some 4096
 -- The domain names the constant; other literals stay.
 #guard (parseAll ["p.H <= 4096 && (p.H % 4 == 0)"]).map (Expr.Ex.text ∘ Binding.withScopeLimit 4096)
   == ["((p.H <= scope_limit) && ((p.H % 4) == 0))"]
@@ -68,10 +83,32 @@ def parseAll (xs : List String) : List Expr.Ex := xs.filterMap (Expr.parse · |>
 
 def ctorId (p : Pair) : String := ((reprStr p).splitOn ".").getLast!
 
-#guard Binding.pairId qsRmsNormBf16 mlxRmsLoopedBf16 == "qs_rms_norm_mlx_bf16__rms_loopedbfloat16"
-#guard Binding.pairId qsRmsNormBf16 mlxRmsSingleRowBf16 != Binding.pairId qsRmsNormBf16 mlxRmsLoopedBf16
+#guard Binding.pairId qsRmsNormBf16.name mlxRmsLoopedBf16.name none == "qs_rms_norm_mlx_bf16__rms_loopedbfloat16"
+#guard Binding.pairId qsRmsNormBf16.name mlxRmsSingleRowBf16.name none != Binding.pairId qsRmsNormBf16.name mlxRmsLoopedBf16.name none
 #guard Gen.Pairs.Pair.family.all fun (p, fam) =>
-  fam == "rms_norm" && ctorId p == Binding.pairId (qsFunc p) (mlxFunc p)
+  fam == "rms_norm" && ctorId p == Binding.pairId (qsFunc p).name (mlxFunc p).name none
+
+-- Homology switch-arm rows: `<qs kernel>_op<N>__<mlx function>`.
+#guard Binding.switchArm "qs_unary_bf16[op=0:exp]" == some 0
+#guard Binding.switchArm "qs_unary_bf16[op=12:tanh]" == some 12
+#guard Binding.switchArm "qs_rms_norm_mlx_bf16[path=looped]" == none
+#guard Binding.pairId "qs_unary_bf16" "v_Expbfloat16bfloat16" (Binding.switchArm "qs_unary_bf16[op=0:exp]")
+  == "qs_unary_bf16_op0__v_Expbfloat16bfloat16"
+#guard Binding.pairId "qs_unary_bf16" "v_Expbfloat16bfloat16" (some 1) != "qs_unary_bf16_op0__v_Expbfloat16bfloat16"
+
+-- One escape rule: a byte outside [A-Za-z0-9_] is `_x` and two lowercase hex digits.
+#guard Binding.pairId "qs.k" "mlx-k" none == "qs_x2ek__mlx_x2dk"
+#guard Binding.pairId "q«" "m" none == "q_xc2_xab__m"
+#guard Binding.pairId "qs_k" "mlx_k" none == "qs_k__mlx_k"
+#guard Binding.pairId "qs.k" "mlx-k" none != Binding.pairId "qs_k" "mlx_k" none
+
+-- Duplicates and ids that do not start with a letter refuse the run.
+#guard (Binding.checkPairIds ["a__b", "a__c"]).toOption.isSome
+#guard (Binding.checkPairIds ["a__b", "a__b"]).toOption.isNone
+#guard (Binding.checkPairIds ["a1__b"]).toOption.isSome
+#guard (Binding.checkPairIds ["1a__b"]).toOption.isNone
+#guard (Binding.checkPairIds [Binding.pairId "1qs" "m" none]).toOption.isNone
+#guard (Binding.checkPairIds ["_a__b"]).toOption.isNone
 
 open Lean Meta in
 #eval show MetaM Unit from do
@@ -206,6 +243,24 @@ def pairPlan (plan : Binding.Plan) (p : Pair) : IO Binding.PairPlan :=
   let rs := refusals (← resolveText (text.replace "\"value\": 1.0" "\"value\": 0.1"))
   unless rs.length == 3 && rs.all (contains · "const_buffer value") do
     throw (IO.userError s!"const_buffer 0.1: {rs}")
+  -- A switch-arm entry key gives the `_op<N>` pair id.
+  let arm ← resolveText (text.replace "\"qs_rms_norm_mlx_bf16[path=looped]\"" "\"qs_rms_norm_mlx_bf16[op=3:looped]\"")
+  unless (arm.pairs.map (·.id)).contains "qs_rms_norm_mlx_bf16_op3__rms_loopedbfloat16" do
+    throw (IO.userError s!"switch arm: {arm.pairs.map (·.id)}")
+  -- The generator refuses a duplicate pair id.
+  unless (Generate.pairsModule [base] "Gen.Kernels").toOption.isSome do throw (IO.userError "one plan refused")
+  unless (Generate.pairsModule [base, base] "Gen.Kernels").toOption.isNone do throw (IO.userError "a duplicate pair id was generated")
+  -- A probe that measures another constant than the domains state refuses every variant, naming both.
+  let kernels := Gen.kernels.map fun k =>
+    if k.func.name == Binding.scopeProbeKernel then { k with func := probeStoring 4000 } else k
+  let other ← IO.ofExcept (Binding.resolve "rms_norm" (← IO.ofExcept (Lean.Json.parse text)) kernels)
+  let ms := refusals other
+  unless ms.length == 6 && ms.all (fun m => contains m "4096" && contains m "4000") && other.scopeLimit == 4000 do
+    throw (IO.userError s!"probe mismatch: {ms}")
+  -- Without the probe kernel there is no scope constant.
+  match Binding.resolve "rms_norm" (← IO.ofExcept (Lean.Json.parse text)) (Gen.kernels.filter (·.func.name != Binding.scopeProbeKernel)) with
+  | .ok _ => throw (IO.userError "resolved without the scope probe")
+  | .error _ => pure ()
 
 /-! ## A mutated QS kernel is DIFFERENT, at the mutated instruction -/
 

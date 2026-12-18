@@ -159,15 +159,48 @@ structure Plan where
   /-- Alignment of the launch's base addresses: the largest alignment any access or parameter
       of the family's kernels requires. -/
   align : Nat
-  /-- The scope constant of the domains (`scopeLimit`); the domains name it `scope_limit`. -/
+  /-- The scope constant, measured by the probe kernel (`scopeLimit`); the domains name it
+      `scope_limit`. -/
   scopeLimit : Nat
   /-- Entries and variants, in binding order. -/
   variants : List (Except Refused Variant)
   /-- Entries whose kernels were not extracted. -/
   skipped : List (String × String)
 
-/-- The id of a kernel pair: `<qs kernel>__<mlx AIR function name>`. -/
-def pairId (qs mlx : Func) : String := qs.name ++ "__" ++ mlx.name
+/-- The switch arm of a homology entry key `<qs kernel>[op=<N>:<name>]`, if the key has one. -/
+def switchArm (entry : String) : Option Nat :=
+  match entry.splitOn "[op=" with
+  | [_, rest] =>
+    let ds := rest.toList.takeWhile Char.isDigit
+    if ds.isEmpty then none else some (String.ofList ds).toNat!
+  | _ => none
+
+/-- One byte of a pair id: a byte of `[A-Za-z0-9_]` stands for itself; any other byte is `_x`
+    followed by its two lowercase hex digits. -/
+def idByte (b : UInt8) : String :=
+  let n := b.toNat
+  let c := Char.ofNat n
+  if n < 128 && (c.isAlphanum || c == '_') then c.toString
+  else
+    let hex := "0123456789abcdef".toList
+    "_x" ++ String.ofList [hex[n / 16]!, hex[n % 16]!]
+
+/-- The id of a kernel pair: `<qs kernel>__<mlx AIR function name>`, and for a homology
+    switch-arm entry (`<qs kernel>[op=<N>:<name>]`) `<qs kernel>_op<N>__<mlx AIR function name>`.
+    The result uses only `[A-Za-z0-9_]`: every other byte of the names' UTF-8 is written `_x`
+    followed by its two lowercase hex digits (`.` is `_x2e`), and nothing else changes. -/
+def pairId (qs mlx : String) (op : Option Nat) : String :=
+  let raw := qs ++ ((op.map fun n => s!"_op{n}").getD "") ++ "__" ++ mlx
+  String.join (raw.toUTF8.toList.map idByte)
+
+/-- Pair ids are Lean constructor names as they are: each starts with a letter, and no two are
+    equal. Any other list of ids refuses the whole run. -/
+def checkPairIds (ids : List String) : Except String Unit := do
+  for id in ids do
+    unless (id.toList.head?.map fun c => c.isAlpha && c.toNat < 128) == some true do
+      throw s!"pair id `{id}` does not start with a letter"
+  let dups := ids.filter fun id => ids.count id > 1
+  unless dups.isEmpty do throw s!"pair id `{dups.head!}` is not unique"
 
 /-- One kernel pair: the QS kernel, one fixed MLX kernel, and the binding entries that pair
     them. The entries' domains together are the pair's claimed scope. -/
@@ -182,14 +215,19 @@ def mlxOf : Except Refused Variant → Option Kernel
   | .ok v => some v.mlx
   | .error r => r.mlx
 
-/-- The family's pairs, one per MLX kernel, in binding order. -/
+def entryOf : Except Refused Variant → String
+  | .ok v => v.entry
+  | .error r => r.entry
+
+/-- The family's pairs, one per pair id (MLX kernel and switch arm), in binding order. -/
 def Plan.pairs (p : Plan) : List PairPlan :=
   p.variants.foldl (fun acc v => match mlxOf v with
     | none => acc
     | some m =>
-      if acc.any (·.mlx.func.name == m.func.name) then
-        acc.map fun q => if q.mlx.func.name == m.func.name then { q with variants := q.variants ++ [v] } else q
-      else acc ++ [{ id := pairId p.qs.func m.func, family := p.family, qs := p.qs, mlx := m, variants := [v] }]) []
+      let id := pairId p.qs.func.name m.func.name (switchArm (entryOf v))
+      if acc.any (·.id == id) then
+        acc.map fun q => if q.id == id then { q with variants := q.variants ++ [v] } else q
+      else acc ++ [{ id, family := p.family, qs := p.qs, mlx := m, variants := [v] }]) []
 
 /-! ## The scope constant -/
 
@@ -209,13 +247,33 @@ partial def orderLits : Ex → List Nat
   | .call _ args => args.flatMap orderLits
   | _ => []
 
-/-- The scope constant: the one literal the domains compare a shape field against with an order.
-    Read from the binding's domain text. -/
-def scopeLimit (domains : List Ex) : Except String Nat :=
+/-- The literal the binding's domains state for the scope constant: the one literal they compare
+    a shape field against with an order. It is checked against `scopeLimit`, never used alone. -/
+def domainLimit (domains : List Ex) : Except String Nat :=
   match (domains.flatMap orderLits).foldl (fun acc x => if acc.contains x then acc else acc ++ [x]) [] with
   | [l] => pure l
   | [] => unsupported "no scope constant in the binding domains"
   | ls => unsupported s!"the binding domains compare against different scope constants: {ls}"
+
+/-- The kernel that measures the scope constant: `admission/probe/rms_looped_limit.metal`, which
+    stores MLX's `RMS_LOOPED_LIMIT` (`defines.h` at the MLX pin) to `out[0]`. -/
+def scopeProbeKernel : String := "rms_looped_limit_probe"
+
+/-- The scope constant, measured: the probe kernel runs in the interpreter (one thread, its one
+    buffer a single empty `uint` cell) and the 32-bit integer it stores in `out[0]` is read. A
+    failed run, another kernel form, or a cell that is not a 32-bit integer fails. -/
+def scopeLimit (probe : Func) : Except String Nat := do
+  let (slot, space) ← match probe.binds.toList, probe.argTypes.toList with
+    | [.buffer slot space _], ["uint"] => pure (slot, space)
+    | _, _ => throw s!"scope probe {probe.name}: not one `uint` buffer argument"
+  let some size := (Ty.int 32).size | throw "scope probe: no size"
+  let cells : Array (Cell FT) := Array.replicate size .empty
+  let regions := (Array.replicate slot (Region.new space 0 #[])).push (Region.new space size cells)
+  match runFree probe { lsize := 1, tgid := 0, regions } with
+  | .error e => throw s!"scope probe {probe.name} fails: {e.msg}"
+  | .ok mem => match (mem[slot]? >>= (·.cells[0]?) : Option (Cell FT)) with
+    | some (.val (.int 32) (.int 32 v)) => pure v
+    | _ => throw s!"scope probe {probe.name}: out[0] does not hold a 32-bit integer"
 
 /-- A domain with its scope constant `l` named `scope_limit`. -/
 partial def withScopeLimit (l : Nat) : Ex → Ex
@@ -469,19 +527,24 @@ def resolveVariant (entry vname : String) (e v : Json) (qs : Func) (mlx : Kernel
 
 /-- Resolves a family's binding file against the extracted kernels. An entry takes part when
     both its QS kernel and its MLX kernel (`mlx_host_name`) were extracted; all such entries
-    must name one QS kernel. The scope constant comes from every entry's domain. -/
+    must name one QS kernel. The scope constant is measured by the probe kernel (`scopeLimit`);
+    the literal the domains state must equal it, else every variant is refused naming both. -/
 def resolve (family : String) (binding : Json) (kernels : List Kernel) : Except String Plan := do
   let byName (n : String) := kernels.find? (·.func.name == n)
   let all ← entries (← field binding "bindings")
   let domains ← all.mapM fun (_, e) => do pure (Expr.parse (← str e "domain"))
-  let limit ← scopeLimit (domains.filterMap (·.toOption))
+  let some probe := byName scopeProbeKernel | throw s!"the scope probe kernel {scopeProbeKernel} is not extracted"
+  let limit ← scopeLimit probe.func
+  let stated ← domainLimit (domains.filterMap (·.toOption))
+  let mismatch : Option String := if stated == limit then none else
+    some s!"UNSUPPORTED: scope constant: the binding domains state {stated}, MLX's RMS_LOOPED_LIMIT (probe {scopeProbeKernel}) is {limit}"
   let mut variants : List (Except Refused Variant) := []
   let mut skipped : List (String × String) := []
   let mut qsK : Option Kernel := none
   for ((key, e), dom) in all.zip domains do
     let qn ← str e "qs_kernel"
     let mn ← str e "mlx_host_name"
-    let dom := dom.map (withScopeLimit limit)
+    let dom := dom.map (withScopeLimit stated)
     match byName qn, byName mn with
     | some q, some m =>
       if let some q0 := qsK then
@@ -489,6 +552,7 @@ def resolve (family : String) (binding : Json) (kernels : List Kernel) : Except 
       qsK := some q
       for (vname, v) in ← entries (← field e "variants") do
         let r : Except String Variant := do
+          if let some msg := mismatch then throw msg
           let d ← match dom with
             | .ok d => pure d
             | .error msg => unsupported s!"domain ({msg})"
@@ -547,10 +611,13 @@ def deviceFile : String := "quickdevice-probe.json"
 
 /-- Reads and resolves every binding of a folder against the kernels. -/
 def loadPlans (dir : System.FilePath) (kernels : List Kernel) : IO (List Plan) := do
-  (← bindingFiles dir [deviceFile]).mapM fun (family, path) => do
+  let plans ← (← bindingFiles dir [deviceFile]).mapM fun (family, path) => do
     let json ← IO.ofExcept (Json.parse (← IO.FS.readFile path))
     match resolve family json kernels with
     | .ok p => pure p
     | .error e => throw (IO.userError s!"{family}: {e}")
+  match checkPairIds ((plans.flatMap (·.pairs)).map (·.id)) with
+  | .ok () => pure plans
+  | .error e => throw (IO.userError e)
 
 end Llvmlean.Binding

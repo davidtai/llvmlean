@@ -33,6 +33,11 @@ for flags in mlxflags qsflags; do
         fi
     done
 done
+# The scope-constant probe: MLX's RMS_LOOPED_LIMIT, admitted and run by the interpreter.
+probe=mlx_rms_looped_limit.mlxflags.ll
+emit "$probe" rms_looped_limit_probe mlxRmsLoopedLimitProbe MlxRmsLoopedLimit
+imports+="import Gen.MlxRmsLoopedLimit"$'\n'
+index+=", ⟨\"mlxRmsLoopedLimitProbe\", mlxRmsLoopedLimitProbe⟩"
 printf 'import Llvmlean\n%s\n/-- The kernels test-lean.sh extracted (mlxflags), by Lean name. -/\ndef Gen.kernels : List Llvmlean.Binding.Kernel := [%s]\n' \
     "$imports" "$index" > "$gen/Kernels.lean"
 
@@ -45,7 +50,8 @@ lake exe l5-pairs pairs Gen/Pairs.lean
 echo "l5-pairs: $((SECONDS - start)) s (build and run)"
 start=$SECONDS
 device_sha=$(shasum -a 256 pairs/quickdevice-probe.json | cut -d' ' -f1)
-lake exe l5-claims pairs . "$device_sha" "${L5_M_BOUND:-3}" "${L5_SAMPLE:-16}" "${L5_SEED:-1}" "${L5_CHUNKS:-4}"
+probe_sha=$(shasum -a 256 "$dir/admission/air/$probe" | cut -d' ' -f1)
+lake exe l5-claims pairs . "$device_sha" "$probe_sha" "${L5_M_BOUND:-3}" "${L5_SAMPLE:-16}" "${L5_SEED:-1}" "${L5_CHUNKS:-4}"
 echo "l5-claims: $((SECONDS - start)) s (build and run)"
 start=$SECONDS
 lake build

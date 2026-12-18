@@ -675,6 +675,26 @@ test "meaning table: the kernel's header, named metadata, globals and data layou
     try testing.expectError(error.Unsupported, termOf(a, try replace(a, base, &.{.{ last, "\"stack-protector-buffer-size\"=\"8\" \"no-trapping-math\"=\"false\" }" }}), "k"));
     // The string attributes compare unescaped: `"no\2Dbuiltins"` is `"no-builtins"`.
     _ = try termOf(a, try replace(a, base, &.{.{ "\"no-builtins\"", "\"no\\2Dbuiltins\"" }}), "k");
+
+    // The store-only set: accepted on a body that only stores through its arguments.
+    const store_only = try air(a,
+        \\define void @k(i32 addrspace(1)* nocapture noundef writeonly "air-buffer-no-alias" %p) local_unnamed_addr #9 {
+        \\  store i32 4096, i32 addrspace(1)* %p, align 4
+        \\  ret void
+        \\}
+        \\attributes #9 = { argmemonly mustprogress nofree norecurse nosync nounwind willreturn writeonly "frame-pointer"="all" "min-legal-vector-width"="0" "no-builtins" "no-trapping-math"="true" "stack-protector-buffer-size"="8" }
+    );
+    try expectContains(try termOf(a, store_only, "k"), "(none, .store (.int 32) (.int 32 4096) (.reg 0) 4)");
+    for (module.KERNEL_ATTRS_STORE_ONLY) |attr| {
+        const fewer = try replace(a, store_only, &.{.{ try std.fmt.allocPrint(a, " {s}", .{attr}), "" }});
+        try testing.expectError(error.Unsupported, termOf(a, fewer, "k"));
+    }
+    for ([_][2]S{
+        .{ "attributes #9 = {", "attributes #9 = { convergent" },
+        .{ "  store i32 4096", "  %v = load i32, i32 addrspace(1)* %p, align 4\n  store i32 %v" },
+        .{ "  ret void\n}\nattributes #9", "  call void @air.wg.barrier(i32 2, i32 5, i32 1) #3\n  ret void\n}\nattributes #9" },
+        .{ "  store i32 4096", "  %q = alloca i32, align 4\n  store i32 4096" },
+    }) |r| try testing.expectError(error.Unsupported, termOf(a, try replace(a, store_only, &.{r}), "k"));
     for ([_][2]S{
         .{ "local_unnamed_addr #0 {", "#0 {" },
         .{ "define void", "define internal void" },

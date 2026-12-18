@@ -795,9 +795,23 @@ pub const Translator = struct {
             try out.appendSlice(self.a, try self.print("{{ ty := {s}{s} }}", .{ ty.lean, attrs.items }));
         }
         const set = try self.attrSet(f.post, f.name);
-        if (set.words.len != 1 or !eq(set.words[0], module.KERNEL_UNNAMED_ADDR) or !try module.matchesRows(self.a, set.attrs, &module.KERNEL_ATTRS))
+        if (set.words.len != 1 or !eq(set.words[0], module.KERNEL_UNNAMED_ADDR))
             return self.reject(error.Unsupported, f.name, "kernel attributes are not the table's");
+        if (!try module.sameSet(self.a, set.attrs, &module.KERNEL_ATTRS)) {
+            if (!try module.sameSet(self.a, set.attrs, &module.KERNEL_ATTRS_STORE_ONLY))
+                return self.reject(error.Unsupported, f.name, "kernel attributes are not the table's");
+            try self.checkStoreOnly();
+        }
         try self.checkAttachments(f.attach);
+    }
+
+    /// The body of a kernel with the store-only attribute set (`module.KERNEL_ATTRS_STORE_ONLY`)
+    /// has no `load`, `call`, `alloca` or global operand, so each attribute is true by form.
+    fn checkStoreOnly(self: *Translator) Error!void {
+        for (self.func.blocks) |b| for (b.insts) |inst| for (inst.toks) |t| {
+            if (t.kind == .global or t.is(.word, "load") or t.is(.word, "call") or t.is(.word, "alloca"))
+                return self.reject(error.Unsupported, t, "store-only kernel attributes on a body that loads, calls, allocates or names a global");
+        };
     }
 
     /// Every named metadata of the module is one the table lists (`module.NAMED_METADATA`), and

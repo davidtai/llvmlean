@@ -82,13 +82,6 @@ def {name} (s : Shape) : Launch FT :=
 
 def ident (s : String) : String := String.ofList (s.toList.map fun c => if c.isAlphanum then c else '_')
 
-/-- A pair id is a constructor name as it is: letters, digits and `_`, starting with a letter. -/
-def ctorName (id : String) : Except String String :=
-  match id.toList with
-  | c :: cs => if c.isAlpha && cs.all (fun c => c.isAlphanum || c == '_') then pure id
-    else throw s!"UNSUPPORTED: pair id `{id}` is not a Lean identifier"
-  | [] => throw "UNSUPPORTED: empty pair id"
-
 /-- The Lean condition of an expression over the shape, or a failure naming it. -/
 def condLean (limit : Nat) (e : Ex) : Except String String := Expr.toLean (fieldLean limit) e
 
@@ -143,8 +136,10 @@ def pairLaunches (limit align : Nat) (p : PairPlan) : Except String (List String
       m := m ++ s!"if {dl} then ({em})\n    else "
     pure (defs, q ++ "noLaunch s", m ++ "noLaunch s")
 
-/-- The source text of `Gen.Pairs` for the given plans. -/
+/-- The source text of `Gen.Pairs` for the given plans. Pair ids that `Binding.checkPairIds`
+    refuses (a duplicate, or one that does not start with a letter) refuse the module. -/
 def pairsModule (plans : List Plan) (kernelModule : String) : Except String String := do
+  checkPairIds ((plans.flatMap (·.pairs)).map (·.id))
   let mut ctors : List String := []
   let mut fams : List String := []
   let mut qsArms : List String := []
@@ -154,8 +149,7 @@ def pairsModule (plans : List Plan) (kernelModule : String) : Except String Stri
   let mut defs : List String := []
   for plan in plans do
     for p in plan.pairs do
-      let c ← ctorName p.id
-      if ctors.contains c then throw s!"UNSUPPORTED: pair id `{c}` twice"
+      let c := p.id
       ctors := ctors ++ [c]
       fams := fams ++ [s!"(.{c}, \"{p.family}\")"]
       qsArms := qsArms ++ [s!"  | .{c} => {p.qs.leanName}"]
