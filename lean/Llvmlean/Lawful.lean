@@ -17,8 +17,11 @@ from the statement head; `check_sound_lawful` keeps its name and signature.
 The GPU flushes subnormal RESULTS of every arithmetic op (FTZ), so an op result is never
 subnormal. Each law therefore applies only to values that the model's own operations build:
 - `IsRes V t v`: `v` is the result of an arithmetic op (`fadd`, `fsub`, `fmul`, `fdiv`,
-  `rsqrt`, `fmuladd`, `simd_sum`) or a literal that is neither subnormal nor NaN. A raw input is
-  none of these, so no law is ever applied to a raw loaded value.
+  `rsqrt`, `fmuladd`, `simd_sum`), of an `fptrunc` to `t`, or a literal that is neither
+  subnormal nor NaN. A raw input is none of these, so no law is ever applied to a raw loaded
+  value. `fptrunc` is in the set because the device flushes its subnormal results too: an f32
+  value that rounds into the bf16 subnormal range gives `±0` (probe
+  `caveat:float_law_l1_fptrunc_bf16`, which also measured bf16 `x * 1` and `1 * x` bit-exact).
 - `NonNeg V t v`: `v` is `+0` or positive (or a NaN result), never `-0`: a non-negative literal,
   `fmuladd x x a`, `a + b`, `a * b` with `a`, `b` non-negative, or a `simd_sum` of non-negative
   lanes.
@@ -75,12 +78,14 @@ def litNonNeg (t : FTy) (bits : Nat) : Bool :=
 
 variable {F : Type}
 
-/-- `v` is an arithmetic op's result or a regular literal. -/
+/-- `v` is an arithmetic op's result, an `fptrunc` result, or a regular literal. -/
 inductive IsRes (V : ValueModel F) : FTy → F → Prop
   | bin (op : FBin) (t : FTy) (a b : F) : IsRes V t (V.bin op t a b)
   | rsqrt (t : FTy) (a : F) : IsRes V t (V.call (.rsqrt t) [a])
   | fmuladd (t : FTy) (a b c : F) : IsRes V t (V.call (.fmuladd t) [a, b, c])
   | simdSum (t : FTy) (lanes : List (Option F)) : IsRes V t (V.simdSum t lanes)
+  /-- `fptrunc` from `s` to `t` (the device flushes a subnormal `t` result to `±0`). -/
+  | trunc (s t : FTy) (a : F) : IsRes V t (V.trunc s t a)
   | lit (t : FTy) (bits : Nat) : litRegular t bits = true → IsRes V t (V.lit t bits)
 
 /-- `v` is `+0` or positive (or a NaN result), never `-0`. -/
@@ -187,12 +192,13 @@ model; `nnT t x` says `x` is built the way `NonNeg` is, so its value is never `-
 a law. -/
 
 /-- `x` is an arithmetic op of type `t` (`fadd`, `fsub`, `fmul`, `fdiv`, `rsqrt`, `fmuladd`,
-    `simd_sum`) or a regular literal of `t`. A raw input is not. -/
+    `simd_sum`), an `fptrunc` to `t`, or a regular literal of `t`. A raw input is not. -/
 def isResT (t : FTy) : FT → Bool
   | .node (.bin _ t') [_, _] => t' == t
   | .node (.call (.rsqrt t')) [_] => t' == t
   | .node (.call (.fmuladd t')) [_, _, _] => t' == t
   | .node (.simdSum t' _) _ => t' == t
+  | .node (.trunc _ t') [_] => t' == t
   | .node (.lit t' bits) [] => t' == t && litRegular t bits
   | _ => false
 
@@ -229,6 +235,9 @@ theorem isResT_sound (V : ValueModel F) (ι : Nat → Nat → F) {t : FTy} {x : 
   next t' act xs =>
     rw [beq_iff_eq] at h; subst h
     rw [eval_node]; exact IsRes.simdSum _ _
+  next s t' a =>
+    rw [beq_iff_eq] at h; subst h
+    rw [eval_node]; exact IsRes.trunc s _ (eval V ι a)
   next t' bits =>
     simp only [Bool.and_eq_true, beq_iff_eq] at h
     obtain ⟨rfl, hb⟩ := h

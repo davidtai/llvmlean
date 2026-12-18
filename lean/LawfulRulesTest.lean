@@ -24,6 +24,12 @@ def rsqrt (a : FT) : FT := .node (.call (.rsqrt .f32)) [a]
 def ssum (act : List Bool) (xs : List FT) : FT := .node (.simdSum .f32 act) xs
 def bcast (k : Nat) (act : List Bool) (xs : List FT) : FT := .node (.simdBroadcast .f32 k act) xs
 
+def oneB : FT := oneT .bf16
+def mulB (a b : FT) : FT := .node (.bin .fmul .bf16) [a, b]
+/-- `fptrunc` f32 to bf16, and `fpext` bf16 to f32. -/
+def toB (a : FT) : FT := .node (.trunc .f32 .bf16) [a]
+def extB (a : FT) : FT := .node (.ext .bf16 .f32) [a]
+
 /-- `x * x + 0`: an op result that is never `-0`. -/
 def sq (i : Nat) : FT := fma (inp i) (inp i) zero
 /-- `x0 + x1`: an op result of either sign. -/
@@ -39,6 +45,11 @@ def stays (t : FT) : Bool := norm t == t
 -- R1: an op result times 1.0, in both operand orders.
 #guard norm (mul res one) = res
 #guard norm (mul one res) = res
+-- R1 in bf16 on an fptrunc result (cause (c): MLX multiplies by w = 1.0), in both orders. The
+-- truncated value may be a raw input: the device flushes a subnormal fptrunc result.
+#guard norm (mulB oneB (toB res)) = toB res
+#guard norm (mulB (toB res) oneB) = toB res
+#guard norm (mulB oneB (toB (inp 0))) = toB (inp 0)
 -- R2: fmuladd(+0, +0, a) with a non-negative op result.
 #guard norm (fma zero zero (sq 0)) = sq 0
 -- R3: one lane holds a non-negative op result, the other active lanes +0.
@@ -61,6 +72,8 @@ def nested : FT := bcast 0 [true, true] [lane 0, lane 1]
 -- R1: x is a raw input (it may be subnormal, and FTZ flushes x * 1.0), in each operand order.
 #guard stays (mul (inp 0) one)
 #guard stays (mul one (inp 0))
+-- R1: fpext is not an op result (only fptrunc joined): ext of a raw input keeps a subnormal.
+#guard stays (mul one (extB (inp 0)))
 -- R1 is only about 1.0: no other product is reordered.
 #guard stays (mul res (sq 0))
 -- R2: a is the -0 literal (+0 + -0 = +0).
@@ -93,11 +106,12 @@ def nested : FT := bcast 0 [true, true] [lane 0, lane 1]
 /-! ## `norm_sound` in the reference model -/
 
 def fires : List FT :=
-  [mul res one, mul one res, fma zero zero (sq 0), ssum act4 [zero, sq 0, zero],
+  [mul res one, mul one res, mulB oneB (toB res), mulB (toB res) oneB, mulB oneB (toB (inp 0)),
+    fma zero zero (sq 0), ssum act4 [zero, sq 0, zero],
     bcast 2 act4 [inp 0, inp 1, inp 2], lane 0, nested, mul nested one, mul one nested]
 
 def staysTerms : List FT :=
-  [mul (inp 0) one, mul one (inp 0), mul res (sq 0), fma zero zero negZero, fma zero zero (inp 0), fma zero zero res,
+  [mul (inp 0) one, mul one (inp 0), mul one (extB (inp 0)), mul res (sq 0), fma zero zero negZero, fma zero zero (inp 0), fma zero zero res,
     fma zero zero (sub (sq 0) (sq 1)),
     ssum act4 [sq 1, sq 0, zero], ssum act4 [negZero, sq 0, zero], ssum act4 [zero, inp 0, zero],
     ssum act4 [zero, res, zero], ssum act4 [zero, sub (sq 0) (sq 1), zero],

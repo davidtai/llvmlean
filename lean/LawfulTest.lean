@@ -53,6 +53,25 @@ def resValues (t : FTy) : List Nat :=
   let lits := xs.filter (litRegular t ·)
   bins ++ rs ++ fmas ++ sums ++ lits
 
+/-- f32 subnormals: an `fptrunc` to bf16 rounds them into the bf16 subnormal range (bf16 and f32
+    have the same exponent range, so only these do). -/
+def f32Subnormals : List Nat :=
+  [1, 0x00012345, 0x003FFFFF, 0x00400000, 0x007F0000, 0x007F7FFF, 0x80000001, 0x80400000, 0x807F0000]
+
+/-- `IsRes` values of bf16 built by `IsRes.trunc`: `fptrunc` f32 to bf16 of the f32 edge and
+    random values and of f32 subnormals. -/
+def truncValues : List Nat :=
+  (inputs .f32 ++ f32Subnormals).map (RV.trunc .f32 .bf16)
+
+/-- bf16 bits that are subnormal (exponent 0, fraction not 0). -/
+def bf16Subnormal (b : Nat) : Bool := b % 0x8000 != 0 && b % 0x8000 < 0x80
+
+-- Without FTZ, an f32 subnormal truncates to a bf16 subnormal, on which x * 1.0 = x would fail;
+-- the FTZ model flushes it to ±0 (the device's behaviour, probe caveat:float_law_l1_fptrunc_bf16).
+#guard bf16Subnormal (Ref.opConvert {} .f32 .bf16 0x00400000)
+#guard (f32Subnormals.map (RV.trunc .f32 .bf16)).all (· % 0x8000 == 0)
+#guard !truncValues.any bf16Subnormal
+
 /-- Values `IsRes` and `NonNeg` both hold of, built by `NonNeg`'s constructors to depth 2. -/
 def nonNegValues (t : FTy) : List Nat :=
   let base := (inputs t).filter (litNonNeg t ·)
@@ -70,6 +89,10 @@ def failures (t : FTy) : List String := Id.run do
   -- L1 in both operand orders (`LawMulOne` is the conjunction of x * 1.0 and 1.0 * x).
   for x in resValues t do
     unless decide (LawMulOne RV t x) do out := out ++ [fail "L1 mul_one" t s!"x = {x}"]
+  -- L1 on fptrunc results (f32 to bf16), both orders.
+  if t == .bf16 then
+    for x in truncValues do
+      unless decide (LawMulOne RV t x) do out := out ++ [fail "L1 mul_one on fptrunc" t s!"x = {x}"]
   for a in nonNegValues t do
     unless decide (LawFmaZero RV t a) do out := out ++ [fail "L2 fma_zero" t s!"a = {a}"]
     unless decide (LawAddZero RV t a) do out := out ++ [fail "L3 add_zero" t s!"a = {a}"]
@@ -111,6 +134,6 @@ def controls : List String :=
 #eval do
   let fs := failures .f32 ++ failures .bf16 ++ controls
   unless fs.isEmpty do throw (IO.userError (String.intercalate "\n" (fs.take 20)))
-  IO.println s!"float laws hold on {(resValues .f32).length + (resValues .bf16).length} op results and {(nonNegValues .f32).length + (nonNegValues .bf16).length} non-negative values; controls fail as expected"
+  IO.println s!"float laws hold on {(resValues .f32).length + (resValues .bf16).length} op results, {truncValues.length} fptrunc results and {(nonNegValues .f32).length + (nonNegValues .bf16).length} non-negative values; controls fail as expected"
 
 end LawfulTest
