@@ -456,6 +456,12 @@ open Lean (Json) in
     throw (IO.userError s!"pairs: {base.pairs.map (·.id)}")
   unless (← pairPlan base single).variants.length == 4 && (← pairPlan base singleF32).variants.length == 2 do
     throw (IO.userError "single_row pairs: 4 (bf16) and 2 (f32) variants")
+  -- Each pair's launch alignment is the largest its two kernels require (`Func.maxAlign`): 8 for
+  -- the bf16 pairs, 4 for the f32 pairs.
+  for (p, a) in [(looped, 8), (single, 8), (loopedF32, 4), (singleF32, 4)] do
+    let pp ← pairPlan base p
+    unless pp.align == a && pp.align == max (Binding.Func.maxAlign pp.qs.func) (Binding.Func.maxAlign pp.mlx.func) do
+      throw (IO.userError s!"{ctorId p}: launch alignment {pp.align}, expected {a}")
   -- The generated pairs are exactly the resolved ones (Pair.family lists each once, above).
   unless (Gen.Pairs.Pair.family.map (ctorId ·.1)) == base.pairs.map (·.id) do
     throw (IO.userError s!"Gen.Pairs: {Gen.Pairs.Pair.family.map (ctorId ·.1)}")
@@ -766,6 +772,11 @@ open Lean (Json) in
   let wrong := Cases.run sp k0 { runnerOf single (qsFunc single) with mlxFunc := mlxFunc looped } s0
   unless wrong.verdict == .unsupported && contains wrong.detail "generated mlxFunc gives" do
     throw (IO.userError s!"MLX kernel mismatch: {wrong.verdict.name} {wrong.detail}")
+  -- A runner whose QS kernel is not the binding variant's is UNSUPPORTED.
+  let wrongQs := Cases.run sp k0 (runnerOf single (qsFunc singleF32)) s0
+  unless wrongQs.verdict == .unsupported
+      && contains wrongQs.detail "generated qsFunc gives qs_rms_norm_mlx_f32, the binding qs_rms_norm_mlx_bf16" do
+    throw (IO.userError s!"QS kernel mismatch: {wrongQs.verdict.name} {wrongQs.detail}")
 
 -- has_weight takes 0 and 1 only.
 #guard Cases.candidates (siH 16384) "has_weight" == [0, 1]
@@ -868,6 +879,9 @@ open Lean Meta in
   let str (p : Json) (k : String) : String := (p.getObjValAs? String k).toOption.getD ""
   unless (run.map (str · "pair")) == Gen.Pairs.Pair.family.map (ctorId ·.1) do
     throwError "report pairs with counts: {run.map (str · "pair")}"
+  -- The spread used each pair's own launch alignment: 8 for the bf16 pairs, 4 for the f32 pairs.
+  let aligns := run.map fun p => (p.getObjValAs? Nat "launch_alignment").toOption
+  unless aligns == [some 8, some 8, some 4, some 4] do throwError "report launch alignments: {aligns}"
   let unsup := reportPairs.filter fun p => str p "verdict" == "UNSUPPORTED"
   unless (unsup.map (str · "pair")) == ["qs_rms_norm_bf16__rmsbfloat16", "qs_rms_norm_f32__rmsfloat32"]
       && unsup.length == refusedWhy.length

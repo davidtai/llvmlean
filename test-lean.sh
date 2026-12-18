@@ -83,8 +83,24 @@ start=$SECONDS
 lake exe l5-pairs pairs Gen/Pairs.lean
 echo "l5-pairs: $((SECONDS - start)) s (build and run)"
 start=$SECONDS
-lake exe l5-claims pairs . "$dir" "${L5_M_BOUND:-3}" "${L5_SAMPLE:-16}" "${L5_SEED:-1}" "${L5_CHUNKS:-4}"
+lake exe l5-claims pairs . "$dir" "${L5_M_BOUND:-3}" "${L5_SAMPLE:-16}" "${L5_SEED:-1}" "${L5_CHUNKS:-4}" |
+    tee "$work/claims.log"
 echo "l5-claims: $((SECONDS - start)) s (build and run)"
+# With the default case count, every pair's counts and the case and theorem totals are pinned: a
+# change to the spread, a launch alignment or a verdict changes one of them.
+if [[ -z ${L5_M_BOUND:-}${L5_SAMPLE:-}${L5_SEED:-}${L5_CHUNKS:-} ]]; then
+    want='qs_rms_norm_mlx_bf16__rms_loopedbfloat16: PROVED 15, DIFFERENT 13, EXCLUDED 0, outside claimed scope 34, UNSUPPORTED 0
+qs_rms_norm_mlx_bf16__rmsbfloat16: PROVED 5, DIFFERENT 81, EXCLUDED 0, outside claimed scope 5, UNSUPPORTED 0
+qs_rms_norm_mlx_f32__rms_loopedfloat32: PROVED 19, DIFFERENT 1, EXCLUDED 0, outside claimed scope 30, UNSUPPORTED 0
+qs_rms_norm_mlx_f32__rmsfloat32: PROVED 7, DIFFERENT 45, EXCLUDED 0, outside claimed scope 5, UNSUPPORTED 0
+cases run: 186; 46 theorems in 4 modules'
+    got=$(grep -E '^[a-z0-9_]+: PROVED |^cases run: ' "$work/claims.log" | sed -e 's/ ([0-9]* ms)$//' -e 's/; eval [0-9]* ms//')
+    if [[ $got != "$want" ]]; then
+        printf 'l5-claims counts differ from the pinned counts.\nexpected:\n%s\ngot:\n%s\n' "$want" "$got" >&2
+        exit 1
+    fi
+    echo "pinned counts: every pair, 186 cases, 46 theorems"
+fi
 # A number argument that is not strict decimal, or out of range, exits 2 with a message, before
 # any work: each number must be below 2^31, and M at most its cap (GenClaims.mBoundCap, 12).
 for bad in "x 16 1 4" "3 -1 1 4" "0 16 1 4" "3 16 1 0" "3 16 1e3 4" "1_0 16 1 4" "003 16 1 4" "3 16 01 4" \
