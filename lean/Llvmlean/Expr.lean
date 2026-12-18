@@ -1,20 +1,15 @@
 /-
   The expression trees of a launch binding export: `domain`, `preconditions`, `lsize_expr`,
   `tgid_bound`, `row_slice` and the scalar values. Quicksilver's binding generator owns the
-  grammar and exports the parse trees; llvmlean reads the trees into this closed type and
-  evaluates them. There is no parser of binding text here.
+  grammar and exports the parse trees as values of this closed type (a Lean module, read by the
+  compiler); llvmlean evaluates them. There is no parser of binding text or JSON here.
 
   The node set is closed: `num`, `var` (an ident path joined with `.`), `neg`, `binop`
   (`BinOp`: + - * / %), `call` (`Fn`: min, max, ceil), `cmp` (`CmpOp`: == != < <= > >=), `and`,
   `disjoint`. The operators are closed types too, so an unknown node or operator is not a value
   of `Ex`. Values are exact rationals, so `ceil(p.H / 128)` means what it says.
 -/
-import Lean.Data.Json
-import Std.Data.TreeMap.Raw
-
 namespace Llvmlean.Expr
-
-open Lean (Json)
 
 /-- The arithmetic operators of a `binop` node. -/
 inductive BinOp where
@@ -67,63 +62,6 @@ inductive Ex where
   | and (xs : List Ex)
   | disjoint (names : List String)
   deriving Repr, BEq, Inhabited
-
-/-! ## Reading trees -/
-
-def binops : List BinOp := [.add, .sub, .mul, .div, .mod]
-def cmps : List CmpOp := [.eq, .ne, .lt, .le, .gt, .ge]
-def calls : List Fn := [.min, .max, .ceil]
-
-/-- The keys of a JSON object, or a failure. -/
-def keysOf (j : Json) : Except String (List String) :=
-  match j with
-  | .obj kvs => pure (kvs.toList.map (·.1))
-  | _ => throw s!"binding tree: a node is not an object: {j.compress}"
-
-def strOf (what : String) (j : Json) : Except String String :=
-  match j with
-  | .str s => pure s
-  | _ => throw s!"binding tree: {what} is not a string: {j.compress}"
-
-def arrOf (what : String) (j : Json) : Except String (List Json) :=
-  match j with
-  | .arr xs => pure xs.toList
-  | _ => throw s!"binding tree: {what} is not an array: {j.compress}"
-
-/-- A path segment: a non-empty name without `.`. -/
-def segment (j : Json) : Except String String := do
-  let s ← strOf "ident segment" j
-  if s.isEmpty || s.contains '.' then throw s!"binding tree: ident segment `{s}`" else pure s
-
-/-- Reads one node and its subtrees. A node has exactly its kind's keys; its operator is one of
-    its kind's; anything else fails. -/
-partial def ofJson (j : Json) : Except String Ex := do
-  let ks := (← keysOf j).mergeSort
-  let get (k : String) : Except String Json := (j.getObjVal? k).mapError fun _ => s!"binding tree: no `{k}`"
-  match ks with
-  | ["num"] =>
-    match (← get "num").getNat? with
-    | .ok n => pure (.num n)
-    | .error _ => throw s!"binding tree: num is not a natural number: {j.compress}"
-  | ["ident"] =>
-    let segs ← (← arrOf "ident" (← get "ident")).mapM segment
-    if segs.isEmpty then throw "binding tree: empty ident" else pure (.var (".".intercalate segs))
-  | ["neg"] => pure (.neg (← ofJson (← get "neg")))
-  | ["binop", "l", "r"] =>
-    let op ← strOf "binop" (← get "binop")
-    let some o := binops.find? (·.text == op) | throw s!"binding tree: binop `{op}`"
-    pure (.binop o (← ofJson (← get "l")) (← ofJson (← get "r")))
-  | ["args", "call"] =>
-    let f ← strOf "call" (← get "call")
-    let some g := calls.find? (·.text == f) | throw s!"binding tree: call `{f}`"
-    pure (.call g (← (← arrOf "args" (← get "args")).mapM ofJson))
-  | ["cmp", "l", "r"] =>
-    let op ← strOf "cmp" (← get "cmp")
-    let some o := cmps.find? (·.text == op) | throw s!"binding tree: cmp `{op}`"
-    pure (.cmp o (← ofJson (← get "l")) (← ofJson (← get "r")))
-  | ["and"] => pure (.and (← (← arrOf "and" (← get "and")).mapM ofJson))
-  | ["disjoint"] => pure (.disjoint (← (← arrOf "disjoint" (← get "disjoint")).mapM (strOf "disjoint name")))
-  | _ => throw s!"binding tree: unknown node with keys {ks}: {j.compress}"
 
 /-- A tree as text for messages (fully parenthesized). -/
 partial def Ex.text : Ex → String

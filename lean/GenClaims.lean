@@ -1,30 +1,29 @@
 /-
   `lake exe l5-claims <pairs dir> <lean dir> <repository root> <M bound> <sample size> <seed> <chunks>`:
-  stage 2 of the claim generator. It reads exactly the vendored inputs `<pairs dir>/SHA256SUMS`
-  lists, checking their digests, and the device profile among them; it records the device
-  profile's sha256 in the report, and the scope constant's source from the admission records
-  (`admission/manifest.tsv`, `admission/pins.tsv` under the repository root) of the extracted
-  probe module. A number argument that is not strict decimal, or out of range (not below 2^31;
-  `M` above `mBoundCap`), exits with code 2. For every kernel pair it computes the spread of
-  shapes, runs the cases in the pair's claimed scope with the compiled evaluator (the code
-  `native_decide` runs), counts the others, and writes:
+  stage 2 of the claim generator. The binding exports and the device profile are compiled in
+  (`Vendored`); it checks the vendored folder against them (`Binding.loadPlans`) and records
+  each module's sha256 in the report, and the scope constant's source from the admission
+  records (`admission/manifest.tsv`, `admission/pins.tsv` under the repository root) of the
+  extracted probe module. A number argument that is not strict decimal, or out of range (not
+  below 2^31; `M` above `mBoundCap`), exits with code 2. For every kernel pair it computes the
+  spread of shapes, runs the cases in the pair's claimed scope with the compiled evaluator (the
+  code `native_decide` runs), runs the cases outside the claimed scope but inside the pair's
+  launch region (`Cases.launchRegion`) for information only, counts the others, and writes, all
+  from the same records:
   - `Gen/Proofs/<Family><k>.lean`: one theorem per PROVED case;
-  - `theorems.json`: the proof-gate manifest (theorem name and module), from the same records
-    as the theorems;
-  - `l5-report.json`: every pair's bounds and counts, and every case with its shape, verdict,
-    detail and evaluation time.
+  - `Gen/Manifest.lean` and `Gen/Report.lean`: the manifest rows and the evaluated cases, as Lean
+    values the tests import;
+  - `theorems.json`: the proof-gate manifest (theorem name and module), an output for the gate;
+  - `l5-report.json`: every pair's bounds and counts, every case with its shape, verdict,
+    detail and evaluation time, and every case outside the claimed scope (with the outcome of
+    the information run, if any).
 -/
 import Llvmlean
+import Vendored
 import Gen.Pairs
 
 open Llvmlean
 open Lean (Json)
-
-/-- `rms_norm` → `RmsNorm`. -/
-def camel (s : String) : String :=
-  String.join ((s.splitOn "_").map fun w => match w.toList with
-    | c :: cs => String.ofList (c.toUpper :: cs)
-    | [] => "")
 
 /-- The median of a list (the lower middle element), if any. -/
 def median (xs : List Nat) : Option Nat := xs[(xs.length - 1) / 2]?
@@ -53,6 +52,8 @@ def Proved.theorem (p : Proved) : String :=
   let lits := ", ".intercalate (p.shape.fields.map fun (_, v) => toString v)
   s!"theorem {p.name} : {Generate.pairClaim} .{p.pair} ⟨{lits}⟩ :=\n  {Generate.proofTerm}\n"
 
+def Proved.row (p : Proved) : Cases.ManifestRow := { name := p.name, module := p.module }
+
 def Proved.json (p : Proved) : Json := Json.mkObj [("name", p.name), ("module", p.module)]
 
 def natsJson (xs : List Nat) : Json := Json.arr (xs.map Lean.toJson).toArray
@@ -72,27 +73,30 @@ def spreadInput (plan : Binding.Plan) (p : Binding.PairPlan) (lsizeMax mCap : Na
   { consts, domainLits := Cases.dedup (plan.scopeLimit :: domLits), lsizeMax,
     hCap := plan.scopeLimit + 1, hPowMax := 4 * largest, mCap, align := plan.align, elemAlign }
 
-/-- The host's `lsize` at a shape: the `lsize_expr` of the pair's variant that applies. -/
-def hostLsize (p : Binding.PairPlan) (k : Cases.Consts) (s : Shape) : Option Nat :=
-  (Cases.pick p k s).toOption.bind fun v =>
-    (Expr.evalNat (Cases.env k s) Cases.noDisjoint v.lsizeExpr).toOption
+/-- The host's `lsize` at a shape: the `lsize_expr` of the variant that applies in the pair's
+    launch region (`region`, `Cases.launchRegion`), whatever the shape's own `lsize` is. -/
+def hostLsize (region : Binding.PairPlan) (k : Cases.Consts) (s : Shape) : Option Nat :=
+  (Cases.pick region k s).toOption.bind fun v =>
+    (Expr.evalNat (Cases.env k v.builtins s) Cases.noDisjoint v.lsizeExpr).toOption
 
-/-- The in-scope candidates of `H` for one binding entry's domain. -/
-def inDomain (si : Cases.SpreadInput) (k : Cases.Consts) (d : Expr.Ex) : List Nat :=
+/-- The candidates of `H` in the launch region of one binding variant (its domain without the
+    builtin atoms). -/
+def inDomain (si : Cases.SpreadInput) (k : Cases.Consts) (names : List (String × Bind)) (d : Expr.Ex) : List Nat :=
   (Cases.candidates si "H").filter fun h =>
-    (Expr.evalBool (Cases.env k { (default : Shape) with H := h }) Cases.noDisjoint d).toOption == some true
+    (Expr.evalBool (Cases.env k names { (default : Shape) with H := h }) Cases.noDisjoint d).toOption == some true
 
-/-- Base points: per binding entry of the pair, the median candidate `H` of the entry's domain
-    up to `hCap` (larger `H` are reached by varying `H`, which bounds the cost of a base point's
-    variations), with the median `M`, `tgid = 0`, weighted, aligned, and the host's `lsize`
-    (else the median candidate). -/
-def basePoints (p : Binding.PairPlan) (si : Cases.SpreadInput) (k : Cases.Consts) : List Shape :=
+/-- Base points: per binding entry of the pair, the median candidate `H` of the entry's launch
+    region up to `hCap` (larger `H` are reached by varying `H`, which bounds the cost of a base
+    point's variations), with the median `M`, `tgid = 0`, weighted, aligned, and the host's
+    `lsize` (else the median candidate). -/
+def basePoints (region : Binding.PairPlan) (si : Cases.SpreadInput) (k : Cases.Consts) : List Shape :=
   let lsizes := Cases.candidates si "lsize"
-  let domains := (p.variants.filterMap Cases.domainOf).foldl (fun acc d => if acc.contains d then acc else acc ++ [d]) []
-  Cases.dedupShapes <| domains.filterMap fun d =>
-    (median ((inDomain si k d).filter (· ≤ si.hCap))).bind fun h => (median (Cases.candidates si "M")).map fun m =>
+  let domains := (region.variants.filterMap fun v => (Cases.domainOf v).map ((Cases.builtinsOf v), ·)).foldl
+    (fun acc d => if acc.any (·.2 == d.2) then acc else acc ++ [d]) []
+  Cases.dedupShapes <| domains.filterMap fun (names, d) =>
+    (median ((inDomain si k names d).filter (· ≤ si.hCap))).bind fun h => (median (Cases.candidates si "M")).map fun m =>
       let s : Shape := { H := h, M := m, lsize := 1, tgid := 0, has_weight := 1, x_align := 0 }
-      let lsize := match hostLsize p k s with
+      let lsize := match hostLsize region k s with
         | some l => if lsizes.contains l then l else (median lsizes).getD 1
         | none => (median lsizes).getD 1
       { s with lsize }
@@ -152,16 +156,15 @@ def main (args : List String) : IO UInt32 := do
     IO.eprintln e
     return 2
   let .ok (mCap, sampleN, seed, chunks) := parsed | return 2
-  -- The vendored inputs (exactly SHA256SUMS's list, digests checked here) and the probe module.
+  -- The vendored folder against the compiled inputs (exactly SHA256SUMS's list, digests checked
+  -- here), and the probe module.
+  let plans ← Binding.loadPlans pairsDir Vendored.exports Gen.kernels
   let files ← Binding.vendored pairsDir
-  let some deviceSha := files.lookup Binding.deviceFile | do
-    IO.eprintln s!"l5-claims: {Binding.deviceFile} is not listed in {Binding.sumsFile}"
-    return 1
+  let deviceSha := (files.lookup Binding.deviceFile).getD ""
   let scopeSource ← probeSource root
-  let dev ← Binding.readDevice (System.FilePath.mk pairsDir / Binding.deviceFile)
+  let dev := Vendored.device
   let deviceMax ← IO.ofExcept (Binding.deviceMaxThreads dev)
   IO.println s!"device {dev.deviceId} ({dev.chip}, {dev.gpuFamily}, {dev.driverVersion}): max_threads_per_group {deviceMax} (metal)"
-  let plans ← Binding.loadPlans pairsDir Gen.kernels
   let mut cases : Array Case := #[]
   let mut pairsJson : List Json := []
   let mut refused : List Json := []
@@ -177,12 +180,14 @@ def main (args : List String) : IO UInt32 := do
         qsLaunch := Gen.Pairs.qsLaunch gp, mlxLaunch := Gen.Pairs.mlxLaunch gp, check := Equiv.check }
       let (lsizeMax, boundSource) := Cases.lsizeBound deviceMax runner.qsFunc runner.mlxFunc
       let k : Cases.Consts := { scopeLimit := plan.scopeLimit }
+      let region := Cases.launchRegion p
       let si := spreadInput plan p lsizeMax mCap
-      let bases := basePoints p si k
+      let bases := basePoints region si k
       let shapes := Cases.dedupShapes
-        (bases.flatMap (Cases.oneAtATime si (hostLsize p k)) ++ Cases.sample si seed sampleN)
+        (bases.flatMap (Cases.oneAtATime si (hostLsize region k)) ++ Cases.sample si seed sampleN)
       let inside := shapes.filter (Cases.inScope p k)
-      let outside := shapes.length - inside.length
+      let outsideShapes := shapes.filter (!Cases.inScope p k ·)
+      let outside := outsideShapes.length
       IO.println s!"{p.id}: {shapes.length} spread cases, {inside.length} in claimed scope, {outside} outside; lsize bound {lsizeMax} ({boundSource})"
       let mut counts : Array Nat := #[0, 0, 0, 0]
       for s in inside do
@@ -194,6 +199,17 @@ def main (args : List String) : IO UInt32 := do
         let i := match out.verdict with | .proved => 0 | .different => 1 | .excluded => 2 | .unsupported => 3
         counts := counts.modify i (· + 1)
         cases := cases.push { pair := p.id, family := p.family, shape := s, out, ms := c1 - c0 }
+      -- Outside the claimed scope: no verdict. A case inside the launch region is still run, and
+      -- its outcome (its first difference, if any) is kept as information.
+      let mut outsideJson : List Json := []
+      for s in outsideShapes do
+        if Cases.inScope region k s then
+          let out ← evalCase region k runner s
+          IO.println s!"  {s.fields}: outside claimed scope; information: {out.verdict.name} {out.entry}"
+          outsideJson := outsideJson ++ [Json.mkObj [("shape", shapeJson s), ("information", Json.mkObj [
+            ("outcome", out.verdict.name), ("detail", out.detail), ("binding", out.entry)])]]
+        else
+          outsideJson := outsideJson ++ [Json.mkObj [("shape", shapeJson s)]]
       pairsJson := pairsJson ++ [Json.mkObj [
         ("pair", p.id), ("family", p.family),
         ("counts", Json.mkObj [("PROVED", (counts[0]! : Json)), ("DIFFERENT", (counts[1]! : Json)),
@@ -208,15 +224,15 @@ def main (args : List String) : IO UInt32 := do
         ("launch_alignment", (si.align : Json)),
         ("candidates", Json.mkObj (Shape.fieldNames.map fun f => (f, natsJson (Cases.candidates si f)))),
         ("base_points", Json.arr (bases.map shapeJson).toArray),
-        ("outside_claimed_scope", Json.arr ((shapes.filter (!Cases.inScope p k ·)).map shapeJson).toArray)]]
+        ("outside_claimed_scope", Json.arr outsideJson.toArray)]]
       IO.println s!"{p.id}: PROVED {counts[0]!}, DIFFERENT {counts[1]!}, EXCLUDED {counts[2]!}, outside claimed scope {outside}, UNSUPPORTED {counts[3]!}"
   let t1 ← IO.monoMsNow
-  -- Theorems and the manifest, from one list of records.
+  -- Theorems, the manifest and the report modules, from one list of records.
   let mut proved : Array Proved := #[]
   let mut n := 0
   for c in cases do
     if c.out.verdict == .proved then
-      let module := s!"Gen.Proofs.{camel c.family}{n % chunks}"
+      let module := s!"Gen.Proofs.{Binding.camel c.family}{n % chunks}"
       proved := proved.push { name := s!"{c.pair}_{n}", pair := c.pair, shape := c.shape, module }
       n := n + 1
   let modules := proved.toList.foldl (fun acc p => if acc.contains p.module then acc else acc ++ [p.module]) []
@@ -229,6 +245,20 @@ def main (args : List String) : IO UInt32 := do
   let imports := String.join (modules.map (s!"import {·}\n"))
   IO.FS.writeFile (System.FilePath.mk leanDir / "Gen" / "Proofs" / "All.lean")
     s!"-- Generated by `lake exe l5-claims`. Do not edit.\nimport Gen.Pairs\n{imports}"
+  IO.FS.writeFile (System.FilePath.mk leanDir / "Gen" / "Manifest.lean") <|
+    "-- Generated by `lake exe l5-claims`. Do not edit.\nimport Llvmlean\n\n" ++
+    "/-- The proof-gate manifest rows (`theorems.json`), from the records of the theorems. -/\n" ++
+    "def Gen.Manifest.rows : List Llvmlean.Cases.ManifestRow := " ++
+    Cases.listLean (proved.toList.map (·.row.lean)) ++ "\n"
+  let reportCases := cases.toList.map fun c => ({ pair := c.pair, shape := c.shape, verdict := c.out.verdict } : Cases.ReportCase)
+  IO.FS.writeFile (System.FilePath.mk leanDir / "Gen" / "Report.lean") <|
+    "-- Generated by `lake exe l5-claims`. Do not edit.\nimport Llvmlean\n\n" ++
+    "/-- The evaluated cases of the report (`l5-report.json`). -/\n" ++
+    "def Gen.Report.cases : List Llvmlean.Cases.ReportCase := " ++
+    Cases.listLean (reportCases.map (·.lean)) ++ "\n\n" ++
+    "/-- The scope constant's source, per pair. -/\n" ++
+    "def Gen.Report.scopeSources : List String := " ++
+    Cases.listLean ((plans.flatMap (·.pairs)).map fun _ => scopeSource.quote) ++ "\n"
   let manifest := Json.mkObj [("schema", "quickproof/proof-gate-manifest/v1"),
     ("theorems", Json.arr (proved.map (·.json)))]
   IO.FS.writeFile (System.FilePath.mk leanDir / "theorems.json") (manifest.pretty ++ "\n")
@@ -238,8 +268,7 @@ def main (args : List String) : IO UInt32 := do
       ("driver_version", dev.driverVersion), ("max_threads_per_group", (deviceMax : Json)),
       ("max_threads_per_group_provenance", "metal")]),
     ("bindings", Json.arr (plans.map fun pl =>
-      let file := pl.family ++ Binding.exportSuffix
-      Json.mkObj [("family", pl.family), ("file", file), ("sha256", (files.lookup file).getD ""),
+      Json.mkObj [("family", pl.family), ("file", pl.file), ("sha256", (files.lookup pl.file).getD ""),
         ("homology_family", pl.homologyFamily), ("source", pl.source), ("source_sha256", pl.sourceSha)]).toArray),
     ("pairs", Json.arr pairsJson.toArray),
     ("skipped_entries", Json.arr (plans.flatMap fun pl => pl.skipped.map fun (k, w) =>

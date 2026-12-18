@@ -1,17 +1,14 @@
 /-
-  How the claim generator reads its inputs. Every rule fails closed and has one owner here:
+  How the claim generator reads what it reads at run time. It reads no JSON: the binding exports
+  and the device profile are Lean modules the compiler reads (`Llvmlean.Export`, `Vendored`).
+  Every rule here fails closed and has one owner:
   - `strictNat?`: decimal digits only, no `_`, no leading zero but in `0`;
   - `signedBound`: a stated integer of a `w`-bit type is below `2^(w-1)`;
-  - `parseJson`: the one JSON reader (`Lean.Json.parse`);
   - `readRegular`: a path is read only if it is a regular file (not a symlink, a FIFO or a
     directory), so a read cannot hang or leave the folder;
   - `manifestSha`, `pinOf`: the admission manifest row and the source pin of an admitted module.
 -/
-import Lean.Data.Json
-
 namespace Llvmlean.Input
-
-open Lean (Json)
 
 /-! ## Numbers -/
 
@@ -24,12 +21,6 @@ def strictNat? (s : String) : Option Nat :=
 /-- The bound of a stated integer for a `w`-bit integer type: `n < 2^(w-1)`, so the value is the
     same read signed or unsigned. -/
 def signedBound (w : Nat) : Nat := 2 ^ (w - 1)
-
-/-! ## JSON -/
-
-/-- The JSON reader of every generator input: `Lean.Json.parse`, its error naming `what`. -/
-def parseJson (what text : String) : Except String Json :=
-  (Json.parse text).mapError fun e => s!"{what}: {e}"
 
 /-! ## Regular files -/
 

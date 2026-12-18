@@ -1,7 +1,9 @@
 /-
   Stage 2 of the claim generator, as library code: the spread of shapes (computed from the
-  kernels, the binding and the pair's `lsize` bound), the pair's claimed scope, and the verdict
-  of one case. Cases outside the scope are not run.
+  kernels, the binding and the pair's `lsize` bound), the pair's claimed scope, the verdict of
+  one case, and the records the generated report modules are written from. A case outside the
+  claimed scope gets no verdict; one inside the pair's launch region (`launchRegion`) is still
+  run, and its outcome is kept as information.
 
   Verdicts (QS refines MLX):
   - EXCLUDED: MLX's run fails, or a binding precondition is false at the shape;
@@ -119,17 +121,19 @@ structure Consts where
   scopeLimit : Nat
   deriving Repr
 
-/-- Names a tree may read at a shape: `p.<shape field>`, `tgid` and `scope_limit`. Any other
-    name is refused. -/
-def env (k : Consts) (s : Shape) : Expr.Env := fun n =>
+/-- Names a tree may read at a shape: `p.<shape field>`, `scope_limit`, and a builtin of the
+    entry: a QS argument its builtin rows name (`names`, `Binding.builtinNames`) whose role has
+    a shape field (`Binding.builtinField`). Any other name is refused. -/
+def env (k : Consts) (names : List (String × Bind)) (s : Shape) : Expr.Env := fun n =>
   match n.splitOn "." with
   | [_, f] => match s.get? f with
     | some v => pure (.int v)
     | none => throw s!"UNSUPPORTED: `{n}` has no integer value at a shape"
-  | _ => match n with
-    | "tgid" => pure (.int s.tgid)
-    | "scope_limit" => pure (.int k.scopeLimit)
-    | _ => throw s!"UNSUPPORTED: name `{n}` in a binding tree"
+  | _ =>
+    if n == "scope_limit" then pure (.int k.scopeLimit) else
+    match names.lookup n >>= builtinField >>= s.get? with
+    | some v => pure (.int v)
+    | none => throw s!"UNSUPPORTED: name `{n}` in a binding tree"
 
 /-- `disjoint` where no launch is at hand (domains, `lsize_expr`). -/
 def noDisjoint : Expr.Disjoint := fun _ => throw "UNSUPPORTED: disjoint outside a precondition"
@@ -148,7 +152,7 @@ inductive Verdict where
   | different
   | excluded
   | unsupported
-  deriving DecidableEq, Repr
+  deriving DecidableEq, Repr, Inhabited
 
 def Verdict.name : Verdict → String
   | .proved => "PROVED"
@@ -218,6 +222,11 @@ def domainOf : Except Refused Variant → Option Ex
   | .ok v => some v.domain
   | .error r => r.domain
 
+/-- The builtin names of a binding variant's entry. -/
+def builtinsOf : Except Refused Variant → List (String × Bind)
+  | .ok v => v.builtins
+  | .error r => r.builtins
+
 /-- Where the shape lies against the pair's claimed scope (the union of its entries' domains):
     `true` when a domain holds, `false` when every domain evaluates to false, and a failure,
     naming the domain, when one does not evaluate (an unknown name, a division by zero). -/
@@ -225,7 +234,7 @@ def scopeOf (p : PairPlan) (k : Consts) (s : Shape) : Except String Bool := do
   let mut inside := false
   for v in p.variants do
     let some d := domainOf v | throw s!"UNSUPPORTED: `{entryOf v}` has no domain"
-    match Expr.evalBool (env k s) noDisjoint d with
+    match Expr.evalBool (env k (builtinsOf v) s) noDisjoint d with
     | .ok b => inside := inside || b
     | .error m => throw s!"UNSUPPORTED: domain {d.text} of `{entryOf v}` does not evaluate: {m}"
   pure inside
@@ -237,6 +246,24 @@ def inScope (p : PairPlan) (k : Consts) (s : Shape) : Bool :=
   match scopeOf p k s with
   | .ok false => false
   | _ => true
+
+/-- A domain without its atoms that read a builtin of the entry (`names`): the conjuncts of an
+    `and` that read one are dropped, and a domain that is such an atom alone holds. What is left
+    reads the shape's binding fields only. -/
+def dropBuiltinAtoms (names : List (String × Bind)) (d : Ex) : Ex :=
+  let readsBuiltin (e : Ex) : Bool := (Expr.names e).any fun n => (names.lookup n).isSome
+  match d with
+  | .and xs => .and (xs.filter (!readsBuiltin ·))
+  | e => if readsBuiltin e then .and [] else e
+
+/-- The pair's launch region: its entries' domains without their builtin atoms
+    (`dropBuiltinAtoms`), so the region a binding's launch covers whatever its builtins are. A
+    case outside the claimed scope but inside this region is run for information; the spread
+    picks base points and host launches in it. -/
+def launchRegion (p : PairPlan) : PairPlan :=
+  { p with variants := p.variants.map fun
+      | .ok v => .ok { v with domain := dropBuiltinAtoms v.builtins v.domain }
+      | .error r => .error { r with domain := r.domain.map (dropBuiltinAtoms r.builtins) } }
 
 /-- The `lsize` bound of a pair: the minimum of the device's maximum threads per threadgroup
     and the kernels' declared limits (`air.max_work_group_size`), with its source. -/
@@ -254,7 +281,7 @@ def lsizeBound (deviceMax : Nat) (qs mlx : Func) : Nat × String :=
 /-- The variant that applies at `s`: the pair's entries whose domain holds (exactly one), then
     its resolved variants whose shape preconditions hold (exactly one). -/
 def pick (p : PairPlan) (k : Consts) (s : Shape) : Except String Variant := do
-  let ev (e : Ex) := (Expr.evalBool (env k s) noDisjoint e).mapError fun m =>
+  let ev (names : List (String × Bind)) (e : Ex) := (Expr.evalBool (env k names s) noDisjoint e).mapError fun m =>
     s!"UNSUPPORTED: {e.text} does not evaluate: {m}"
   let mut hits : List (String × List (Except Refused Variant)) := []
   for v in p.variants do
@@ -262,7 +289,7 @@ def pick (p : PairPlan) (k : Consts) (s : Shape) : Except String Variant := do
       | .ok v => (v.entry, some v.domain)
       | .error r => (r.entry, r.domain)
     let some d := dom | continue
-    if (← ev d) then
+    if (← ev (builtinsOf v) d) then
       hits := match hits.find? (·.1 == key) with
         | some _ => hits.map fun (k, vs) => if k == key then (k, vs ++ [v]) else (k, vs)
         | none => hits ++ [(key, [v])]
@@ -272,7 +299,7 @@ def pick (p : PairPlan) (k : Consts) (s : Shape) : Except String Variant := do
     let mut chosen : List Variant := []
     for v in vs do
       if let .ok v := v then
-        if (← v.select.allM ev) then chosen := chosen ++ [v]
+        if (← v.select.allM (ev v.builtins)) then chosen := chosen ++ [v]
     match chosen with
     | [v] => pure v
     | [] =>
@@ -308,7 +335,7 @@ def run (p : PairPlan) (k : Consts) (pair : Runner) (s : Shape) : Outcome :=
   | .error m => { verdict := .unsupported, detail := m }
   | .ok v =>
     let entry := s!"{v.entry}/{v.variant}"
-    let e := env k s
+    let e := env k v.builtins s
     let ql := pair.qsLaunch s
     let ml := pair.mlxLaunch s
     let mf := pair.mlxFunc
@@ -340,5 +367,44 @@ def run (p : PairPlan) (k : Consts) (pair : Runner) (s : Shape) : Outcome :=
         match differenceText pair.qsFunc mf ql ml elem with
         | some d => { base with verdict := .different, detail := d }
         | none => { base with verdict := .different, detail := "the check fails, but the free terms are equal" }
+
+/-! ## The generated report modules
+
+`l5-claims` writes `Gen/Manifest.lean` and `Gen/Report.lean` from the same records it writes the
+theorems, `theorems.json` and `l5-report.json` from; the tests import them. -/
+
+/-- One row of the proof-gate manifest: a generated theorem and its module. -/
+structure ManifestRow where
+  name : String
+  module : String
+  deriving Repr, BEq, Inhabited
+
+/-- One evaluated case of the report. -/
+structure ReportCase where
+  pair : String
+  shape : Shape
+  verdict : Verdict
+  deriving Repr, BEq, Inhabited
+
+/-- The constructor of a verdict, as Lean text. -/
+def Verdict.lean : Verdict → String
+  | .proved => ".proved"
+  | .different => ".different"
+  | .excluded => ".excluded"
+  | .unsupported => ".unsupported"
+
+/-- A shape as a Lean structure instance (its fields in declaration order, Nat literals). -/
+def shapeLean (s : Shape) : String :=
+  "{ " ++ ", ".intercalate (s.fields.map fun (n, v) => s!"{n} := {v}") ++ " }"
+
+def ManifestRow.lean (r : ManifestRow) : String :=
+  "{ name := " ++ r.name.quote ++ ", module := " ++ r.module.quote ++ " }"
+
+def ReportCase.lean (c : ReportCase) : String :=
+  "{ pair := " ++ c.pair.quote ++ ", shape := " ++ shapeLean c.shape ++ ", verdict := " ++ c.verdict.lean ++ " }"
+
+/-- A list of values as a Lean list literal, one element per line. -/
+def listLean (xs : List String) : String :=
+  if xs.isEmpty then "[]" else "[\n  " ++ ",\n  ".intercalate xs ++ "]"
 
 end Llvmlean.Cases

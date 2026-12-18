@@ -1,5 +1,5 @@
 name = "llvmlean"
-defaultTargets = ["Llvmlean", "SemTest", "Gen", "RmsEval", "EquivTest", "RefModelTest", "DiffTest", "L5Test"]
+defaultTargets = ["Llvmlean", "Vendored", "SemTest", "Gen", "RmsEval", "EquivTest", "RefModelTest", "DiffTest", "L5Test"]
 
 # Precompiled, so that `native_decide` in the generated theorems runs the interpreter (`Sem`,
 # `Equiv.check`) as native code, the same code the claim generator runs. The generated kernels
@@ -8,8 +8,19 @@ defaultTargets = ["Llvmlean", "SemTest", "Gen", "RmsEval", "EquivTest", "RefMode
 name = "Llvmlean"
 precompileModules = true
 
-# Written by test-lean.sh (the kernels) and the claim generator (Gen.Pairs, Gen.Proofs.*); not
-# committed.
+# The vendored inputs (`pairs/`, pinned by `pairs/SHA256SUMS`): Lean modules the producers write,
+# a binding export per family and the device profile. The compiler is their only reader.
+[[lean_lib]]
+name = "Pairs"
+srcDir = "pairs"
+roots = ["RmsNorm", "Device"]
+
+# The index of the vendored inputs, with their compile-time schema checks.
+[[lean_lib]]
+name = "Vendored"
+
+# Written by test-lean.sh (the kernels) and the claim generator (Gen.Pairs, Gen.Proofs.*,
+# Gen.Manifest, Gen.Report); not committed.
 [[lean_lib]]
 name = "Gen"
 globs = ["Gen.+"]
@@ -37,7 +48,8 @@ name = "L5Test"
 name = "l5-pairs"
 root = "GenPairs"
 
-# Stage 2: evaluates the spread and writes Gen/Proofs, theorems.json and l5-report.json.
+# Stage 2: evaluates the spread and writes Gen/Proofs, Gen/Manifest.lean, Gen/Report.lean, and
+# the outputs theorems.json and l5-report.json.
 [[lean_exe]]
 name = "l5-claims"
 root = "GenClaims"

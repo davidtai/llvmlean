@@ -1,16 +1,16 @@
 /-
-  Reads a launch binding export (`pairs/<family>.parsed.json`, schema
-  `quicksilver/homology-binding-parsed/v1`) with `Input.parseJson`, and resolves each entry
-  against the extracted kernels' `!air.kernel` metadata (`Func.binds`, `argNames`, `argTypes`,
-  `argFields`) into a launch plan for both kernels. Every launch value comes from the binding,
-  the metadata or the shape. Nothing here names a kernel, an argument or a constant of RMSNorm.
+  Resolves a launch binding export (`Export`, a vendored Lean module that Quicksilver's
+  `homology/generate.py` writes; the Lean compiler is its only reader) against the extracted
+  kernels' `!air.kernel` metadata (`Func.binds`, `argNames`, `argTypes`, `argFields`) into a
+  launch plan for both kernels. Every launch value comes from the binding, the metadata or the
+  shape. Nothing here names a kernel, an argument or a constant of RMSNorm.
 
-  Launch values use a small vocabulary. A buffer is bound to a QS argument (`qs_param`) or to a
-  `const_buffer`; a scalar is `p.<member>` (a member of a QS struct argument) or an integer
-  literal. Anything else makes the entry UNSUPPORTED, naming the expression. `domain`,
-  `preconditions`, `lsize_expr`, `tgid_bound` and `row_slice` are exported trees (`Expr`).
+  Launch values use a small vocabulary. A buffer is bound to a QS argument (`BufferBinding.qs`)
+  or to a constant buffer (`BufferBinding.const`, exact float bits); a scalar is `p.<member>` (a
+  member of a QS struct argument) or an integer literal. Anything else makes the entry
+  UNSUPPORTED, naming the expression. A name a tree reads is `p.<shape field>`, `scope_limit`,
+  or a builtin the entry's builtin rows bind to a QS argument (`builtinField`).
 -/
-import Lean.Data.Json
 import Std.Data.TreeMap.Raw
 import Llvmlean.Claim
 import Llvmlean.Expr
@@ -20,7 +20,6 @@ import Llvmlean.Input
 
 namespace Llvmlean.Binding
 
-open Lean (Json JsonNumber)
 open Llvmlean.Expr (Ex)
 
 /-- A kernel the extract step emitted: its Lean definition name and its `Func`. -/
@@ -31,95 +30,29 @@ structure Kernel where
 /-- A failure of the input that makes a pair UNSUPPORTED (the message names the construct). -/
 def unsupported {α} (msg : String) : Except String α := throw s!"UNSUPPORTED: {msg}"
 
-/-! ## JSON access -/
+/-! ## The export's family and module file -/
 
-def field (j : Json) (k : String) : Except String Json :=
-  match j.getObjVal? k with
-  | .ok v => pure v
-  | .error _ => unsupported s!"missing field `{k}`"
+/-- `rms_norm` → `RmsNorm`. -/
+def camel (s : String) : String :=
+  String.join ((s.splitOn "_").map fun w => match w.toList with
+    | c :: cs => String.ofList (c.toUpper :: cs)
+    | [] => "")
 
-def str (j : Json) (k : String) : Except String String := do
-  match (← field j k).getStr? with
-  | .ok s => pure s
-  | .error _ => unsupported s!"field `{k}` is not a string"
+/-- The op family of an export: `<family>` of its source `targets/bindings/<family>.json`. Any
+    other source refuses the run. -/
+def familyOf (source : String) : Except String String :=
+  let bad := s!"binding export: source `{source}` is not `targets/bindings/<family>.json`"
+  match source.splitOn "/" with
+  | ["targets", "bindings", file] => match file.splitOn ".json" with
+    | [f, ""] => if f.isEmpty || !f.all (fun c => c.isLower || c.isDigit || c == '_') then throw bad else pure f
+    | _ => throw bad
+  | _ => throw bad
 
-def optStr (j : Json) (k : String) : Except String (Option String) :=
-  match j.getObjVal? k with
-  | .ok .null => pure none
-  | .ok (.str s) => pure (some s)
-  | .ok _ => unsupported s!"field `{k}` is not a string or null"
-  | .error _ => pure none
+/-- The vendored module file of a family's export: `rms_norm` → `RmsNorm.lean`. -/
+def moduleFile (family : String) : String := camel family ++ ".lean"
 
-/-- The entries of a JSON object, in key order. -/
-def entries (j : Json) : Except String (List (String × Json)) :=
-  match j with
-  | .obj kvs => pure kvs.toList
-  | _ => unsupported "expected a JSON object"
-
-def arr (j : Json) : Except String (List Json) :=
-  match j with
-  | .arr xs => pure xs.toList
-  | _ => unsupported "expected a JSON array"
-
-/-- An exported expression tree (`Expr.ofJson`). -/
-def tree (what : String) (j : Json) : Except String Ex :=
-  (Expr.ofJson j).mapError fun m => s!"{what}: {m}"
-
-/-! ## The export's schema -/
-
-/-- The schema of a JSON binding export. -/
-def jsonExportSchema : String := "quicksilver/homology-binding-parsed/v1"
-
-/-- An object with exactly the `required` keys and some of the `optional` ones. -/
-def closed (what : String) (j : Json) (required : List String) (optional : List String := []) :
-    Except String Unit := do
-  let ks ← Expr.keysOf j
-  for k in ks do
-    unless required.contains k || optional.contains k do throw s!"binding export: unknown key `{k}` in {what}"
-  for k in required do
-    unless ks.contains k do throw s!"binding export: {what} has no `{k}`"
-
-/-- The binding an export of `family` (`<family>.parsed.json`) must be made from. -/
-def sourceOf (family : String) : String := s!"targets/bindings/{family}.json"
-
-/-- The whole export has the schema's form: closed objects at every level and a closed tree at
-    every expression; its `family` (the homology family) is a non-empty string, its
-    `source_sha256` a sha256, and its `source` the binding of the file's family (`family`, from
-    the file name). Any other form refuses the run. -/
-def checkSchema (family : String) (j : Json) : Except String Unit := do
-  closed "the export" j ["schema", "source", "source_sha256", "family", "bindings"]
-  let schema ← str j "schema"
-  unless schema == jsonExportSchema do throw s!"binding export: schema `{schema}`, not `{jsonExportSchema}`"
-  let some hf := (j.getObjValAs? String "family").toOption | throw "binding export: `family` is not a string"
-  if hf.isEmpty then throw "binding export: `family` is empty"
-  let src ← str j "source"
-  unless src == sourceOf family do
-    throw s!"binding export: source `{src}` is not `{sourceOf family}`, the binding of the file's family `{family}`"
-  let sha ← str j "source_sha256"
-  unless sha.length == 64 && sha.all (fun c => c.isDigit || ('a' ≤ c && c ≤ 'f')) do
-    throw s!"binding export: source_sha256 `{sha}` is not a sha256"
-  for (key, e) in ← entries (← field j "bindings") do
-    let w := s!"entry `{key}`"
-    closed w e ["qs_kernel", "mlx_kernel", "mlx_host_name", "domain", "launch_grid", "builtins", "variants"]
-    discard <| tree w (← field e "domain")
-    let g ← field e "launch_grid"
-    closed s!"{w} launch_grid" g ["threadgroup_dims", "lsize_expr", "tgid_bound"]
-    discard <| tree w (← field g "lsize_expr")
-    discard <| tree w (← field g "tgid_bound")
-    for b in ← arr (← field e "builtins") do closed s!"{w} builtin" b ["role", "qs_param", "mlx_param"]
-    for (vn, v) in ← entries (← field e "variants") do
-      let wv := s!"{w} variant `{vn}`"
-      closed wv v ["buffers", "scalars", "preconditions"]
-      for (bn, b) in ← entries (← field v "buffers") do
-        match b.getObjVal? "const_buffer" with
-        | .ok cb =>
-          closed s!"{wv} buffer `{bn}`" b ["const_buffer"] ["qs_unused_param"]
-          closed s!"{wv} const_buffer `{bn}`" cb ["dtype", "len", "value"]
-        | .error _ =>
-          closed s!"{wv} buffer `{bn}`" b ["qs_param"] ["row_slice"]
-          if let .ok rs := b.getObjVal? "row_slice" then discard <| tree wv rs
-      for (_, s) in ← entries (← field v "scalars") do discard <| tree wv s
-      for p in ← arr (← field v "preconditions") do discard <| tree wv p
+/-- The device profile's module file in the bindings folder. -/
+def deviceFile : String := "Device.lean"
 
 /-! ## Types and literals -/
 
@@ -136,25 +69,41 @@ def scalarTy : String → Option Ty
   | "bfloat" => some .bf16
   | _ => none
 
-/-- The bit pattern of a decimal JSON number in format `t`, if it is exactly representable as a
-    normal number or zero. -/
-def floatBits (t : FTy) (n : JsonNumber) : Option Nat :=
-  let (p, bias, ebits) : Nat × Nat × Nat := match t with
-    | .bf16 => (7, 127, 8)
-    | .f32 => (23, 127, 8)
-  let sign := if n.mantissa < 0 then 1 else 0
-  let num := n.mantissa.natAbs
-  let den := 10 ^ n.exponent
-  if num == 0 then some 0 else
-  -- v = num / den = q / 2^p * 2^k with 2^p ≤ q < 2^(p+1).
-  let k : Int := if num ≥ den then (((List.range 1100).find? fun i => den * 2 ^ (i + 1) > num).getD 0 : Nat)
-    else -((((List.range 1100).find? fun i => num * 2 ^ (i + 1) ≥ den).map (· + 1)).getD 0 : Nat)
-  let (x, y) := if k ≥ 0 then (num * 2 ^ p, den * 2 ^ k.toNat) else (num * 2 ^ p * 2 ^ (-k).toNat, den)
-  if x % y != 0 then none else
-  let q := x / y
-  let e := k + bias
-  if q < 2 ^ p || q ≥ 2 ^ (p + 1) || e < 1 || e ≥ 2 ^ ebits - 1 then none else
-  some ((sign * 2 ^ (p + ebits)) + e.toNat * 2 ^ p + (q - 2 ^ p))
+/-- The format of a float literal. -/
+def FloatBits.fty : FloatBits → FTy
+  | .bf16 _ => .bf16
+  | .f32 _ => .f32
+
+/-- The bit pattern of a float literal. -/
+def FloatBits.bits : FloatBits → Nat
+  | .bf16 b => b.toNat
+  | .f32 b => b.toNat
+
+/-! ## Builtins -/
+
+/-- The binding role of a builtin and the `Bind` the AIR front end gives it. -/
+def roleBind : String → Option Bind
+  | "threadgroup_position_in_grid" => some .tgid
+  | "thread_in_threadgroup" => some .tid
+  | "threads_per_threadgroup" => some .lsize
+  | "thread_index_in_simdgroup" => some .lane
+  | "simdgroup_index_in_threadgroup" => some .sgi
+  | _ => none
+
+/-- The one table of the builtins a binding tree may read: the shape field that is the
+    builtin's value at a launch. A tree reads a builtin by the QS argument name its entry's
+    builtin row gives that role (`builtinNames`), never by a fixed name. -/
+def builtinField : Bind → Option String
+  | .tgid => some "tgid"
+  | .lsize => some "lsize"
+  | _ => none
+
+/-- The builtin names of an entry: the QS argument of each builtin row whose role is known,
+    with the role's `Bind`. -/
+def builtinNames (rows : List BuiltinRow) : List (String × Bind) :=
+  rows.filterMap fun r => match r.qsParam, roleBind r.role with
+    | some n, some b => some (n, b)
+    | _, _ => none
 
 /-! ## Plans -/
 
@@ -192,6 +141,8 @@ structure Variant where
   variant : String
   mlx : Kernel
   domain : Ex
+  /-- The builtin names of the entry (`builtinNames`). -/
+  builtins : List (String × Bind)
   /-- Preconditions over shape fields only: they choose the variant in the generated launch. -/
   select : List Ex
   /-- Every precondition, checked at every case. -/
@@ -207,12 +158,15 @@ structure Refused where
   variant : String
   mlx : Option Kernel
   domain : Option Ex
+  builtins : List (String × Bind)
   reason : String
 
-/-- One family's resolved binding (one binding file). -/
+/-- One family's resolved binding (one binding export). -/
 structure Plan where
-  /-- The op family: the binding file's name. -/
+  /-- The op family: the name of the binding file the export was made from. -/
   family : String
+  /-- The vendored module file of the export (`moduleFile`). -/
+  file : String
   /-- The binding the export was made from, and its sha256, as the export records them. -/
   source : String
   sourceSha : String
@@ -368,33 +322,24 @@ def Func.maxAlign (f : Func) : Nat :=
     | _ => m) 1
   f.params.foldl (fun m p => max m (p.align.getD 1)) a
 
-/-- The binding role of a builtin and the `Bind` the AIR front end gives it. -/
-def roleBind : String → Option Bind
-  | "threadgroup_position_in_grid" => some .tgid
-  | "thread_in_threadgroup" => some .tid
-  | "threads_per_threadgroup" => some .lsize
-  | "thread_index_in_simdgroup" => some .lane
-  | "simdgroup_index_in_threadgroup" => some .sgi
-  | _ => none
-
 def isBuiltin : Bind → Bool
   | .buffer .. => false
   | _ => true
 
 /-- The binding's builtin rows agree with both kernels' metadata: each named argument has the
-    row's builtin, a null MLX argument means MLX has none, and every builtin argument of either
-    kernel has a row. -/
-def checkBuiltins (rows : List Json) (qs mlx : Func) : Except String Unit := do
+    row's builtin, a missing MLX argument means MLX has none, and every builtin argument of
+    either kernel has a row. -/
+def checkBuiltins (rows : List BuiltinRow) (qs mlx : Func) : Except String Unit := do
   let mut seenQs : List Nat := []
   let mut seenMlx : List Nat := []
   for r in rows do
-    let role ← str r "role"
+    let role := r.role
     let some b := roleBind role | unsupported s!"builtin role `{role}`"
-    let qp ← str r "qs_param"
+    let some qp := r.qsParam | unsupported s!"builtin `{role}`: no QS argument"
     let some qi := Func.argIdx? qs qp | unsupported s!"builtin `{role}`: QS argument `{qp}` is not in the metadata"
     unless qs.binds[qi]? == some b do unsupported s!"builtin `{role}`: QS argument `{qp}` is not that builtin"
     seenQs := qi :: seenQs
-    match ← optStr r "mlx_param" with
+    match r.mlxParam with
     | some mp =>
       let some mi := Func.argIdx? mlx mp | unsupported s!"builtin `{role}`: MLX argument `{mp}` is not in the metadata"
       unless mlx.binds[mi]? == some b do unsupported s!"builtin `{role}`: MLX argument `{mp}` is not that builtin"
@@ -417,14 +362,19 @@ def shapeFieldOf (what : String) (e : Ex) : Except String String :=
     | _ => unsupported s!"{what}: `{n}` is not `p.<field>`"
   | _ => unsupported s!"{what}: `{e.text}` is not `p.<field>`"
 
-def rowsOf (e : Ex) : Except String String :=
+/-- `n` names the threadgroup-position builtin of the entry. -/
+def isTgid (names : List (String × Bind)) (n : String) : Bool := names.lookup n == some .tgid
+
+def rowsOf (names : List (String × Bind)) (e : Ex) : Except String String :=
   match e with
-  | .cmp .lt (.var "tgid") r => shapeFieldOf "tgid_bound" r
+  | .cmp .lt (.var t) r => if isTgid names t then shapeFieldOf "tgid_bound" r
+    else unsupported s!"tgid_bound `{e.text}`: `{t}` is not the threadgroup_position_in_grid builtin"
   | _ => unsupported s!"tgid_bound `{e.text}` is not `tgid < p.<field>`"
 
-def rowLenOf (e : Ex) : Except String String :=
+def rowLenOf (names : List (String × Bind)) (e : Ex) : Except String String :=
   match e with
-  | .binop .mul (.var "tgid") r => shapeFieldOf "row_slice" r
+  | .binop .mul (.var t) r => if isTgid names t then shapeFieldOf "row_slice" r
+    else unsupported s!"row_slice `{e.text}`: `{t}` is not the threadgroup_position_in_grid builtin"
   | _ => unsupported s!"row_slice `{e.text}` is not `tgid * p.<field>`"
 
 /-- Lean-renderable selection preconditions: those that read only `p.<shape field>`. -/
@@ -433,11 +383,23 @@ def isShapeOnly (e : Ex) : Bool :=
     | [_, f] => Shape.fieldNames.contains f
     | _ => false
 
+def bufferQsParam : BufferBinding → Option String
+  | .qs p _ => some p
+  | .const .. => none
+
+def bufferUnusedParam : BufferBinding → Option String
+  | .const _ _ p => p
+  | .qs .. => none
+
+def rowSliceOf : BufferBinding → Option Ex
+  | .qs _ rs => rs
+  | .const .. => none
+
 /-- The QS side's fills, given the variant's buffer bindings. Float buffers and float struct
     members get symbolic inputs in argument order, so both kernels share them. Returns the
     plan and the value of every struct member, by `<arg>.<member>`. -/
-def qsFills (qs : Func) (bufs : List (String × Json)) (count : List String) :
-    Except String (LaunchPlan × List (String × (Ty × SVal))) := do
+def qsFills (names : List (String × Bind)) (qs : Func) (bufs : List (String × BufferBinding))
+    (count : List String) : Except String (LaunchPlan × List (String × (Ty × SVal))) := do
   let mut fills : Array (Option Fill) := #[]
   let mut members : List (String × (Ty × SVal)) := []
   let mut named : List (String × Nat) := []
@@ -475,43 +437,30 @@ def qsFills (qs : Func) (bufs : List (String × Json)) (count : List String) :
       let size := fs.foldl (fun e m => max e (m.offset + m.size)) 0
       fill := .scalars space size vals
     else
-      -- A float buffer bound by `qs_param`, or a QS argument the variant leaves unused and
+      -- A float buffer bound to a QS argument, or a QS argument the variant leaves unused and
       -- binds to the MLX constant buffer.
-      match bufs.find? fun (_, b) => (str b "qs_param").toOption == some name with
+      match bufs.find? fun (_, b) => bufferQsParam b == some name with
       | some (key, b) =>
         let some t := floatTy tyName | unsupported s!"QS buffer `{name}` has element type `{tyName}`"
         named := named ++ [(key, slot)]
         let mis := if Shape.fieldNames.contains s!"{key}_align" then some s!"{key}_align" else none
         let mut cnt := count
-        if let .ok rs := b.getObjVal? "row_slice" then
-          cnt := [count.head!, ← rowLenOf (← tree "row_slice" rs)]
+        if let some rs := rowSliceOf b then
+          cnt := [count.head!, ← rowLenOf names rs]
         fill := .floats space t cnt ((ids.lookup i).getD 0) mis
       | none =>
-        match bufs.find? fun (_, b) => (str b "qs_unused_param").toOption == some name with
-        | some (key, b) =>
+        match bufs.find? fun (_, b) => bufferUnusedParam b == some name with
+        | some (key, .const v len _) =>
           named := named ++ [(key, slot)]
-          fill ← constFill space (← field b "const_buffer")
-        | none => unsupported s!"QS argument `{name}` has no binding"
+          fill := .lit space v.fty len v.bits
+        | _ => unsupported s!"QS argument `{name}` has no binding"
     while fills.size ≤ slot do fills := fills.push none
     if (fills[slot]!).isSome then unsupported s!"two QS arguments at slot {slot}"
     fills := fills.set! slot (some fill)
   let some dense := fills.mapM id | unsupported "QS buffer slots are not dense"
   pure ({ fills := dense, named }, members)
-where
-  constFill (space : Nat) (cb : Json) : Except String Fill := do
-    let dt ← str cb "dtype"
-    let some t := floatTy dt | unsupported s!"const_buffer dtype `{dt}`"
-    let len ← match (← field cb "len").getNat? with
-      | .ok n => pure n
-      | .error _ => unsupported "const_buffer len is not a natural number"
-    let bits ← match ← field cb "value" with
-      | .num n => match floatBits t n with
-        | some b => pure b
-        | none => unsupported s!"const_buffer value {n} is not exact in {dt}"
-      | _ => unsupported "const_buffer value is not a number"
-    pure (Fill.lit space t len bits)
 
-/-- A scalar tree of the launch-value vocabulary: an `ident` `<qs struct arg>.<member>` or a
+/-- A scalar tree of the launch-value vocabulary: a `var` `<qs struct arg>.<member>` or a
     `num`. -/
 def scalarVal (members : List (String × (Ty × SVal))) (e : Ex) : Except String (Ty × SVal) :=
   match e with
@@ -523,11 +472,11 @@ def scalarVal (members : List (String × (Ty × SVal))) (e : Ex) : Except String
 
 /-- The MLX side's fills: each buffer argument by its name in the binding's `buffers` (the QS
     argument's fill, or the constant buffer) or `scalars` (one value at offset 0). -/
-def mlxFills (qs mlx : Func) (qsPlan : LaunchPlan) (bufs : List (String × Json))
-    (scalars : List (String × Json)) (members : List (String × (Ty × SVal))) : Except String LaunchPlan := do
+def mlxFills (qs mlx : Func) (qsPlan : LaunchPlan) (bufs : List (String × BufferBinding))
+    (scalars : List (String × Ex)) (members : List (String × (Ty × SVal))) : Except String LaunchPlan := do
   let mut fills : Array (Option Fill) := #[]
   let mut named : List (String × Nat) := []
-  for (k, _) in bufs ++ scalars do
+  for k in bufs.map (·.1) ++ scalars.map (·.1) do
     if (Func.argIdx? mlx k).isNone then unsupported s!"binding argument `{k}` is not an MLX argument"
   for i in List.range mlx.binds.size do
     let some (slot, space) := Func.slotOf? mlx i | continue
@@ -535,27 +484,24 @@ def mlxFills (qs mlx : Func) (qsPlan : LaunchPlan) (bufs : List (String × Json)
     let tyName := (mlx.argTypes[i]?).getD ""
     if (bufs.lookup name).isSome then named := named ++ [(name, slot)]
     let fill ← match bufs.lookup name, scalars.lookup name with
-      | some b, _ => do
-        match (str b "qs_param").toOption with
-        | some qp =>
-          let some qi := Func.argIdx? qs qp | unsupported s!"buffer `{name}`: QS argument `{qp}` is not in the metadata"
-          let some (qslot, _) := Func.slotOf? qs qi | unsupported s!"buffer `{name}`: QS argument `{qp}` is not a buffer"
-          unless floatTy tyName == floatTy ((qs.argTypes[qi]?).getD "") && (floatTy tyName).isSome do
-            unsupported s!"buffer `{name}`: MLX element type `{tyName}` differs from QS `{qp}`"
-          match qsPlan.fills[qslot]? with
-          | some (.floats _ t cnt id mis) => pure (Fill.floats space t cnt id mis)
-          | _ => unsupported s!"buffer `{name}`: QS argument `{qp}` is not a float buffer"
-        | none =>
-          match qsPlan.named.lookup name >>= (qsPlan.fills[·]?) with
-          | some (.lit _ t len bits) =>
-            if floatTy tyName != some t then unsupported s!"buffer `{name}`: const_buffer type differs from `{tyName}`"
-            pure (Fill.lit space t len bits)
-          | _ => unsupported s!"buffer `{name}`: neither qs_param nor const_buffer"
+      | some (.qs qp _), _ => do
+        let some qi := Func.argIdx? qs qp | unsupported s!"buffer `{name}`: QS argument `{qp}` is not in the metadata"
+        let some (qslot, _) := Func.slotOf? qs qi | unsupported s!"buffer `{name}`: QS argument `{qp}` is not a buffer"
+        unless floatTy tyName == floatTy ((qs.argTypes[qi]?).getD "") && (floatTy tyName).isSome do
+          unsupported s!"buffer `{name}`: MLX element type `{tyName}` differs from QS `{qp}`"
+        match qsPlan.fills[qslot]? with
+        | some (.floats _ t cnt id mis) => pure (Fill.floats space t cnt id mis)
+        | _ => unsupported s!"buffer `{name}`: QS argument `{qp}` is not a float buffer"
+      | some (.const ..), _ => do
+        match qsPlan.named.lookup name >>= (qsPlan.fills[·]?) with
+        | some (.lit _ t len bits) =>
+          if floatTy tyName != some t then unsupported s!"buffer `{name}`: const_buffer type differs from `{tyName}`"
+          pure (Fill.lit space t len bits)
+        | _ => unsupported s!"buffer `{name}`: a const_buffer no QS argument stands for"
       | none, some sc => do
-        let e ← tree s!"scalar `{name}`" sc
-        let (t, v) ← scalarVal members e
+        let (t, v) ← scalarVal members sc
         let some aty := scalarTy tyName | unsupported s!"scalar `{name}` has type `{tyName}`"
-        if aty != t then unsupported s!"scalar `{name}`: `{e.text}` is not a `{tyName}`"
+        if aty != t then unsupported s!"scalar `{name}`: `{sc.text}` is not a `{tyName}`"
         let some size := t.size | unsupported s!"scalar `{name}` has no size"
         pure (Fill.scalars space size [(0, t, v)])
       | none, none => unsupported s!"MLX argument `{name}` has no binding"
@@ -573,90 +519,95 @@ def intWidth (fs : List Func) (members : List (String × (Ty × SVal))) : Nat :=
   (ps ++ members.map (width ·.2.1)).foldl max 0
 
 /-- Resolves one variant of one entry. -/
-def resolveVariant (entry vname : String) (e v : Json) (qs : Func) (mlx : Kernel) (domain : Ex) :
-    Except String Variant := do
-  let grid ← field e "launch_grid"
-  let tgidBound ← tree "tgid_bound" (← field grid "tgid_bound")
-  let lsizeExpr ← tree "lsize_expr" (← field grid "lsize_expr")
-  let dims ← str grid "threadgroup_dims"
-  unless dims == "1D" do unsupported s!"threadgroup_dims `{dims}`"
-  checkBuiltins (← arr (← field e "builtins")) qs mlx.func
-  let bufs ← entries (← field v "buffers")
-  let scalars ← entries (← field v "scalars")
-  let rows ← rowsOf tgidBound
+def resolveVariant (entry vname : String) (e : Entry) (v : VariantSpec) (qs : Func) (mlx : Kernel)
+    (domain : Ex) : Except String Variant := do
+  let names := builtinNames e.builtins
+  let grid := e.launchGrid
+  let tgidBound := grid.tgidBound
+  let lsizeExpr := grid.lsizeExpr
+  unless grid.threadgroupDims == "1D" do unsupported s!"threadgroup_dims `{grid.threadgroupDims}`"
+  checkBuiltins e.builtins qs mlx.func
+  let bufs := v.buffers
+  let scalars := v.scalars
+  let rows ← rowsOf names tgidBound
   -- A buffer without `row_slice` gets the same element count as the row-sliced ones.
-  let rowLens ← bufs.filterMapM fun (_, b) => match b.getObjVal? "row_slice" with
-    | .ok rs => do pure (some (← rowLenOf (← tree "row_slice" rs)))
-    | .error _ => pure none
+  let slices := bufs.filterMap fun (_, b) => rowSliceOf b
+  let rowLens ← slices.mapM (rowLenOf names)
   let some rl := rowLens.head? | unsupported "no buffer has a row_slice"
   unless rowLens.all (· == rl) do unsupported "buffers have different row lengths"
-  let (qsPlan, members) ← qsFills qs bufs [rows, rl]
+  let (qsPlan, members) ← qsFills names qs bufs [rows, rl]
   let mlxPlan ← mlxFills qs mlx.func qsPlan bufs scalars members
-  let checks ← (← arr (← field v "preconditions")).mapM (tree "precondition")
+  let checks := v.preconditions
   -- Every integer of the variant is below the signed bound of the widest integer type the two
   -- kernels use (`Input.signedBound`).
   let w := intWidth (qs :: [mlx.func]) members
   let bound := Input.signedBound w
   let beyond := s!"is not below 2^{w - 1} = {bound}, the signed bound of i{w}, the widest integer type of the kernels"
-  let slices ← bufs.filterMapM fun (_, b) => match b.getObjVal? "row_slice" with
-    | .ok rs => do pure (some (← tree "row_slice" rs))
-    | .error _ => pure none
-  let scalarTrees ← scalars.mapM fun (n, sc) => tree s!"scalar `{n}`" sc
   let trees := [("domain", domain), ("tgid_bound", tgidBound), ("lsize_expr", lsizeExpr)] ++
-    checks.map (("precondition", ·)) ++ slices.map (("row_slice", ·)) ++ scalarTrees.map (("scalar", ·))
+    checks.map (("precondition", ·)) ++ slices.map (("row_slice", ·)) ++ scalars.map (fun s => ("scalar", s.2))
   for (what, t) in trees do
     for n in Expr.literals t do
       unless n < bound do unsupported s!"literal {n} in {what} {t.text} {beyond}"
   for f in qsPlan.fills.toList ++ mlxPlan.fills.toList do
     if let .lit _ _ len _ := f then
       unless len < bound do unsupported s!"const_buffer len {len} {beyond}"
-  pure { entry, variant := vname, mlx, domain, select := checks.filter isShapeOnly, checks,
-         lsizeExpr, tgidBound, qsPlan, mlxPlan }
+  pure { entry, variant := vname, mlx, domain, builtins := names, select := checks.filter isShapeOnly,
+         checks, lsizeExpr, tgidBound, qsPlan, mlxPlan }
 
-/-- Resolves a family's binding file against the extracted kernels. An entry takes part when
-    both its QS kernel and its MLX kernel (`mlx_host_name`) were extracted; all such entries
-    must name one QS kernel. The scope constant is measured by the probe kernel (`scopeLimit`);
-    the literal the domains state must equal it, else every variant is refused naming both. -/
-def resolve (family : String) (binding : Json) (kernels : List Kernel) : Except String Plan := do
-  checkSchema family binding
+/-- The names of a list are distinct; else the run is refused, naming the first one repeated. -/
+def checkUnique (what : String) (names : List String) : Except String Unit :=
+  match names.find? (fun n => names.count n > 1) with
+  | some n => throw s!"binding export: {what} `{n}` is listed twice"
+  | none => pure ()
+
+/-- Resolves a binding export against the extracted kernels. An entry takes part when both its
+    QS kernel and its MLX kernel (`mlxHostName`) were extracted; all such entries must name one
+    QS kernel. The scope constant is measured by the probe kernel (`scopeLimit`); the literal
+    the domains state must equal it, else every variant is refused naming both. The export's
+    source must be `targets/bindings/<family>.json`, its `sourceSha256` a sha256, its homology
+    family non-empty, and no list of named things may name one twice; anything else refuses the
+    run. (Its schema is checked at compile time, `Vendored`.) -/
+def resolve (ex : Export) (kernels : List Kernel) : Except String Plan := do
+  let family ← familyOf ex.source
+  unless Input.isHex 64 ex.sourceSha256 do throw s!"binding export: source_sha256 `{ex.sourceSha256}` is not a sha256"
+  if ex.family.isEmpty then throw "binding export: the homology family is empty"
+  checkUnique "entry" (ex.entries.map (·.1))
+  for (key, e) in ex.entries do
+    checkUnique s!"variant of `{key}`" (e.variants.map (·.1))
+    for (vn, v) in e.variants do
+      checkUnique s!"buffer of `{key}`/{vn}" (v.buffers.map (·.1))
+      checkUnique s!"scalar of `{key}`/{vn}" (v.scalars.map (·.1))
   let byName (n : String) := kernels.find? (·.func.name == n)
-  let all ← entries (← field binding "bindings")
-  let domains ← all.mapM fun (_, e) => do pure (tree "domain" (← field e "domain"))
   let some probe := byName scopeProbeKernel | throw s!"the scope probe kernel {scopeProbeKernel} is not extracted"
   let limit ← scopeLimit probe.func
-  let stated ← domainLimit (domains.filterMap (·.toOption))
+  let stated ← domainLimit (ex.entries.map (·.2.domain))
   let mismatch : Option String := if stated == limit then none else
     some s!"UNSUPPORTED: scope constant: the binding domains state {stated}, MLX's RMS_LOOPED_LIMIT (probe {scopeProbeKernel}) is {limit}"
   let mut variants : List (Except Refused Variant) := []
   let mut skipped : List (String × String) := []
   let mut qsK : Option Kernel := none
-  for ((key, e), dom) in all.zip domains do
+  for (key, e) in ex.entries do
     if (key.splitOn "[op=").length > 1 && (switchArm key).isNone then
       throw s!"entry key `{key}`: `[op=` without a switch arm `[op=<N>:<name>]` (N in strict decimal)"
-    let qn ← str e "qs_kernel"
-    let mn ← str e "mlx_host_name"
-    let dom := dom.map (withScopeLimit stated)
-    match byName qn, byName mn with
+    let dom := withScopeLimit stated e.domain
+    let names := builtinNames e.builtins
+    match byName e.qsKernel, byName e.mlxHostName with
     | some q, some m =>
       if let some q0 := qsK then
         if q0.func.name != q.func.name then unsupported s!"entries name two QS kernels: {q0.func.name}, {q.func.name}"
       qsK := some q
-      for (vname, v) in ← entries (← field e "variants") do
+      for (vname, v) in e.variants do
         let r : Except String Variant := do
           if let some msg := mismatch then throw msg
-          let d ← match dom with
-            | .ok d => pure d
-            | .error msg => unsupported s!"domain ({msg})"
-          resolveVariant key vname e v q.func m d
+          resolveVariant key vname e v q.func m dom
         variants := variants ++ [r.mapError fun reason =>
-          { entry := key, variant := vname, mlx := some m, domain := dom.toOption, reason }]
-    | _, _ => skipped := skipped ++ [(key, s!"kernels {qn} and {mn} are not both extracted")]
+          { entry := key, variant := vname, mlx := some m, domain := some dom, builtins := names, reason }]
+    | _, _ => skipped := skipped ++ [(key, s!"kernels {e.qsKernel} and {e.mlxHostName} are not both extracted")]
   let some qs := qsK | unsupported s!"no entry of family {family} has both kernels extracted"
   let mlxFuncs := variants.filterMap fun v => (mlxOf v).map (·.func)
   let align := (qs.func :: mlxFuncs).foldl (fun a f => max a (Func.maxAlign f)) 1
-  pure { family, source := ← str binding "source", sourceSha := ← str binding "source_sha256",
-         homologyFamily := ← str binding "family", qs, align,
-         scopeLimit := limit, variants, skipped }
+  pure { family, file := moduleFile family, source := ex.source, sourceSha := ex.sourceSha256,
+         homologyFamily := ex.family, qs, align, scopeLimit := limit, variants, skipped }
 
 /-! ## The device profile -/
 
@@ -674,57 +625,25 @@ def deviceMaxThreads (d : Device) : Except String Nat := do
     throw s!"device profile: max_threads_per_group has provenance `{originName d.maxThreadsPerGroupOrigin}`, not `metal`"
   pure n
 
-/-- The provenance names of a JSON profile. -/
-def originOf? : String → Option Origin
-  | "missing" => some .missing | "host" => some .host | "metal" => some .metal
-  | "catalog" => some .catalog | "derived" => some .derived | "declared" => some .declared
-  | "user" => some .user | "project" => some .project | "environment" => some .environment
-  | "explicit" => some .explicit | _ => none
-
-/-- Reads a quickdevice profile (`quickdevice probe --json --no-overlay`): the device identity
-    and `max_threads_per_group` with its provenance (`deviceMaxThreads`). Any missing field
-    fails. -/
-def device (j : Json) : Except String Device := do
-  let need (k : String) : Except String String := match j.getObjValAs? String k with
-    | .ok s => pure s
-    | .error _ => throw s!"device profile: no string field `{k}`"
-  let n ← match j.getObjValAs? Nat "max_threads_per_group" with
-    | .ok n => pure n
-    | .error _ => throw "device profile: no natural-number field `max_threads_per_group`"
-  let prov ← match (j.getObjVal? "provenance").bind (·.getObjValAs? String "max_threads_per_group") with
-    | .ok p => pure p
-    | .error _ => throw "device profile: no provenance of max_threads_per_group"
-  let some origin := originOf? prov | throw s!"device profile: provenance `{prov}`"
-  let d : Device := {
-    schema := deviceSchema, deviceId := ← need "device_id", chip := ← need "chip",
-    gpuFamily := ← need "gpu_family", driverVersion := ← need "driver_version",
-    maxThreadsPerGroup := n, maxThreadsPerGroupOrigin := origin }
-  discard <| deviceMaxThreads d
-  pure d
-
-/-- Reads the device profile file: a regular file of JSON (`Input.readRegularText`,
-    `Input.parseJson`); anything else fails. -/
-def readDevice (path : System.FilePath) : IO Device := do
-  let text ← Input.readRegularText path
-  IO.ofExcept (device (← IO.ofExcept (Input.parseJson "device profile" text)))
-
-/-- The device profile's file name in the bindings folder. -/
-def deviceFile : String := "quickdevice-probe.json"
+/-! ## The vendored inputs -/
 
 /-- The list of the vendored inputs in the bindings folder. -/
 def sumsFile : String := "SHA256SUMS"
 
+/-- The files of the bindings folder that are not inputs. -/
+def notInputs : List String := [sumsFile, "README.md"]
+
 /-- The vendored inputs of a folder: exactly the files its `SHA256SUMS` lists (lines
     `<sha256>  <name>`), each present with that digest (computed here). A listed file that is
-    missing or differs, a malformed line, or any `*.json` of the folder that is not listed
-    refuses the run. `SHA256SUMS` and every listed file must be regular files
+    missing or differs, a malformed line, or any other file of the folder (but `SHA256SUMS` and
+    `README.md`) refuses the run. `SHA256SUMS` and every listed file must be regular files
     (`Input.readRegular`). Returns each name with its digest, in list order. -/
 def vendored (dir : System.FilePath) : IO (List (String × String)) := do
   let text ← Input.readRegularText (dir / sumsFile)
   let rows ← ((text.splitOn "\n").filter (!·.isEmpty)).mapM fun l =>
     match l.splitOn "  " with
     | [sha, name] =>
-      if sha.length == 64 && sha.all (fun c => c.isDigit || ('a' ≤ c && c ≤ 'f')) && !name.isEmpty && !name.contains '/'
+      if Input.isHex 64 sha && !name.isEmpty && !name.contains '/' && !notInputs.contains name
       then pure (name, sha) else throw (IO.userError s!"{sumsFile}: malformed line `{l}`")
     | _ => throw (IO.userError s!"{sumsFile}: malformed line `{l}`")
   for (name, sha) in rows do
@@ -733,32 +652,26 @@ def vendored (dir : System.FilePath) : IO (List (String × String)) := do
     let got := Sha256.hex (← Input.readRegular p)
     unless got == sha do throw (IO.userError s!"vendored file {name} has sha256 {got}, {sumsFile} lists {sha}")
   for e in ← dir.readDir do
-    if e.path.extension == some "json" && !rows.any (·.1 == e.fileName) then
+    unless notInputs.contains e.fileName || rows.any (·.1 == e.fileName) do
       throw (IO.userError s!"{e.fileName} is not listed in {sumsFile}")
   pure rows
 
-/-- The suffix of a binding export's file name: `<family>.parsed.json`. -/
-def exportSuffix : String := ".parsed.json"
+/-- The vendored files the compiled inputs come from: the module file of each export's family
+    (`moduleFile`) and the device profile. -/
+def inputFiles (exports : List Export) : Except String (List String) := do
+  pure ((← exports.mapM fun e => do pure (moduleFile (← familyOf e.source))) ++ [deviceFile])
 
-/-- The binding exports of a folder: the vendored `<family>.parsed.json`, in name order, each with
-    the family its name gives. Any other vendored `*.json` but the device profile refuses the
-    run. -/
-def bindingFiles (dir : System.FilePath) : IO (List (String × System.FilePath)) := do
-  let mut fs := #[]
-  for (n, _) in ← vendored dir do
-    if n == deviceFile || !n.endsWith ".json" then continue
-    unless n.endsWith exportSuffix && n.length > exportSuffix.length do
-      throw (IO.userError s!"{n} is neither the device profile nor a binding export `<family>{exportSuffix}`")
-    fs := fs.push ((n.dropEnd exportSuffix.length).toString, dir / n)
-  pure (fs.qsort (fun a b => a.1 < b.1)).toList
-
-/-- Reads and resolves every binding of a folder against the kernels. -/
-def loadPlans (dir : System.FilePath) (kernels : List Kernel) : IO (List Plan) := do
-  let plans ← (← bindingFiles dir).mapM fun (family, path) => do
-    let json ← IO.ofExcept (Input.parseJson path.toString (← Input.readRegularText path))
-    match resolve family json kernels with
+/-- Checks the vendored folder (`vendored`) and that its files are exactly the modules the
+    compiled inputs come from (`inputFiles`), then resolves every export against the kernels. -/
+def loadPlans (dir : System.FilePath) (exports : List Export) (kernels : List Kernel) : IO (List Plan) := do
+  let files ← vendored dir
+  let expected ← IO.ofExcept (inputFiles exports)
+  let listed := files.map (·.1)
+  unless listed.all expected.contains && expected.all listed.contains && expected.eraseDups.length == expected.length do
+    throw (IO.userError s!"{sumsFile} lists {listed}; the compiled inputs come from {expected}")
+  let plans ← exports.mapM fun e => match resolve e kernels with
     | .ok p => pure p
-    | .error e => throw (IO.userError s!"{family}: {e}")
+    | .error m => throw (IO.userError s!"{e.source}: {m}")
   match checkPairIds ((plans.flatMap (·.pairs)).map (·.id)) with
   | .ok () => pure plans
   | .error e => throw (IO.userError e)
