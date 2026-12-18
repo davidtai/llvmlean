@@ -613,6 +613,34 @@ const Gen = struct {
         try self.write("names", "triple-other", try self.sub(b, "air64_v29-apple-macosx27.2.0", "arm64-apple-macosx15.0.0"));
     }
 
+    /// Repeated definitions, where LLVM merges, appends, replaces or rejects: a second non-empty
+    /// line of a named metadata, a repeated string key in one group, a repeated `!N` id and a
+    /// repeated named type. A `same-` case is the same program only if LLVM reads the repeat as
+    /// llvmlean does.
+    fn repeats(self: *Gen) !void {
+        const b = try self.base();
+        // Two kernels, both bound in `!air.kernel`, on one line (base) or two.
+        const two = try std.mem.concat(self.a, u8, &.{ try self.sub(b, "!air.kernel = !{!0}", "!air.kernel = !{!0, !20}\n!20 = !{void (float addrspace(1)*, i32)* @k2, !1, !2}"), try self.sub(KERNEL, "@k(", "@k2(") });
+        try self.write("dup-named-kernel", "base", two);
+        try self.write("dup-named-kernel", "same-second-line", try self.sub(two, "!air.kernel = !{!0, !20}", "!air.kernel = !{!0}\n!air.kernel = !{!20}"));
+        // The compile options, on one line (base) or two.
+        var ids: std.ArrayList(u8) = .empty;
+        for (0..module.AIR_COMPILE_OPTIONS.len - 1) |i| try ids.print(self.a, "{s}!{d}", .{ if (i > 0) ", " else "", 40 + i });
+        const last = 40 + module.AIR_COMPILE_OPTIONS.len - 1;
+        try self.write("dup-named-options", "base", b);
+        try self.write("dup-named-options", "same-second-line", try self.sub(b, try std.fmt.allocPrint(self.a, "!air.compile_options = !{{{s}, !{d}}}", .{ ids.items, last }), try std.fmt.allocPrint(self.a, "!air.compile_options = !{{{s}}}\n!air.compile_options = !{{!{d}}}", .{ ids.items, last })));
+        // A string key twice in one group: the table's value last, or another value last.
+        try self.write("dup-key", "base", b);
+        try self.write("dup-key", "same-table-value-last", try self.sub(b, "\"frame-pointer\"=\"all\"", "\"frame-pointer\"=\"none\" \"frame-pointer\"=\"all\""));
+        try self.write("dup-key", "other-value-last", try self.sub(b, "\"frame-pointer\"=\"all\"", "\"frame-pointer\"=\"all\" \"frame-pointer\"=\"none\""));
+        // A metadata id defined twice with the same node, and a named type defined twice.
+        try self.write("dup-node", "base", b);
+        try self.write("dup-node", "same-node-twice", try std.fmt.allocPrint(self.a, "{s}!8 = !{{!9, !9, i64 0}}\n", .{b}));
+        const typed = try self.sub(b, AIR_HEAD, AIR_HEAD ++ "%struct.T = type { i32 }\n");
+        try self.write("dup-type", "base", typed);
+        try self.write("dup-type", "same-type-twice", try self.sub(typed, "%struct.T = type { i32 }\n", "%struct.T = type { i32 }\n%struct.T = type { i32 }\n"));
+    }
+
     /// Every admitted module (a `pass` row of the manifest), rejoined on one line and one token
     /// per line (`same-`).
     fn admitted(self: *Gen) !void {
@@ -647,6 +675,7 @@ pub fn main(init: std.process.Init) !void {
         try g.kernel();
         try g.metadata();
         try g.names();
+        try g.repeats();
         try g.admitted();
         return out(init.io, try std.fmt.allocPrint(a, "cases: {d}\n", .{g.count}));
     }
