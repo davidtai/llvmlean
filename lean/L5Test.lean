@@ -5,9 +5,10 @@
   `Pair.family`, strict decimal numbers, regular-file reads, the
   device profile and the `lsize` bound, integer and `const_buffer` bounds, the claimed scope
   (and domains that do not evaluate), spread extraction, the launch-value vocabulary, the
-  verdict and location of a mutated kernel, and the agreement of `theorems.json` with the
-  generated theorems and the report. `test-lean.sh` tests the command-line numbers and a
-  symlink, a FIFO and a directory in place of each vendored input.
+  verdict and location of a mutated kernel, the lawful path (PROVED (lawful) only where `check`
+  fails and `check_law` holds), and the agreement of `theorems.json` with the generated
+  theorems of both claim kinds and the report. `test-lean.sh` tests the command-line numbers
+  and a symlink, a FIFO and a directory in place of each vendored input.
 -/
 import Llvmlean
 import Gen.Pairs
@@ -642,6 +643,28 @@ open Lean (Json) in
   let m := Cases.run sp k0 (runnerOf single mutated.1) s0
   unless m.verdict == .different && contains m.detail "operand path" do
     throw (IO.userError s!"mutated: {m.verdict.name} {m.detail}")
+  -- The rules do not reorder fmul operands, so the mutation is DIFFERENT under check_law too, and
+  -- the report names the difference left after the rules.
+  unless contains m.detail "after the rewrite rules: writable buffer" do
+    throw (IO.userError s!"mutated, after the rules: {m.detail}")
+  -- A case `check` proves is all-models (PROVED), though `check_law` holds there too.
+  unless Lawful.check_law (qsFunc single) (mlxFunc single) (qsLaunch single s0) (mlxLaunch single s0) do
+    throw (IO.userError "check_law fails where check holds")
+  -- H = 200: MLX adds fmuladd(+0, +0, acc) in its padding lanes, QS skips them (cause (b)).
+  -- `check` fails, `check_law` holds: PROVED (lawful), naming R2.
+  let h200 : Shape := { s0 with H := 200 }
+  let lw := Cases.run sp k0 (runnerOf single (qsFunc single)) h200
+  unless lw.verdict == .provedLawful && lw.rules.contains "R2" && lw.verdict.claimKind? == some "lawful_float_models" do
+    throw (IO.userError s!"H = 200: {lw.verdict.name} {lw.rules} {lw.detail}")
+  unless !Equiv.check (qsFunc single) (mlxFunc single) (qsLaunch single h200) (mlxLaunch single h200) do
+    throw (IO.userError "check holds at H = 200")
+  -- The lawful verdict comes from the runner's check_law: one that refuses gives DIFFERENT.
+  let nl := Cases.run sp k0 { runnerOf single (qsFunc single) with checkLaw := fun _ _ _ _ => false } h200
+  unless nl.verdict == .different do throw (IO.userError s!"H = 200 without check_law: {nl.verdict.name}")
+  -- `check_law` runs only where `check` fails: a check that holds gives PROVED even if check_law
+  -- would refuse.
+  let al := Cases.run sp k0 { runnerOf single (qsFunc single) with checkLaw := fun _ _ _ _ => false } s0
+  unless al.verdict == .proved do throw (IO.userError s!"s0 without check_law: {al.verdict.name}")
   -- Two entries of one pair whose domains overlap are UNSUPPORTED, not a verdict on the kernels.
   let overlap ← pairPlan (← resolveJson (← mutate j ["bindings", tailE, "domain"]
     (fun _ => cmpJ "<=" (identJ ["p", "H"]) (numJ 4096)))) single
@@ -714,9 +737,19 @@ def natLit? : Lean.Expr → Option Nat
 def shapeOf? (j : Lean.Json) : Option Shape :=
   Shape.fieldNames.foldlM (fun s f => (j.getObjValAs? Nat f).toOption.map (s.set f ·)) default
 
+/-- The two claim kinds: the statement head, the proof's head, and the report verdict of the
+    case. A `PairClaim` (every value model) is proved by `check_sound` from a PROVED case; a
+    `LawfulPairClaim` (every lawful value model) by `check_sound_lawful` from a PROVED (lawful)
+    case. -/
+def claimKinds : List (Lean.Name × Lean.Name × String) :=
+  [(``Gen.Pairs.PairClaim, ``Llvmlean.Equiv.check_sound, "PROVED"),
+   (``Gen.Pairs.LawfulPairClaim, ``Llvmlean.Lawful.check_sound_lawful, "PROVED (lawful)")]
+
+def isClaimHead (n : Option Lean.Name) : Bool := claimKinds.any fun (c, _, _) => n == some c
+
 open Lean Meta in
 /-- The generated theorems: every constant of a `Gen.Proofs.*` module whose type is a
-    `Gen.Pairs.PairClaim`. -/
+    `Gen.Pairs.PairClaim` or a `Gen.Pairs.LawfulPairClaim`. -/
 def generatedTheorems : MetaM (List Name) := do
   let env ← getEnv
   let mut out : List Name := []
@@ -724,19 +757,21 @@ def generatedTheorems : MetaM (List Name) := do
     if (`Gen.Proofs).isPrefixOf m then
       for n in d.constNames do
         if let some ci := env.find? n then
-          if ci.type.getAppFn.constName? == some ``Gen.Pairs.PairClaim then out := out ++ [n]
+          if isClaimHead ci.type.getAppFn.constName? then out := out ++ [n]
   pure out
 
 open Lean Meta in
-/-- Problems of a manifest's rows: each row is `{name, module}`; its theorem is in that module and
-    has type `Gen.Pairs.PairClaim .<pair> ⟨n₁, …, n₆⟩` with Nat literals; and the rows, the
-    generated theorems and the report's PROVED cases correspond one to one. -/
+/-- Problems of a manifest's rows: each row is `{name, module}`; its theorem is in that module,
+    has type `Gen.Pairs.PairClaim .<pair> ⟨n₁, …, n₆⟩` or `Gen.Pairs.LawfulPairClaim .<pair> ⟨…⟩`
+    with Nat literals, and its proof applies that kind's soundness theorem; and the rows, the
+    generated theorems and the report's PROVED and PROVED (lawful) cases correspond one to one,
+    each theorem to a case of its own kind. -/
 def manifestProblems (rows : List Json) (report : Json) : MetaM (List String) := do
   let env ← getEnv
   let cases := (report.getObjValAs? (Array Json) "cases").toOption.getD #[]
   if rows.isEmpty then return ["no theorems"]
   let mut out : List String := []
-  let mut claimed : List (String × Shape) := []
+  let mut claimed : List (String × Shape × String) := []
   let names := rows.map fun r => (r.getObjValAs? String "name").toOption.getD ""
   for n in names do
     if names.count n > 1 then out := out ++ [s!"{n}: listed {names.count n} times"]
@@ -751,8 +786,13 @@ def manifestProblems (rows : List Json) (report : Json) : MetaM (List String) :=
     let some ci := env.find? name.toName | out := out ++ [s!"{name}: no such theorem"]; continue
     let ty ← instantiateMVars ci.type
     let args := ty.getAppArgs
-    unless ty.getAppFn.constName? == some ``Gen.Pairs.PairClaim && args.size == 2 do
-      out := out ++ [s!"{name}: type is not Gen.Pairs.PairClaim"]; continue
+    let some (_, sound, verdict) := claimKinds.find? fun (c, _, _) => ty.getAppFn.constName? == some c
+      | out := out ++ [s!"{name}: type is not Gen.Pairs.PairClaim or Gen.Pairs.LawfulPairClaim"]; continue
+    unless args.size == 2 do out := out ++ [s!"{name}: the claim does not have two arguments"]; continue
+    -- The proof applies the soundness theorem of the statement's kind.
+    let proofHead := (ci.value?.map (·.getAppFn.constName?)).join
+    unless proofHead == some sound do
+      out := out ++ [s!"{name}: proof head {proofHead} is not {sound}"]
     let pair := match args[0]!.constName? with
       | some n => n.getString!
       | none => ""
@@ -760,22 +800,23 @@ def manifestProblems (rows : List Json) (report : Json) : MetaM (List String) :=
     match args[1]!.getAppFn.constName?, sargs with
     | some ``Llvmlean.Shape.mk, [h, m, l, t, w, x] =>
       let s : Shape := ⟨h, m, l, t, w, x⟩
-      claimed := claimed ++ [(pair, s)]
+      claimed := claimed ++ [(pair, s, verdict)]
       let proved := cases.any fun c =>
         (c.getObjValAs? String "pair").toOption == some pair &&
         ((c.getObjVal? "shape").toOption.bind shapeOf?) == some s &&
-        (c.getObjValAs? String "verdict").toOption == some "PROVED"
-      unless proved do out := out ++ [s!"{name}: no PROVED case of {pair} at {s.fields} in the report"]
+        (c.getObjValAs? String "verdict").toOption == some verdict
+      unless proved do out := out ++ [s!"{name}: no {verdict} case of {pair} at {s.fields} in the report"]
     | _, _ => out := out ++ [s!"{name}: shape is not six Nat literals"]
     let modName := (env.getModuleIdxFor? ci.name).bind fun i => env.header.moduleNames[i.toNat]?
     if modName.map (·.toString) != some (get "module") then
       out := out ++ [s!"{name}: module {modName} against {get "module"}"]
   for c in cases do
-    if (c.getObjValAs? String "verdict").toOption == some "PROVED" then
+    let v := (c.getObjValAs? String "verdict").toOption.getD ""
+    if claimKinds.any (·.2.2 == v) then
       let pair := (c.getObjValAs? String "pair").toOption.getD ""
       let s := (c.getObjVal? "shape").toOption.bind shapeOf?
-      let n := (claimed.filter fun (p, t) => p == pair && some t == s).length
-      unless n == 1 do out := out ++ [s!"PROVED case of {pair} at {s.map (·.fields)}: {n} theorems"]
+      let n := (claimed.filter fun (p, t, _) => p == pair && some t == s).length
+      unless n == 1 do out := out ++ [s!"{v} case of {pair} at {s.map (·.fields)}: {n} theorems"]
   pure out
 
 /-- A theorem that is not a pair claim, for the manifest check. -/
@@ -815,9 +856,23 @@ open Lean Meta in
     if (c.getObjValAs? String "verdict").toOption == some "PROVED" then c.setObjVal! "verdict" (Json.str "DIFFERENT") else c))]
   unless hasProblem (← manifestProblems rows demoted) "no PROVED case" do
     throwError "a theorem without a PROVED case was not caught"
-  -- A PROVED case without its theorem is refused.
-  let extra := Json.mkObj [("cases", Json.arr (cases.push (Json.mkObj [("pair", "qs_rms_norm_mlx_bf16__rmsbfloat16"),
-    ("verdict", "PROVED"), ("shape", Json.mkObj (({ s0 with H := 3 } : Shape).fields.map fun (n, v) => (n, (v : Json))))])))]
-  unless hasProblem (← manifestProblems rows extra) "0 theorems" do throwError "a PROVED case without a theorem was not caught"
+  -- A PROVED case without its theorem is refused, and so is a PROVED (lawful) one.
+  for v in ["PROVED", "PROVED (lawful)"] do
+    let extra := Json.mkObj [("cases", Json.arr (cases.push (Json.mkObj [("pair", "qs_rms_norm_mlx_bf16__rmsbfloat16"),
+      ("verdict", Json.str v), ("shape", Json.mkObj (({ s0 with H := 3 } : Shape).fields.map fun (n, v) => (n, (v : Json))))])))]
+    unless hasProblem (← manifestProblems rows extra) "0 theorems" do throwError "a {v} case without a theorem was not caught"
+  -- Both claim kinds are generated: all-models theorems where `check` holds, lawful ones where
+  -- only `check_law` does.
+  let heads ← (← generatedTheorems).mapM fun n => do
+    pure ((← getConstInfo n).type.getAppFn.constName?)
+  unless heads.contains (some ``Gen.Pairs.PairClaim) && heads.contains (some ``Gen.Pairs.LawfulPairClaim) do
+    throwError "expected both all-models and lawful theorems, got heads {heads.eraseDups}"
+  -- A theorem whose case has the other kind is refused: relabel every PROVED (lawful) case
+  -- PROVED, then every PROVED case PROVED (lawful).
+  for (src, dst) in [("PROVED (lawful)", "PROVED"), ("PROVED", "PROVED (lawful)")] do
+    let swapped := Json.mkObj [("cases", Json.arr (cases.map fun c =>
+      if (c.getObjValAs? String "verdict").toOption == some src then c.setObjVal! "verdict" (Json.str dst) else c))]
+    unless hasProblem (← manifestProblems rows swapped) s!"no {src} case" do
+      throwError "relabelling {src} cases {dst} was not caught"
 
 end L5Test

@@ -3,8 +3,9 @@
   plans (`Binding.Plan`). The text defines the kernel pairs (`Pair`, one constructor per pair,
   named by its pair id) and their families (`Pair.family`, a literal list), and per pair the QS
   kernel (`qsFunc`), the one MLX kernel (`mlxFunc`), both launches (`qsLaunch`, `mlxLaunch`) as
-  functions of the shape, and the claim `PairClaim`. Every number in the text comes from the
-  binding, the kernels' metadata or the shape.
+  functions of the shape, and the claims `PairClaim` (every value model) and `LawfulPairClaim`
+  (every lawful value model). Every number in the text comes from the binding, the kernels'
+  metadata or the shape.
 -/
 import Llvmlean.Binding
 
@@ -24,6 +25,20 @@ def proofTerm : String := "Llvmlean.Equiv.check_sound _ _ _ _ (by native_decide)
 
 /-- The claim constant of the generated theorems. -/
 def pairClaim : String := "Gen.Pairs.PairClaim"
+
+/-- The module that defines `LawfulPairEquivClaim`, `check_law` and `check_sound_lawful`. -/
+def lawfulModule : String := "Llvmlean.Lawful"
+
+/-- The claim constant a `LawfulPairClaim` unfolds to. -/
+def lawfulEquivClaim : String := "Llvmlean.Lawful.LawfulPairEquivClaim"
+
+/-- The proof of one generated lawful theorem: `check_law` run compiled, then
+    `check_sound_lawful`. -/
+def lawfulProofTerm : String := "Llvmlean.Lawful.check_sound_lawful _ _ _ _ (by native_decide)"
+
+/-- The claim constant of the generated lawful theorems (cases `check` fails and `check_law`
+    proves). -/
+def lawfulPairClaim : String := "Gen.Pairs.LawfulPairClaim"
 
 /-- `p.<field>` as Lean text over the shape `s`, and `scope_limit` as its value. -/
 def fieldLean (limit : Nat) (n : String) : Except String String :=
@@ -173,6 +188,7 @@ def pairsModule (plans : List Plan) (kernelModule : String) : Except String Stri
 -- `!air.kernel` metadata. Do not edit.
 import Llvmlean
 import {equivModule}
+import {lawfulModule}
 import {kernelModule}
 
 namespace Gen.Pairs
@@ -210,6 +226,11 @@ def mlxLaunch : Pair → Shape → Launch FT
     shape, leave equal writable buffers in every value model. -/
 def PairClaim (p : Pair) (s : Shape) : Prop :=
   {equivClaim} (qsFunc p) (mlxFunc p) (qsLaunch p s) (mlxLaunch p s)
+
+/-- The lawful claim of a pair at a shape: the same kernels and launches leave equal writable
+    buffers in every lawful value model (`Llvmlean.Lawful.LawfulModel`). -/
+def LawfulPairClaim (p : Pair) (s : Shape) : Prop :=
+  {lawfulEquivClaim} (qsFunc p) (mlxFunc p) (qsLaunch p s) (mlxLaunch p s)
 
 end Gen.Pairs
 "

@@ -5,13 +5,18 @@
 
   Verdicts (QS refines MLX):
   - EXCLUDED: MLX's run fails, or a binding precondition is false at the shape;
-  - DIFFERENT: MLX's run succeeds and QS's fails, or both succeed and the claim's check fails
-    (with the first differing cell, the operand path and both instructions);
-  - PROVED: the claim's check holds (the generator emits the theorem);
+  - DIFFERENT: MLX's run succeeds and QS's fails, or both succeed and both checks fail (with
+    the first differing cell, the operand path and both instructions, and the first difference
+    left after the rewrite rules);
+  - PROVED: `check` holds: equal in every value model (the generator emits a `PairClaim`);
+  - PROVED (lawful): `check` fails and `check_law` holds: equal in every lawful value model (the
+    generator emits a `LawfulPairClaim`), with the rewrite rules that fired. A case is never
+    both: `check_law` runs only when `check` fails.
   - UNSUPPORTED: a construct outside the interpreter or the binding vocabulary, named.
 -/
 import Llvmlean.Binding
 import Llvmlean.Diff
+import Llvmlean.Lawful
 
 namespace Llvmlean.Cases
 
@@ -145,6 +150,7 @@ def disjointIn (p : LaunchPlan) (l : Launch FT) (names : List String) : Except S
 
 inductive Verdict where
   | proved
+  | provedLawful
   | different
   | excluded
   | unsupported
@@ -152,9 +158,16 @@ inductive Verdict where
 
 def Verdict.name : Verdict → String
   | .proved => "PROVED"
+  | .provedLawful => "PROVED (lawful)"
   | .different => "DIFFERENT"
   | .excluded => "EXCLUDED"
   | .unsupported => "UNSUPPORTED"
+
+/-- The claim kind of a proved verdict, as the ledger names it. -/
+def Verdict.claimKind? : Verdict → Option String
+  | .proved => some "all_float_models"
+  | .provedLawful => some "lawful_float_models"
+  | _ => none
 
 structure Outcome where
   verdict : Verdict
@@ -163,6 +176,8 @@ structure Outcome where
   entry : String := ""
   /-- The shape's `lsize` is the binding's `lsize_expr` (the host's dispatch). -/
   hostLsize : Option Bool := none
+  /-- For PROVED (lawful): the rewrite rules that fired (`Lawful.Rule.name`). -/
+  rules : List String := []
 
 /-- An interpreter failure that names a construct the interpreter does not model. -/
 def isUnsupportedErr (e : Err) : Bool :=
@@ -205,6 +220,58 @@ def errText (f : Func) (e : Err) : String :=
   let th := (e.tid.map fun t => s!" (thread {t})").getD ""
   s!"{e.msg}{loc}{th}"
 
+/-- The float terms of a value. -/
+partial def valTerms : Val FT → List FT
+  | .flt _ x => [x]
+  | .vec xs => xs.flatMap valTerms
+  | _ => []
+
+/-- The float terms of a cell. -/
+def cellTerms : Cell FT → List FT
+  | .val _ v => valTerms v
+  | _ => []
+
+/-- Report only: the rewrite rules that fire when `norm` runs over the writable buffers of both
+    free runs (the terms `check_law` compares). -/
+def rulesFired (f g : Func) (lf lg : Launch FT) : List Lawful.Rule :=
+  match runFree f lf, runFree g lg with
+  | .ok m₁, .ok m₂ =>
+    let cells := (writableBuffers m₁ lf).flatten ++ (writableBuffers m₂ lg).flatten
+    cells.foldl (fun acc c => (cellTerms c).foldl (fun acc t => Lawful.Rule.union acc (Lawful.normTrace t).2) acc) []
+  | _, _ => []
+
+/-- Path (argument indices from the root) to the first pair of differing heads, and the heads. -/
+partial def termDiff : FT → FT → Option (List Nat × Head × Head)
+  | .node h xs, .node h' ys =>
+    if h != h' || xs.length != ys.length then some ([], h, h')
+    else
+      let rec go (i : Nat) : List FT → List FT → Option (List Nat × Head × Head)
+        | x :: xs, y :: ys => match termDiff x y with
+          | some (p, a, b) => some (i :: p, a, b)
+          | none => go (i + 1) xs ys
+        | _, _ => none
+      go 0 xs ys
+
+/-- Report only: the first difference left after the rewrite rules, where `check_law` fails:
+    the buffer and cell of the writable buffers it compares, then the operand path and both
+    heads, as text. -/
+def normDifferenceText (f g : Func) (lf lg : Launch FT) : Option String :=
+  match runFree f lf, runFree g lg with
+  | .ok m₁, .ok m₂ =>
+    let a := Lawful.normBuffers (writableBuffers m₁ lf)
+    let b := Lawful.normBuffers (writableBuffers m₂ lg)
+    if a.length != b.length then some s!"{a.length} writable buffers against {b.length}" else
+    (a.zip b).zipIdx.findSome? fun ((xs, ys), k) =>
+      if xs.length != ys.length then some s!"writable buffer {k}: {xs.length} cells against {ys.length}" else
+      (xs.zip ys).zipIdx.findSome? fun ((x, y), i) =>
+        if x == y then none else
+        let tx := cellTerms x
+        let ty := cellTerms y
+        match (tx.zip ty).findSome? fun (u, v) => termDiff u v with
+        | some (p, h, h') => some (oneLine s!"writable buffer {k} cell {i}, operand path {p}: {repr h} against {repr h'}")
+        | none => some s!"writable buffer {k} cell {i}: the cells differ"
+  | _, _ => none
+
 /-- The generated definitions of one pair that a case runs: the claim's own functions. -/
 structure Runner where
   qsFunc : Func
@@ -212,6 +279,8 @@ structure Runner where
   qsLaunch : Shape → Launch FT
   mlxLaunch : Shape → Launch FT
   check : Func → Func → Launch FT → Launch FT → Bool
+  /-- The lawful check, run only where `check` fails. -/
+  checkLaw : Func → Func → Launch FT → Launch FT → Bool := Lawful.check_law
 
 /-- The domain of a binding variant, if it parsed. -/
 def domainOf : Except Refused Variant → Option Ex
@@ -325,6 +394,11 @@ def run (p : PairPlan) (k : Consts) (pair : Runner) (s : Shape) : Outcome :=
     else if mf.name != v.mlx.func.name then
       { base with detail := s!"UNSUPPORTED: generated mlxFunc gives {mf.name}, the binding {v.mlx.func.name}" }
     else if pair.check pair.qsFunc mf ql ml then { base with verdict := .proved, detail := "check holds" }
+    else if pair.checkLaw pair.qsFunc mf ql ml then
+      let rules := (rulesFired pair.qsFunc mf ql ml).map Lawful.Rule.name
+      { base with
+        verdict := .provedLawful, rules
+        detail := s!"check fails, check_law holds; rules {", ".intercalate rules}" }
     else
       match runFree mf ml, runFree pair.qsFunc ql with
       | .error me, _ =>
@@ -337,8 +411,11 @@ def run (p : PairPlan) (k : Consts) (pair : Runner) (s : Shape) : Outcome :=
         let elem := match v.qsPlan.fills.toList.findSome? fun | .floats _ t .. => some t | _ => none with
           | some t => t.ty.size.getD 1
           | none => 1
+        let afterRules := match normDifferenceText pair.qsFunc mf ql ml with
+          | some d => s!"; after the rewrite rules: {d}"
+          | none => ""
         match differenceText pair.qsFunc mf ql ml elem with
-        | some d => { base with verdict := .different, detail := d }
-        | none => { base with verdict := .different, detail := "the check fails, but the free terms are equal" }
+        | some d => { base with verdict := .different, detail := d ++ afterRules }
+        | none => { base with verdict := .different, detail := "the check fails, but the free terms are equal" ++ afterRules }
 
 end Llvmlean.Cases

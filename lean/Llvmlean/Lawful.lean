@@ -387,6 +387,67 @@ theorem normList_eq : ∀ xs, normList xs = xs.map norm
 theorem norm_node (hd : Head) (args : List FT) : norm (.node hd args) = step hd (args.map norm) := by
   rw [norm, normList_eq]
 
+/-! ## Which rules fire (report only)
+
+The claim report names the rules a lawful case needed. `normTrace` runs `norm`'s traversal and
+records the rule of each node where `rewrite` (the one definition of the rules) fires; the rule
+follows from the node's head, since each rule has its own head. It is not part of the check;
+`normTrace_fst` shows its term is `norm`'s. -/
+
+/-- The four rewrite rules, for the report. -/
+inductive Rule where
+  | r1 | r2 | r3 | r4
+  deriving DecidableEq, Repr
+
+def Rule.name : Rule → String
+  | .r1 => "R1"
+  | .r2 => "R2"
+  | .r3 => "R3"
+  | .r4 => "R4"
+
+/-- The rule a rewrite at a node with this head is (`rewrite` fires only at these heads). -/
+def ruleOf : Head → Option Rule
+  | .bin .fmul _ => some .r1
+  | .call (.fmuladd _) => some .r2
+  | .simdSum .. => some .r3
+  | .simdBroadcast .. => some .r4
+  | _ => none
+
+/-- `rs` with the rules of `more` it lacks added, in rule order. -/
+def Rule.union (rs more : List Rule) : List Rule :=
+  [Rule.r1, .r2, .r3, .r4].filter fun r => rs.contains r || more.contains r
+
+mutual
+/-- `norm t` and the rules that fired in it. -/
+def normTrace : FT → FT × List Rule
+  | .node hd args =>
+    let r := normTraceList args
+    match rewrite hd r.1 with
+    | some u => (u, Rule.union r.2 (ruleOf hd).toList)
+    | none => (.node hd r.1, r.2)
+
+def normTraceList : List FT → List FT × List Rule
+  | [] => ([], [])
+  | x :: xs =>
+    let a := normTrace x
+    let b := normTraceList xs
+    (a.1 :: b.1, Rule.union a.2 b.2)
+end
+
+mutual
+theorem normTrace_fst : ∀ t, (normTrace t).1 = norm t
+  | .node hd args => by
+    have h := normTraceList_fst args
+    simp only [normTrace, norm, h]
+    unfold step
+    split <;> rfl
+
+theorem normTraceList_fst : ∀ xs, (normTraceList xs).1 = normList xs
+  | [] => rfl
+  | x :: xs => by
+    simp only [normTraceList, normList, normTrace_fst x, normTraceList_fst xs]
+end
+
 /-! ## Soundness of the rules -/
 
 theorem filter_eq_cons {α : Type} (p : α → Bool) : ∀ (xs : List α) {a : α} {rest : List α},

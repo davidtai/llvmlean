@@ -8,11 +8,13 @@
   `M` above `mBoundCap`), exits with code 2. For every kernel pair it computes the spread of
   shapes, runs the cases in the pair's claimed scope with the compiled evaluator (the code
   `native_decide` runs), counts the others, and writes:
-  - `Gen/Proofs/<Family><k>.lean`: one theorem per PROVED case;
+  - `Gen/Proofs/<Family><k>.lean`: one theorem per PROVED case: a `PairClaim` proved by
+    `check_sound` where `check` holds, else a `LawfulPairClaim` proved by `check_sound_lawful`
+    where `check_law` holds (PROVED (lawful));
   - `theorems.json`: the proof-gate manifest (theorem name and module), from the same records
-    as the theorems;
+    as the theorems; the gate reads the claim kind from each theorem's statement head;
   - `l5-report.json`: every pair's bounds and counts, and every case with its shape, verdict,
-    detail and evaluation time.
+    claim kind and rules (proved cases), detail and evaluation time.
 -/
 import Llvmlean
 import Gen.Pairs
@@ -47,11 +49,16 @@ structure Proved where
   pair : String
   shape : Shape
   module : String
+  /-- A lawful claim (`check` fails, `check_law` holds) rather than an all-models one. -/
+  lawful : Bool
 
-/-- The theorem text of a record: the shape's fields, in declaration order, as Nat literals. -/
+/-- The theorem text of a record: the shape's fields, in declaration order, as Nat literals;
+    the claim and proof by its kind. -/
 def Proved.theorem (p : Proved) : String :=
   let lits := ", ".intercalate (p.shape.fields.map fun (_, v) => toString v)
-  s!"theorem {p.name} : {Generate.pairClaim} .{p.pair} ⟨{lits}⟩ :=\n  {Generate.proofTerm}\n"
+  let (claim, proof) := if p.lawful then (Generate.lawfulPairClaim, Generate.lawfulProofTerm)
+    else (Generate.pairClaim, Generate.proofTerm)
+  s!"theorem {p.name} : {claim} .{p.pair} ⟨{lits}⟩ :=\n  {proof}\n"
 
 def Proved.json (p : Proved) : Json := Json.mkObj [("name", p.name), ("module", p.module)]
 
@@ -183,19 +190,22 @@ def main (args : List String) : IO UInt32 := do
       let inside := shapes.filter (Cases.inScope p k)
       let outside := shapes.length - inside.length
       IO.println s!"{p.id}: {shapes.length} spread cases, {inside.length} in claimed scope, {outside} outside; lsize bound {lsizeMax} ({boundSource})"
-      let mut counts : Array Nat := #[0, 0, 0, 0]
+      let mut counts : Array Nat := #[0, 0, 0, 0, 0]
       for s in inside do
         let c0 ← IO.monoMsNow
         let out ← evalCase p k runner s
         let v := out.verdict.name
         let c1 ← IO.monoMsNow
-        IO.println s!"  {s.fields}: {v} ({c1 - c0} ms) {out.entry}"
-        let i := match out.verdict with | .proved => 0 | .different => 1 | .excluded => 2 | .unsupported => 3
+        let rules := if out.rules.isEmpty then "" else s!" [{", ".intercalate out.rules}]"
+        IO.println s!"  {s.fields}: {v}{rules} ({c1 - c0} ms) {out.entry}"
+        let i := match out.verdict with
+          | .proved => 0 | .different => 1 | .excluded => 2 | .unsupported => 3 | .provedLawful => 4
         counts := counts.modify i (· + 1)
         cases := cases.push { pair := p.id, family := p.family, shape := s, out, ms := c1 - c0 }
       pairsJson := pairsJson ++ [Json.mkObj [
         ("pair", p.id), ("family", p.family),
-        ("counts", Json.mkObj [("PROVED", (counts[0]! : Json)), ("DIFFERENT", (counts[1]! : Json)),
+        ("counts", Json.mkObj [("PROVED", (counts[0]! : Json)), ("PROVED_LAWFUL", (counts[4]! : Json)),
+          ("DIFFERENT", (counts[1]! : Json)),
           ("EXCLUDED", (counts[2]! : Json)), ("OUTSIDE_CLAIMED_SCOPE", (outside : Json)),
           ("UNSUPPORTED", (counts[3]! : Json))]),
         ("lsize_bound", Json.mkObj [("value", (lsizeMax : Json)), ("source", boundSource)]),
@@ -208,15 +218,17 @@ def main (args : List String) : IO UInt32 := do
         ("candidates", Json.mkObj (Shape.fieldNames.map fun f => (f, natsJson (Cases.candidates si f)))),
         ("base_points", Json.arr (bases.map shapeJson).toArray),
         ("outside_claimed_scope", Json.arr ((shapes.filter (!Cases.inScope p k ·)).map shapeJson).toArray)]]
-      IO.println s!"{p.id}: PROVED {counts[0]!}, DIFFERENT {counts[1]!}, EXCLUDED {counts[2]!}, outside claimed scope {outside}, UNSUPPORTED {counts[3]!}"
+      IO.println s!"{p.id}: PROVED (all-models) {counts[0]!}, PROVED (lawful) {counts[4]!}, DIFFERENT {counts[1]!}, EXCLUDED {counts[2]!}, outside claimed scope {outside}, UNSUPPORTED {counts[3]!}"
   let t1 ← IO.monoMsNow
   -- Theorems and the manifest, from one list of records.
   let mut proved : Array Proved := #[]
   let mut n := 0
   for c in cases do
-    if c.out.verdict == .proved then
+    if c.out.verdict == .proved || c.out.verdict == .provedLawful then
       let module := s!"Gen.Proofs.{camel c.family}{n % chunks}"
-      proved := proved.push { name := s!"{c.pair}_{n}", pair := c.pair, shape := c.shape, module }
+      proved := proved.push {
+        name := s!"{c.pair}_{n}", pair := c.pair, shape := c.shape, module
+        lawful := c.out.verdict == .provedLawful }
       n := n + 1
   let modules := proved.toList.foldl (fun acc p => if acc.contains p.module then acc else acc ++ [p.module]) []
   IO.FS.createDirAll (System.FilePath.mk leanDir / "Gen" / "Proofs")
@@ -247,11 +259,15 @@ def main (args : List String) : IO UInt32 := do
     ("eval_ms_total", ((t1 - t0 : Nat) : Json)),
     ("cases", Json.arr (cases.map fun c => Json.mkObj [
       ("pair", c.pair), ("family", c.family), ("shape", shapeJson c.shape),
-      ("verdict", c.out.verdict.name), ("detail", c.out.detail), ("binding", c.out.entry),
+      ("verdict", c.out.verdict.name),
+      ("claim_kind", match c.out.verdict.claimKind? with | some k => Json.str k | none => Json.null),
+      ("rules", Json.arr (c.out.rules.map Json.str).toArray),
+      ("detail", c.out.detail), ("binding", c.out.entry),
       ("host_lsize", match c.out.hostLsize with | some b => (b : Json) | none => Json.null),
       ("eval_ms", (c.ms : Json))]))]
   IO.FS.writeFile (System.FilePath.mk leanDir / "l5-report.json") (report.pretty ++ "\n")
-  IO.println s!"cases run: {cases.size}; eval {t1 - t0} ms; {proved.size} theorems in {modules.length} modules"
+  let lawfulN := (proved.filter (·.lawful)).size
+  IO.println s!"cases run: {cases.size}; eval {t1 - t0} ms; {proved.size} theorems ({proved.size - lawfulN} all-models, {lawfulN} lawful) in {modules.length} modules"
   -- Each distinct reason once, with its count and first shape (every case is in the report).
   let mut reasons : Array (String × Nat × Shape) := #[]
   for c in cases do
