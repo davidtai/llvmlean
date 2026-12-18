@@ -655,12 +655,27 @@ pub fn primitive(name: Name) ?Primitive {
     return null;
 }
 
-/// The translated function: no linkage, `void`, `local_unnamed_addr`, and exactly this
-/// attribute set. `convergent` and the string attributes do not change a single run;
-/// `no-builtins` only stops the optimizer from treating calls as library calls, and every
-/// translated call is a listed primitive.
+/// A row of an attribute table: the attribute's key as `attrSpelling` prints it (`word` or
+/// `"key"`), and the values it may take. A row without values is an attribute without a value.
+pub const AttrRow = struct { key: S, values: []const S = &.{} };
+
+/// The translated function: no linkage, `void`, `local_unnamed_addr`, and exactly one
+/// attribute of each row, with a value the row lists. `convergent` and the string attributes
+/// do not change a single run; `no-builtins` only stops the optimizer from treating calls as
+/// library calls, and every translated call is a listed primitive. `min-legal-vector-width`
+/// only tells the code generator the widest vector type it may use (LLVM LangRef, function
+/// attributes); it does not change what the IR computes.
 pub const KERNEL_UNNAMED_ADDR = "local_unnamed_addr";
-pub const KERNEL_ATTRS = [_]S{ "\"frame-pointer\"=\"all\"", "\"min-legal-vector-width\"=\"0\"", "\"no-builtins\"", "\"no-trapping-math\"=\"true\"", "\"stack-protector-buffer-size\"=\"8\"", "convergent", "mustprogress", "nounwind" };
+pub const KERNEL_ATTRS = [_]AttrRow{
+    .{ .key = "\"frame-pointer\"", .values = &.{"all"} },
+    .{ .key = "\"min-legal-vector-width\"", .values = &.{ "0", "128" } },
+    .{ .key = "\"no-builtins\"" },
+    .{ .key = "\"no-trapping-math\"", .values = &.{"true"} },
+    .{ .key = "\"stack-protector-buffer-size\"", .values = &.{"8"} },
+    .{ .key = "convergent" },
+    .{ .key = "mustprogress" },
+    .{ .key = "nounwind" },
+};
 
 /// A kernel parameter's attributes, each at most once. Pointers: `align N` and
 /// `dereferenceable(N)` (N > 0), `readonly` or `writeonly`, `nocapture` go into the Lean
@@ -788,6 +803,27 @@ pub fn sameSet(a: Allocator, got: []const S, want: []const S) Allocator.Error!bo
     const sorted = try a.dupe(S, want);
     std.mem.sort(S, sorted, {}, lessThan);
     for (got, sorted) |x, y| if (!std.mem.eql(u8, x, y)) return false;
+    return true;
+}
+
+/// True if `row` allows the attribute spelled `at`.
+fn rowAllows(a: Allocator, row: AttrRow, at: S) Allocator.Error!bool {
+    if (row.values.len == 0) return std.mem.eql(u8, at, row.key);
+    for (row.values) |v| if (std.mem.eql(u8, at, try std.fmt.allocPrint(a, "{s}=\"{s}\"", .{ row.key, v }))) return true;
+    return false;
+}
+
+/// True if `got` (as `attrSet` returns it) holds exactly one attribute of each row of `rows`,
+/// with a value the row allows, and nothing else.
+pub fn matchesRows(a: Allocator, got: []const S, rows: []const AttrRow) Allocator.Error!bool {
+    if (got.len != rows.len) return false;
+    for (rows) |row| {
+        var n: usize = 0;
+        for (got) |at| {
+            if (try rowAllows(a, row, at)) n += 1;
+        }
+        if (n != 1) return false;
+    }
     return true;
 }
 

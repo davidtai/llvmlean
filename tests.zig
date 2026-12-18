@@ -650,7 +650,8 @@ test "meaning table: the kernel's header, named metadata, globals and data layou
     const base = try air(a, "define void @k(float addrspace(1)* noundef \"air-buffer-no-alias\" %p, i32 noundef %n) local_unnamed_addr #0 {\n  ret void\n}");
     _ = try termOf(a, base, "k");
     // Kernel attributes: exactly the table's set (K4 on the kernel: `nosync`).
-    for (module.KERNEL_ATTRS) |attr| {
+    for (module.KERNEL_ATTRS) |r| {
+        const attr = if (r.values.len == 0) r.key else try std.fmt.allocPrint(a, "{s}=\"{s}\"", .{ r.key, r.values[0] });
         const fewer = try replace(a, base, &.{.{ try std.fmt.allocPrint(a, " {s}", .{attr}), "" }});
         try testing.expectError(error.Unsupported, termOf(a, fewer, "k"));
     }
@@ -658,6 +659,16 @@ test "meaning table: the kernel's header, named metadata, globals and data layou
         const more = try replace(a, base, &.{.{ "attributes #0 = {", try std.fmt.allocPrint(a, "attributes #0 = {{ {s}", .{extra}) }});
         try testing.expectError(error.Unsupported, termOf(a, more, "k"));
     }
+    // `"min-legal-vector-width"` takes "0" or "128" and no other value. Given twice, with two
+    // values, it is refused.
+    const mlvw = "\"min-legal-vector-width\"=\"0\"";
+    _ = try termOf(a, try replace(a, base, &.{.{ mlvw, "\"min-legal-vector-width\"=\"128\"" }}), "k");
+    for ([_]S{ "\"min-legal-vector-width\"=\"256\"", "\"min-legal-vector-width\"=\"\"", "\"min-legal-vector-width\"" }) |other| {
+        try testing.expectError(error.Unsupported, termOf(a, try replace(a, base, &.{.{ mlvw, other }}), "k"));
+    }
+    const twice = try std.mem.concat(a, u8, &.{ try replace(a, base, &.{.{ "local_unnamed_addr #0 {", "local_unnamed_addr #0 #8 {" }}), "attributes #8 = { \"min-legal-vector-width\"=\"128\" }\n" });
+    try testing.expectError(error.Unsupported, termOf(a, twice, "k"));
+    _ = try termOf(a, try replace(a, twice, &.{.{ " " ++ mlvw, "" }}), "k");
     // A repeated string key takes the last value, as in LLVM: a later `"false"` is read.
     const last = "\"stack-protector-buffer-size\"=\"8\" }";
     _ = try termOf(a, try replace(a, base, &.{.{ "attributes #0 = {", "attributes #0 = { \"no-trapping-math\"=\"false\"" }}), "k");
