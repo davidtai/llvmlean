@@ -819,8 +819,9 @@ pub const Translator = struct {
         if (!try module.sameSet(self.a, opts.items, &module.AIR_COMPILE_OPTIONS)) return self.reject(error.Unsupported, self.func.name, "air.compile_options other than the table's");
     }
 
-    /// The Lean lists of the kernel binding: `binds`, `argNames`, `argTypes`, `argFields`.
-    const Binds = struct { binds: S = "", names: S = "", types: S = "", fields: S = "" };
+    /// The Lean lists of the kernel binding: `binds`, `argNames`, `argTypes`, `argFields`, and
+    /// `maxThreads` (`air.max_work_group_size`, `none` when the entry declares none).
+    const Binds = struct { binds: S = "", names: S = "", types: S = "", fields: S = "", max_threads: S = "none" };
 
     /// One argument's binding and description: its `Bind`, `air.arg_name`, `air.arg_type_name`,
     /// and its `air.struct_type_info` members (`[]` for a non-struct argument).
@@ -852,10 +853,16 @@ pub const Translator = struct {
         const node = entry orelse return .{};
         const outs = try self.mdNode(node.elems[1]);
         if (outs.elems.len != 0) return self.reject(error.Unsupported, node.elems[1][0], "kernel with outputs or attributes");
+        var max_threads: ?usize = null;
         for (node.elems[3..]) |extra| {
             const e = try self.mdNode(extra);
             const key = if (e.elems.len == 2) mdString(self.a, e.elems[0]) else null;
             if (key == null or !inList(key.?, &module.AIR_KERNEL_FIELDS)) return self.reject(error.Unsupported, extra[0], "kernel metadata field");
+            // The only listed field: `air.max_work_group_size`, once, a positive `i32`.
+            if (max_threads != null) return self.reject(error.Malformed, extra[0], "kernel metadata field repeated");
+            const v = try self.mdInt(e.elems[1]);
+            if (v == 0) return self.reject(error.Malformed, extra[0], "air.max_work_group_size of zero");
+            max_threads = v;
         }
         const args = try self.mdNode(node.elems[2]);
         const n = self.func.params.len;
@@ -878,7 +885,8 @@ pub const Translator = struct {
                 try r.appendSlice(self.a, p);
             }
         }
-        return .{ .binds = res[0].items, .names = res[1].items, .types = res[2].items, .fields = res[3].items };
+        const mt = if (max_threads) |m| try self.print("(some {d})", .{m}) else "none";
+        return .{ .binds = res[0].items, .names = res[1].items, .types = res[2].items, .fields = res[3].items, .max_threads = mt };
     }
 
     /// The members of an `air.struct_type_info` node: groups of `i32 offset, i32 size, i32 count,
@@ -1116,12 +1124,13 @@ pub const Translator = struct {
             \\  argNames := #[{s}]
             \\  argTypes := #[{s}]
             \\  argFields := #[{s}]
+            \\  maxThreads := {s}
             \\  globals := #[{s}]
             \\  regNames := #[{s}]
             \\  blocks := #[
             \\    {s}]
             \\
-        , .{ def_name, leanStr(f.ident.bytes), layout, params.items, binds.binds, binds.names, binds.types, binds.fields, globals.items, names.items, blocks.items }) catch return error.OutOfMemory;
+        , .{ def_name, leanStr(f.ident.bytes), layout, params.items, binds.binds, binds.names, binds.types, binds.fields, binds.max_threads, globals.items, names.items, blocks.items }) catch return error.OutOfMemory;
     }
 
     /// The module's parsed `target datalayout` as LLVM's default tables overridden by its specs.

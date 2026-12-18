@@ -1,33 +1,25 @@
 /-
   Tests of the claim generator. Each rule has a test, and a mutation that must change its
-  result: the shape renderer, the device limit reader, float literals of a `const_buffer`, the
-  binding expression language, spread extraction, the launch-value vocabulary, the verdict and
-  location of a mutated kernel, and the agreement of `theorems.json` with the generated
-  theorems' types.
+  result: float literals of a `const_buffer`, the binding expression language, the scope
+  constant, pair ids and `Pair.family`, the device profile and the `lsize` bound, the claimed
+  scope, spread extraction, the launch-value vocabulary, the verdict and location of a mutated
+  kernel, and the agreement of `theorems.json` with the generated theorems and the report.
 -/
 import Llvmlean
 import Gen.Pairs
 import Gen.Proofs.All
 
 open Llvmlean
+open Gen.Pairs (Pair qsFunc mlxFunc qsLaunch mlxLaunch)
 
 namespace L5Test
 
-/-! ## The shape renderer and the family names -/
+def single : Pair := .qs_rms_norm_mlx_bf16__rmsbfloat16
+def looped : Pair := .qs_rms_norm_mlx_bf16__rms_loopedbfloat16
 
 def s0 : Shape := { H := 256, M := 1, lsize := 64, tgid := 0, has_weight := 1, x_align := 0 }
 
-#guard s0.render == "H=256,M=1,lsize=64,tgid=0,has_weight=1,x_align=0"
-#guard (s0.set "x_align" 2).render != s0.render
-#guard OpFamily.rms_norm.name == "rms_norm"
-
-/-! ## The device limit: only `.max_threads_per_group = <n>,` lines, all equal -/
-
-#guard (Binding.deviceMaxThreads "  .{\n        .max_threads_per_group = 1024,\n  },\n").toOption == some 1024
-#guard (Binding.deviceMaxThreads "        .max_threads_per_group = 1024\n").toOption == none
-#guard (Binding.deviceMaxThreads "        .max_threads_per_group = 0x400,\n").toOption == none
-#guard (Binding.deviceMaxThreads ".max_threads_per_group = 1024,\n.max_threads_per_group = 512,\n").toOption == none
-#guard (Binding.deviceMaxThreads "        .shared_mem_kb = 32,\n").toOption == none
+def k0 : Cases.Consts := { lsizeMax := 1024, scopeLimit := 4096 }
 
 /-! ## `const_buffer` values: exact bit patterns or nothing -/
 
@@ -42,7 +34,7 @@ def s0 : Shape := { H := 256, M := 1, lsize := 64, tgid := 0, has_weight := 1, x
 
 def evalAt (src : String) (h : Nat) : Option Nat := do
   let e ← (Expr.parse src).toOption
-  (Expr.evalNat (Cases.env 1024 { s0 with H := h }) Cases.noDisjoint e).toOption
+  (Expr.evalNat (Cases.env k0 { s0 with H := h }) Cases.noDisjoint e).toOption
 
 def lsizeExpr := "min(max(32 * ceil(p.H / 128), 32), 1024)"
 #guard evalAt lsizeExpr 256 == some 64
@@ -52,11 +44,83 @@ def lsizeExpr := "min(max(32 * ceil(p.H / 128), 32), 1024)"
 #guard evalAt lsizeExpr 4352 == some 1024
 #guard evalAt "p.H / 128" 256 == some 2
 #guard evalAt "p.H / 128" 200 == none
-#guard (Expr.parse "p.H <= 4096 && (p.H % 4 == 0)").toOption.map (Expr.toLean Generate.fieldLean · |>.toOption)
+#guard evalAt "scope_limit + 1" 0 == some 4097
+#guard (Expr.parse "p.H <= scope_limit && (p.H % 4 == 0)").toOption.map (Expr.toLean (Generate.fieldLean 4096) · |>.toOption)
   == some (some "((decide (s.H <= 4096)) && ((s.H % 4) == 0))")
-#guard (Expr.parse "p.H - 1 > 0").toOption.map (Expr.toLean Generate.fieldLean · |>.toOption) == some none
+#guard (Expr.parse "p.H - 1 > 0").toOption.map (Expr.toLean (Generate.fieldLean 4096) · |>.toOption) == some none
 #guard (Expr.parse "p.H >").toOption.isNone
 #guard (Expr.parse "p.H > 4096 4097").toOption.isNone
+
+/-! ## The scope constant: one literal the domains order a shape field against -/
+
+def parseAll (xs : List String) : List Expr.Ex := xs.filterMap (Expr.parse · |>.toOption)
+
+#guard (Binding.scopeLimit (parseAll ["p.H > 4096", "p.H <= 4096 && (p.H % 4 == 0)", "p.H <= 4096 && (p.H % 4 != 0)"])).toOption == some 4096
+#guard (Binding.scopeLimit (parseAll ["p.H > 5000", "p.H <= 4096 && (p.H % 4 == 0)"])).toOption == none
+#guard (Binding.scopeLimit (parseAll ["p.H % 4 == 0"])).toOption == none
+#guard (Binding.scopeLimit (parseAll ["4096 >= p.H"])).toOption == some 4096
+-- The domain names the constant; other literals stay.
+#guard (parseAll ["p.H <= 4096 && (p.H % 4 == 0)"]).map (Expr.Ex.text ∘ Binding.withScopeLimit 4096)
+  == ["((p.H <= scope_limit) && ((p.H % 4) == 0))"]
+#guard (parseAll ["p.H <= 4095"]).map (Expr.Ex.text ∘ Binding.withScopeLimit 4096) == ["(p.H <= 4095)"]
+
+/-! ## Pair ids and `Pair.family`: every pair once, named by its kernels -/
+
+def ctorId (p : Pair) : String := ((reprStr p).splitOn ".").getLast!
+
+#guard Binding.pairId qsRmsNormBf16 mlxRmsLoopedBf16 == "qs_rms_norm_mlx_bf16__rms_loopedbfloat16"
+#guard Binding.pairId qsRmsNormBf16 mlxRmsSingleRowBf16 != Binding.pairId qsRmsNormBf16 mlxRmsLoopedBf16
+#guard Gen.Pairs.Pair.family.all fun (p, fam) =>
+  fam == "rms_norm" && ctorId p == Binding.pairId (qsFunc p) (mlxFunc p)
+
+open Lean Meta in
+#eval show MetaM Unit from do
+  let .inductInfo i ← getConstInfo ``Gen.Pairs.Pair | throwError "Pair is not an inductive type"
+  let ctors := i.ctors.map (·.getString!)
+  let listed := Gen.Pairs.Pair.family.map (ctorId ·.1)
+  unless ctors.length == 2 && listed.length == ctors.length && ctors.all (fun c => listed.count c == 1) do
+    throwError "Pair.family does not list every pair once: {ctors} against {listed}"
+
+/-! ## The device profile: `max_threads_per_group` measured on the device, or nothing -/
+
+def profile (maxField prov : String) : String :=
+  "{\"device_id\": \"d\", \"chip\": \"c\", \"gpu_family\": \"g\", \"driver_version\": \"v\"" ++ maxField ++
+  ", \"provenance\": {\"max_threads_per_group\": \"" ++ prov ++ "\"}}"
+
+def deviceOf (text : String) : Option Binding.Device :=
+  (Lean.Json.parse text).toOption.bind (Binding.device · |>.toOption)
+
+#guard (deviceOf (profile ", \"max_threads_per_group\": 512" "metal")).map (·.maxThreads) == some 512
+#guard (deviceOf (profile ", \"max_threads_per_group\": 512" "catalog")).isNone
+#guard (deviceOf (profile ", \"max_threads_per_group\": 512" "host")).isNone
+#guard (deviceOf (profile "" "metal")).isNone
+#guard (deviceOf (profile ", \"max_threads_per_group\": \"512\"" "metal")).isNone
+#guard (deviceOf (profile ", \"max_threads_per_group\": 0" "metal")).isNone
+#guard (deviceOf ((profile ", \"max_threads_per_group\": 512" "metal").replace "\"chip\": \"c\", " "")).isNone
+
+#eval show IO Unit from do
+  let dir ← IO.FS.createTempDir
+  let path := dir / Binding.deviceFile
+  let reads : IO Bool := (do discard <| Binding.readDevice path; pure true) <|> pure false
+  let absent := !(← reads)
+  unless absent do throw (IO.userError "an absent device profile was read")
+  IO.FS.writeFile path (profile ", \"max_threads_per_group\": 256" "metal")
+  unless (← Binding.readDevice path).maxThreads == 256 do throw (IO.userError "device profile fixture")
+  IO.FS.writeFile path (profile ", \"max_threads_per_group\": 256" "catalog")
+  let refused := !(← reads)
+  unless refused do throw (IO.userError "a catalog max_threads_per_group was read")
+  IO.FS.removeDirAll dir
+
+/-! ## The `lsize` bound: the device max and the kernels' declared limits -/
+
+def withMax (f : Func) (m : Option Nat) : Func := { f with maxThreads := m }
+
+#guard (Cases.lsizeBound 1024 qsRmsNormBf16 mlxRmsLoopedBf16).1 == 1024
+#guard (Cases.lsizeBound 512 qsRmsNormBf16 mlxRmsLoopedBf16).1 == 512
+#guard (Cases.lsizeBound 1024 (withMax qsRmsNormBf16 (some 256)) mlxRmsLoopedBf16).1 == 256
+#guard (Cases.lsizeBound 1024 (withMax qsRmsNormBf16 (some 256)) (withMax mlxRmsLoopedBf16 (some 128))).1 == 128
+#guard (Cases.lsizeBound 64 (withMax qsRmsNormBf16 (some 256)) mlxRmsLoopedBf16).1 == 64
+#guard ((Cases.lsizeBound 1024 qsRmsNormBf16 mlxRmsLoopedBf16).2.splitOn "no declared limit: QS, MLX").length == 2
 
 /-! ## Spread extraction: integer instruction constants, and their neighbours -/
 
@@ -82,7 +146,7 @@ def constFunc (i : Inst) : Func where
 
 def resolveText (text : String) : IO Binding.Plan := do
   let j ← IO.ofExcept (Lean.Json.parse text)
-  IO.ofExcept (Binding.resolve .rms_norm j Gen.kernels)
+  IO.ofExcept (Binding.resolve "rms_norm" j Gen.kernels)
 
 def refusals (p : Binding.Plan) : List String :=
   p.variants.filterMap fun | .error r => some r.reason | .ok _ => none
@@ -97,12 +161,24 @@ def expectRefused (text old new want : String) : IO Unit := do
   unless !rs.isEmpty && rs.all (contains · want) do
     throw (IO.userError s!"replacing `{old}` by `{new}`: expected every refusal to name `{want}`, got {rs}")
 
+def pairPlan (plan : Binding.Plan) (p : Pair) : IO Binding.PairPlan :=
+  match plan.pairs.find? (·.id == ctorId p) with
+  | some q => pure q
+  | none => throw (IO.userError s!"no pair {ctorId p}")
+
 #eval show IO Unit from do
   let text ← IO.FS.readFile "pairs/rms_norm.json"
   let base ← resolveText text
   unless (refusals base).isEmpty do throw (IO.userError s!"the vendored binding has refusals: {refusals base}")
-  unless base.variants.length == 6 && base.skipped.length == 4 do
-    throw (IO.userError s!"expected 6 variants and 4 skipped entries, got {base.variants.length}, {base.skipped.length}")
+  unless base.variants.length == 6 && base.skipped.length == 4 && base.scopeLimit == 4096 do
+    throw (IO.userError s!"expected 6 variants, 4 skipped entries, scope 4096")
+  unless (base.pairs.map (·.id)) == [ctorId looped, ctorId single] do
+    throw (IO.userError s!"pairs: {base.pairs.map (·.id)}")
+  unless (← pairPlan base single).variants.length == 4 do throw (IO.userError "single_row pair: 4 variants")
+  -- Domains that disagree on the scope constant are refused.
+  match Binding.resolve "rms_norm" (← IO.ofExcept (Lean.Json.parse (text.replace "\"domain\": \"p.H > 4096\"" "\"domain\": \"p.H > 5000\""))) Gen.kernels with
+  | .ok _ => throw (IO.userError "two scope constants resolved")
+  | .error e => unless contains e "different scope constants" do throw (IO.userError e)
   -- A scalar outside the vocabulary.
   expectRefused text "\"axis_size\": {\"expr\": \"p.H\"}" "\"axis_size\": {\"expr\": \"p.H + 1\"}"
     "UNSUPPORTED: scalar expression `p.H + 1`"
@@ -136,7 +212,7 @@ def swapFmul (f : Func) : Func × List InstLoc :=
     (bs ++ [{ b with insts := insts.toArray }], ls)) ([], [])
   ({ f with blocks := blocks.toArray }, locs)
 
-def mutated := swapFmul (qsFunc .rms_norm)
+def mutated := swapFmul (qsFunc single)
 
 /-- Locations of the nodes from the root of `t` along `path` (the root first). -/
 def pathLocs : Diff.LT → List Nat → List (Option InstLoc)
@@ -149,10 +225,10 @@ def pathLocs : Diff.LT → List Nat → List (Option InstLoc)
     `fmul`. -/
 def atSwapped (s : Shape) : Bool :=
   let (f, locs) := mutated
-  let ql := qsLaunch .rms_norm s
-  let ml := mlxLaunch .rms_norm s
+  let ql := qsLaunch single s
+  let ml := mlxLaunch single s
   let cmp := (Cases.writableSlots ql).zip (Cases.writableSlots ml)
-  match Diff.firstDifference f (mlxFunc .rms_norm s) ql ml cmp with
+  match Diff.firstDifference f (mlxFunc single) ql ml cmp with
   | some (.cell slot off (.term path _ _)) =>
     match (run Diff.Traced f ql.trace).run with
     | .ok mem => match mem[slot]? >>= (·.cells[off]?) with
@@ -161,47 +237,56 @@ def atSwapped (s : Shape) : Bool :=
     | .error _ => false
   | _ => false
 
-#guard Equiv.check (qsFunc .rms_norm) (mlxFunc .rms_norm s0) (qsLaunch .rms_norm s0) (mlxLaunch .rms_norm s0)
+#guard Equiv.check (qsFunc single) (mlxFunc single) (qsLaunch single s0) (mlxLaunch single s0)
 #guard !mutated.2.isEmpty
-#guard !Equiv.check mutated.1 (mlxFunc .rms_norm s0) (qsLaunch .rms_norm s0) (mlxLaunch .rms_norm s0)
+#guard !Equiv.check mutated.1 (mlxFunc single) (qsLaunch single s0) (mlxLaunch single s0)
 #guard atSwapped s0
 
 -- The traced model erases to the free model.
-#guard match (run Diff.Traced (qsFunc .rms_norm) (qsLaunch .rms_norm s0).trace).run, runFree (qsFunc .rms_norm) (qsLaunch .rms_norm s0) with
+#guard match (run Diff.Traced (qsFunc single) (qsLaunch single s0).trace).run, runFree (qsFunc single) (qsLaunch single s0) with
   | .ok a, .ok b => a.size == b.size && (a.toList.zip b.toList).all fun (r, r') =>
       r.cells.toList.map (fun | .val _ (.flt _ x) => some x.erase | _ => none) ==
       r'.cells.toList.map (fun | .val _ (.flt _ x) => some x | _ => none)
   | _, _ => false
 
+def runnerOf (p : Pair) (f : Func) : Cases.Runner :=
+  { qsFunc := f, mlxFunc := mlxFunc p, qsLaunch := qsLaunch p, mlxLaunch := mlxLaunch p, check := Equiv.check }
+
 #eval show IO Unit from do
-  let plan ← resolveText (← IO.FS.readFile "pairs/rms_norm.json")
-  let pair (f : Func) : Cases.Pair :=
-    { qsFunc := f, mlxFunc := mlxFunc .rms_norm, qsLaunch := qsLaunch .rms_norm, mlxLaunch := mlxLaunch .rms_norm, check := Equiv.check }
-  let o := Cases.run plan 1024 (pair (qsFunc .rms_norm)) s0
+  let text ← IO.FS.readFile "pairs/rms_norm.json"
+  let plan ← resolveText text
+  let sp ← pairPlan plan single
+  let lp ← pairPlan plan looped
+  -- The claimed scope of each pair is its entries' domains.
+  unless Cases.inScope sp k0 s0 && !Cases.inScope sp k0 { s0 with H := 4097 } do throw (IO.userError "single_row scope")
+  unless Cases.inScope lp k0 { s0 with H := 4097 } && !Cases.inScope lp k0 s0 do throw (IO.userError "looped scope")
+  unless Cases.inScope sp k0 { s0 with H := 4095 } && Cases.inScope sp { k0 with scopeLimit := 4000 } { s0 with H := 3999 }
+      && !Cases.inScope sp { k0 with scopeLimit := 4000 } { s0 with H := 4095 } do
+    throw (IO.userError "the scope follows the scope constant")
+  let o := Cases.run sp k0 (runnerOf single (qsFunc single)) s0
   unless o.verdict == .proved do throw (IO.userError s!"original: {o.verdict.name} {o.detail}")
-  let m := Cases.run plan 1024 (pair mutated.1) s0
+  let m := Cases.run sp k0 (runnerOf single mutated.1) s0
   unless m.verdict == .different && contains m.detail "operand path" do
     throw (IO.userError s!"mutated: {m.verdict.name} {m.detail}")
-  -- A shape outside every domain, or inside two, is UNSUPPORTED, not a verdict on the kernels.
-  let text ← IO.FS.readFile "pairs/rms_norm.json"
-  let gap ← resolveText (text.replace "\"domain\": \"p.H > 4096\"" "\"domain\": \"p.H > 5000\"")
-  let g := Cases.run gap 1024 (pair (qsFunc .rms_norm)) { s0 with H := 4500 }
-  unless g.verdict == .unsupported && contains g.detail "no binding domain holds" do
-    throw (IO.userError s!"gap: {g.verdict.name} {g.detail}")
-  let overlap ← resolveText (text.replace "\"domain\": \"p.H > 4096\"" "\"domain\": \"p.H > 0\"")
-  let o := Cases.run overlap 1024 (pair (qsFunc .rms_norm)) s0
-  unless o.verdict == .unsupported && contains o.detail "binding domains overlap" do
-    throw (IO.userError s!"overlap: {o.verdict.name} {o.detail}")
+  -- Two entries of one pair whose domains overlap are UNSUPPORTED, not a verdict on the kernels.
+  let overlap ← pairPlan (← resolveText (text.replace "p.H <= 4096 && (p.H % 4 != 0)" "p.H <= 4096")) single
+  let ov := Cases.run overlap k0 (runnerOf single (qsFunc single)) s0
+  unless ov.verdict == .unsupported && contains ov.detail "binding domains overlap" do
+    throw (IO.userError s!"overlap: {ov.verdict.name} {ov.detail}")
   -- A false precondition excludes the case.
-  let pre ← resolveText (text.replace "threadgroup_dim_y == 1 &&" "threadgroup_dim_y == 2 &&")
-  let p := Cases.run pre 1024 (pair (qsFunc .rms_norm)) s0
+  let pre ← pairPlan (← resolveText (text.replace "threadgroup_dim_y == 1 &&" "threadgroup_dim_y == 2 &&")) single
+  let p := Cases.run pre k0 (runnerOf single (qsFunc single)) s0
   unless p.verdict == .excluded && contains p.detail "threadgroup_dim_y" do
     throw (IO.userError s!"precondition: {p.verdict.name} {p.detail}")
+  -- The MLX thread limit is the pair's lsize bound: another bound excludes the looped pair.
+  let lo := Cases.run lp { k0 with lsizeMax := 512 } (runnerOf looped (qsFunc looped)) { s0 with H := 4097, lsize := 64 }
+  unless lo.verdict == .excluded && contains lo.detail "mlx_max_total_threads_per_threadgroup" do
+    throw (IO.userError s!"thread limit: {lo.verdict.name} {lo.detail}")
   -- A tgid outside the binding's grid is excluded too.
-  let t := Cases.run plan 1024 (pair (qsFunc .rms_norm)) { s0 with tgid := 1 }
+  let t := Cases.run sp k0 (runnerOf single (qsFunc single)) { s0 with tgid := 1 }
   unless t.verdict == .excluded do throw (IO.userError s!"tgid = M: {t.verdict.name} {t.detail}")
 
-/-! ## `theorems.json` agrees with the generated theorems' types -/
+/-! ## `theorems.json` agrees with the generated theorems and the report -/
 
 open Lean Meta in
 /-- A natural-number literal as elaborated (`OfNat.ofNat Nat n _` or a raw literal). -/
@@ -210,34 +295,44 @@ def natLit? : Lean.Expr → Option Nat
   | .app (.app (.app (.const ``OfNat.ofNat _) _) (.lit (.natVal n))) _ => some n
   | _ => none
 
+def shapeOf? (j : Lean.Json) : Option Shape :=
+  Shape.fieldNames.foldlM (fun s f => (j.getObjValAs? Nat f).toOption.map (s.set f ·)) default
+
 open Lean Meta in
-/-- Problems of a manifest against the environment: each row's theorem has type
-    `PairClaim .<op_family> ⟨n₁, …, n₆⟩` with Nat literals whose `Shape.render` is `proved_shape`,
-    in module `module`. -/
-def manifestProblems (j : Json) : MetaM (List String) := do
+/-- Problems of a manifest: each row is `{name, module}`; its theorem is in that module and has
+    type `Gen.Pairs.PairClaim .<pair> ⟨n₁, …, n₆⟩` with Nat literals; and the report has that
+    pair and shape as a PROVED case. -/
+def manifestProblems (j report : Json) : MetaM (List String) := do
   let env ← getEnv
   let rows ← match j.getObjValAs? (Array Json) "theorems" with
     | .ok r => pure r.toList
     | .error e => return [e]
+  let cases := (report.getObjValAs? (Array Json) "cases").toOption.getD #[]
   if rows.isEmpty then return ["no theorems"]
   let mut out : List String := []
   for r in rows do
     let get (k : String) : String := (r.getObjValAs? String k).toOption.getD ""
     let name := get "name"
+    match r with
+    | .obj kvs => if kvs.toList.map (·.1) != ["module", "name"] then out := out ++ [s!"{name}: keys other than name and module"]
+    | _ => out := out ++ ["a row is not an object"]
     let some ci := env.find? (Name.mkSimple name) | out := out ++ [s!"{name}: no such theorem"]; continue
     let ty ← instantiateMVars ci.type
     let args := ty.getAppArgs
-    unless ty.getAppFn.constName? == some ``Llvmlean.PairClaim && args.size == 2 do
-      out := out ++ [s!"{name}: type is not PairClaim"]; continue
-    let fam := match args[0]!.constName? with
+    unless ty.getAppFn.constName? == some ``Gen.Pairs.PairClaim && args.size == 2 do
+      out := out ++ [s!"{name}: type is not Gen.Pairs.PairClaim"]; continue
+    let pair := match args[0]!.constName? with
       | some n => n.getString!
       | none => ""
-    if fam != get "op_family" then out := out ++ [s!"{name}: family {fam} against {get "op_family"}"]
     let sargs := args[1]!.getAppArgs.toList.filterMap natLit?
     match args[1]!.getAppFn.constName?, sargs with
     | some ``Llvmlean.Shape.mk, [h, m, l, t, w, x] =>
       let s : Shape := ⟨h, m, l, t, w, x⟩
-      if s.render != get "proved_shape" then out := out ++ [s!"{name}: shape {s.render} against {get "proved_shape"}"]
+      let proved := cases.any fun c =>
+        (c.getObjValAs? String "pair").toOption == some pair &&
+        ((c.getObjVal? "shape").toOption.bind shapeOf?) == some s &&
+        (c.getObjValAs? String "verdict").toOption == some "PROVED"
+      unless proved do out := out ++ [s!"{name}: no PROVED case of {pair} at {s.fields} in the report"]
     | _, _ => out := out ++ [s!"{name}: shape is not six Nat literals"]
     let modName := (env.getModuleIdxFor? ci.name).bind fun i => env.header.moduleNames[i.toNat]?
     if modName.map (·.toString) != some (get "module") then
@@ -247,14 +342,19 @@ def manifestProblems (j : Json) : MetaM (List String) := do
 open Lean Meta in
 #eval show MetaM Unit from do
   let j ← IO.ofExcept (Json.parse (← IO.FS.readFile "theorems.json"))
-  let ps ← manifestProblems j
+  let report ← IO.ofExcept (Json.parse (← IO.FS.readFile "l5-report.json"))
+  let ps ← manifestProblems j report
   unless ps.isEmpty do throwError "theorems.json: {ps}"
-  -- Mutations of one row must each be caught.
+  -- Mutations of one row, or of the report, must each be caught.
   let rows := (j.getObjValAs? (Array Json) "theorems").toOption.getD #[]
   let row := rows[0]!
-  for (k, v) in [("proved_shape", "H=1,M=1,lsize=1,tgid=0,has_weight=0,x_align=0"), ("op_family", "rms_norm_x"),
-                 ("module", "Gen.Pairs"), ("name", "rms_norm_none")] do
-    let bad := Json.mkObj [("theorems", Json.arr #[row.setObjVal! k (Json.str v)])]
-    if (← manifestProblems bad).isEmpty then throwError "theorems.json mutation {k} := {v} was not caught"
+  let one (r : Json) := Json.mkObj [("theorems", Json.arr #[r])]
+  for (k, v) in [("module", "Gen.Pairs"), ("name", "rms_norm_none"), ("proved_shape", "H=1")] do
+    if (← manifestProblems (one (row.setObjVal! k (Json.str v))) report).isEmpty then
+      throwError "theorems.json mutation {k} := {v} was not caught"
+  let cases := (report.getObjValAs? (Array Json) "cases").toOption.getD #[]
+  let demoted := Json.mkObj [("cases", Json.arr (cases.map fun c =>
+    if (c.getObjValAs? String "verdict").toOption == some "PROVED" then c.setObjVal! "verdict" (Json.str "DIFFERENT") else c))]
+  if (← manifestProblems (one row) demoted).isEmpty then throwError "a theorem without a PROVED case was not caught"
 
 end L5Test

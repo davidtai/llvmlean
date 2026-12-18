@@ -151,17 +151,81 @@ structure Refused where
   domain : Option Ex
   reason : String
 
-/-- One family's resolved binding. -/
+/-- One family's resolved binding (one binding file). -/
 structure Plan where
-  fam : OpFamily
+  /-- The op family: the binding file's name. -/
+  family : String
   qs : Kernel
   /-- Alignment of the launch's base addresses: the largest alignment any access or parameter
-      of the pair's kernels requires. -/
+      of the family's kernels requires. -/
   align : Nat
-  /-- Entries in the order the generated definitions test their domains. -/
+  /-- The scope constant of the domains (`scopeLimit`); the domains name it `scope_limit`. -/
+  scopeLimit : Nat
+  /-- Entries and variants, in binding order. -/
   variants : List (Except Refused Variant)
-  /-- Entries whose kernels were not extracted (not part of this family's pair). -/
+  /-- Entries whose kernels were not extracted. -/
   skipped : List (String × String)
+
+/-- The id of a kernel pair: `<qs kernel>__<mlx AIR function name>`. -/
+def pairId (qs mlx : Func) : String := qs.name ++ "__" ++ mlx.name
+
+/-- One kernel pair: the QS kernel, one fixed MLX kernel, and the binding entries that pair
+    them. The entries' domains together are the pair's claimed scope. -/
+structure PairPlan where
+  id : String
+  family : String
+  qs : Kernel
+  mlx : Kernel
+  variants : List (Except Refused Variant)
+
+def mlxOf : Except Refused Variant → Option Kernel
+  | .ok v => some v.mlx
+  | .error r => r.mlx
+
+/-- The family's pairs, one per MLX kernel, in binding order. -/
+def Plan.pairs (p : Plan) : List PairPlan :=
+  p.variants.foldl (fun acc v => match mlxOf v with
+    | none => acc
+    | some m =>
+      if acc.any (·.mlx.func.name == m.func.name) then
+        acc.map fun q => if q.mlx.func.name == m.func.name then { q with variants := q.variants ++ [v] } else q
+      else acc ++ [{ id := pairId p.qs.func m.func, family := p.family, qs := p.qs, mlx := m, variants := [v] }]) []
+
+/-! ## The scope constant -/
+
+def isOrder (op : String) : Bool := ["<", "<=", ">", ">="].contains op
+
+def isShapeField (n : String) : Bool :=
+  match n.splitOn "." with
+  | [_, f] => Shape.fieldNames.contains f
+  | _ => false
+
+/-- The integer literals a domain compares a shape field against with an order. -/
+partial def orderLits : Ex → List Nat
+  | .bin op (.var v) (.num n) => if isOrder op && isShapeField v then [n] else []
+  | .bin op (.num n) (.var v) => if isOrder op && isShapeField v then [n] else []
+  | .bin _ a b => orderLits a ++ orderLits b
+  | .not a | .neg a => orderLits a
+  | .call _ args => args.flatMap orderLits
+  | _ => []
+
+/-- The scope constant: the one literal the domains compare a shape field against with an order.
+    Read from the binding's domain text. -/
+def scopeLimit (domains : List Ex) : Except String Nat :=
+  match (domains.flatMap orderLits).foldl (fun acc x => if acc.contains x then acc else acc ++ [x]) [] with
+  | [l] => pure l
+  | [] => unsupported "no scope constant in the binding domains"
+  | ls => unsupported s!"the binding domains compare against different scope constants: {ls}"
+
+/-- A domain with its scope constant `l` named `scope_limit`. -/
+partial def withScopeLimit (l : Nat) : Ex → Ex
+  | e@(.bin op (.var v) (.num n)) => if isOrder op && isShapeField v && n == l then .bin op (.var v) (.var "scope_limit") else e
+  | e@(.bin op (.num n) (.var v)) => if isOrder op && isShapeField v && n == l then .bin op (.var "scope_limit") (.var v) else e
+  | .bin op a b => .bin op (withScopeLimit l a) (withScopeLimit l b)
+  | .not a => .not (withScopeLimit l a)
+  | .neg a => .neg (withScopeLimit l a)
+  | .call f args => .call f (args.map (withScopeLimit l))
+  | e => e
 
 /-! ## Kernel facts -/
 
@@ -405,21 +469,24 @@ def resolveVariant (entry vname : String) (e v : Json) (qs : Func) (mlx : Kernel
 
 /-- Resolves a family's binding file against the extracted kernels. An entry takes part when
     both its QS kernel and its MLX kernel (`mlx_host_name`) were extracted; all such entries
-    must name one QS kernel. -/
-def resolve (fam : OpFamily) (binding : Json) (kernels : List Kernel) : Except String Plan := do
+    must name one QS kernel. The scope constant comes from every entry's domain. -/
+def resolve (family : String) (binding : Json) (kernels : List Kernel) : Except String Plan := do
   let byName (n : String) := kernels.find? (·.func.name == n)
+  let all ← entries (← field binding "bindings")
+  let domains ← all.mapM fun (_, e) => do pure (Expr.parse (← str e "domain"))
+  let limit ← scopeLimit (domains.filterMap (·.toOption))
   let mut variants : List (Except Refused Variant) := []
   let mut skipped : List (String × String) := []
   let mut qsK : Option Kernel := none
-  for (key, e) in ← entries (← field binding "bindings") do
+  for ((key, e), dom) in all.zip domains do
     let qn ← str e "qs_kernel"
     let mn ← str e "mlx_host_name"
+    let dom := dom.map (withScopeLimit limit)
     match byName qn, byName mn with
     | some q, some m =>
       if let some q0 := qsK then
         if q0.func.name != q.func.name then unsupported s!"entries name two QS kernels: {q0.func.name}, {q.func.name}"
       qsK := some q
-      let dom := Expr.parse (← str e "domain")
       for (vname, v) in ← entries (← field e "variants") do
         let r : Except String Variant := do
           let d ← match dom with
@@ -429,30 +496,61 @@ def resolve (fam : OpFamily) (binding : Json) (kernels : List Kernel) : Except S
         variants := variants ++ [r.mapError fun reason =>
           { entry := key, variant := vname, mlx := some m, domain := dom.toOption, reason }]
     | _, _ => skipped := skipped ++ [(key, s!"kernels {qn} and {mn} are not both extracted")]
-  let some qs := qsK | unsupported s!"no entry of family {fam.name} has both kernels extracted"
-  let mlxFuncs := variants.filterMap fun
-    | .ok v => some v.mlx.func
-    | .error r => r.mlx.map (·.func)
+  let some qs := qsK | unsupported s!"no entry of family {family} has both kernels extracted"
+  let mlxFuncs := variants.filterMap fun v => (mlxOf v).map (·.func)
   let align := (qs.func :: mlxFuncs).foldl (fun a f => max a (Func.maxAlign f)) 1
-  pure { fam, qs, align, variants, skipped }
+  pure { family, qs, align, scopeLimit := limit, variants, skipped }
 
-/-! ## Reading the device limit -/
+/-! ## The device profile -/
 
-/-- The device's maximum threads per threadgroup, from the vendored quickdevice catalog excerpt:
-    every `.max_threads_per_group = N,` line, which must all agree. Any other line that names the
-    field, or no such line, fails. -/
-def deviceMaxThreads (catalog : String) : Except String Nat := do
-  let key := ".max_threads_per_group = ".toList
-  let lines := (catalog.splitOn "\n").filter fun l => (l.splitOn "max_threads_per_group").length > 1
-  let vals ← lines.mapM fun l =>
-    let t := ((l.toList.dropWhile Char.isWhitespace).reverse.dropWhile Char.isWhitespace).reverse
-    let bad : Except String Nat := throw s!"device catalog: `{String.ofList t}` is not `.max_threads_per_group = <n>,`"
-    if key.isPrefixOf t && t.getLast? == some ',' then
-      let digits := (t.drop key.length).dropLast
-      if !digits.isEmpty && digits.all Char.isDigit then pure (String.ofList digits).toNat! else bad
-    else bad
-  match vals with
-  | [] => throw "device catalog: no max_threads_per_group"
-  | v :: vs => if vs.all (· == v) then pure v else throw "device catalog: entries disagree on max_threads_per_group"
+/-- The device a profile describes, and its maximum threads per threadgroup. -/
+structure Device where
+  deviceId : String
+  chip : String
+  gpuFamily : String
+  driverVersion : String
+  maxThreads : Nat
+  deriving Repr, BEq
+
+/-- Reads a quickdevice profile (`quickdevice probe --json --no-overlay`): the device identity
+    and `max_threads_per_group`, which must be a positive number measured on the device
+    (provenance `metal`). Any missing field or other provenance fails. -/
+def device (j : Json) : Except String Device := do
+  let need (k : String) : Except String String := match j.getObjValAs? String k with
+    | .ok s => pure s
+    | .error _ => throw s!"device profile: no string field `{k}`"
+  let maxThreads ← match j.getObjValAs? Nat "max_threads_per_group" with
+    | .ok n => if n == 0 then throw "device profile: max_threads_per_group is 0" else pure n
+    | .error _ => throw "device profile: no natural-number field `max_threads_per_group`"
+  let prov ← match (j.getObjVal? "provenance").bind (·.getObjValAs? String "max_threads_per_group") with
+    | .ok p => pure p
+    | .error _ => throw "device profile: no provenance of max_threads_per_group"
+  unless prov == "metal" do throw s!"device profile: max_threads_per_group has provenance `{prov}`, not `metal`"
+  pure { deviceId := ← need "device_id", chip := ← need "chip", gpuFamily := ← need "gpu_family",
+         driverVersion := ← need "driver_version", maxThreads }
+
+/-- Reads the device profile file; an absent or unreadable file fails. -/
+def readDevice (path : System.FilePath) : IO Device := do
+  unless ← path.pathExists do throw (IO.userError s!"device profile {path} is absent")
+  IO.ofExcept (device (← IO.ofExcept (Json.parse (← IO.FS.readFile path))))
+
+/-- The binding files of a folder (`*.json`), in name order, each with the family it names (the
+    file's stem). Other JSON files (the device profile) are named in `exclude`. -/
+def bindingFiles (dir : System.FilePath) (exclude : List String) : IO (List (String × System.FilePath)) := do
+  let es ← dir.readDir
+  let fs := (es.toList.filter fun e => e.path.extension == some "json" && !exclude.contains e.fileName).map fun e =>
+    (e.path.fileStem.getD "", e.path)
+  pure (fs.toArray.qsort (fun a b => a.1 < b.1)).toList
+
+/-- The device profile's file name in the bindings folder. -/
+def deviceFile : String := "quickdevice-probe.json"
+
+/-- Reads and resolves every binding of a folder against the kernels. -/
+def loadPlans (dir : System.FilePath) (kernels : List Kernel) : IO (List Plan) := do
+  (← bindingFiles dir [deviceFile]).mapM fun (family, path) => do
+    let json ← IO.ofExcept (Json.parse (← IO.FS.readFile path))
+    match resolve family json kernels with
+    | .ok p => pure p
+    | .error e => throw (IO.userError s!"{family}: {e}")
 
 end Llvmlean.Binding

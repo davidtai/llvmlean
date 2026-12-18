@@ -1,10 +1,15 @@
 /-
-  `lake exe l5-claims <pairs dir> <device catalog> <lean dir> <M bound> <sample size> <seed> <chunks>`:
-  stage 2 of the claim generator. Computes the spread of shapes for every family, evaluates
-  every case with the compiled evaluator (the code `native_decide` runs), and writes:
+  `lake exe l5-claims <pairs dir> <lean dir> <device profile sha256> <M bound> <sample size> <seed> <chunks>`:
+  stage 2 of the claim generator. It reads the device profile (`<pairs dir>/quickdevice-probe.json`,
+  whose sha256 `test-lean.sh` has checked and passes in for the report). For every kernel pair it
+  computes the spread of shapes, runs the cases in
+  the pair's claimed scope with the compiled evaluator (the code `native_decide` runs), counts
+  the others, and writes:
   - `Gen/Proofs/<Family><k>.lean`: one theorem per PROVED case;
-  - `theorems.json`: the proof-gate manifest, from the same records as the theorems;
-  - `l5-report.json`: every case with its shape, verdict, detail and evaluation time.
+  - `theorems.json`: the proof-gate manifest (theorem name and module), from the same records
+    as the theorems;
+  - `l5-report.json`: every pair's bounds and counts, and every case with its shape, verdict,
+    detail and evaluation time.
 -/
 import Llvmlean
 import Gen.Pairs
@@ -21,9 +26,14 @@ def camel (s : String) : String :=
 /-- The median of a list (the lower middle element), if any. -/
 def median (xs : List Nat) : Option Nat := xs[(xs.length - 1) / 2]?
 
+/-- The generated pair whose constructor is named `id`. -/
+def pairOf (id : String) : Option Gen.Pairs.Pair :=
+  (Gen.Pairs.Pair.family.find? fun (p, _) => ((reprStr p).splitOn ".").getLast? == some id).map (·.1)
+
 /-- One evaluated case. -/
 structure Case where
-  fam : OpFamily
+  pair : String
+  family : String
   shape : Shape
   out : Cases.Outcome
   ms : Nat
@@ -31,115 +41,128 @@ structure Case where
 /-- One generated theorem: the theorem and the manifest row are written from this record. -/
 structure Proved where
   name : String
-  fam : OpFamily
+  pair : String
   shape : Shape
   module : String
 
 /-- The theorem text of a record: the shape's fields, in declaration order, as Nat literals. -/
 def Proved.theorem (p : Proved) : String :=
   let lits := ", ".intercalate (p.shape.fields.map fun (_, v) => toString v)
-  s!"theorem {p.name} : Llvmlean.PairClaim .{p.fam.name} ⟨{lits}⟩ :=\n  {Generate.proofTerm}\n"
+  s!"theorem {p.name} : {Generate.pairClaim} .{p.pair} ⟨{lits}⟩ :=\n  {Generate.proofTerm}\n"
 
-def Proved.json (p : Proved) : Json :=
-  Json.mkObj [("name", p.name), ("op_family", p.fam.name), ("proved_shape", p.shape.render), ("module", p.module)]
+def Proved.json (p : Proved) : Json := Json.mkObj [("name", p.name), ("module", p.module)]
 
 def natsJson (xs : List Nat) : Json := Json.arr (xs.map Lean.toJson).toArray
 
 def shapeJson (s : Shape) : Json := Json.mkObj (s.fields.map fun (n, v) => (n, (v : Json)))
 
-/-- The spread inputs of a family: both kernels' constants, the device limit, and the bounds. -/
-def spreadInput (plan : Binding.Plan) (devMax mCap : Nat) : Cases.SpreadInput :=
-  let resolved := plan.variants.filterMap (·.toOption)
-  let mlxFuncs := resolved.map (·.mlx.func)
-  let consts := Cases.dedup ((plan.qs.func :: mlxFuncs).flatMap Cases.intConsts)
-  let domLits := resolved.flatMap fun v => Expr.literals v.domain
-  let hCap := domLits.foldl max 0 + 1
+/-- The spread inputs of a pair: both kernels' constants, the bounds, the alignments. -/
+def spreadInput (plan : Binding.Plan) (p : Binding.PairPlan) (lsizeMax mCap : Nat) : Cases.SpreadInput :=
+  let resolved := p.variants.filterMap (·.toOption)
+  let consts := Cases.dedup ((p.qs.func :: [p.mlx.func]).flatMap Cases.intConsts)
+  let domLits := plan.variants.filterMap Cases.domainOf |>.flatMap Expr.literals
   -- The misaligned buffer's element alignment under the QS kernel's data layout.
   let elemAlign := (resolved.findSome? fun v => v.qsPlan.fills.toList.findSome? fun
-      | .floats _ t _ _ (some _) => plan.qs.func.layout.align t.ty
+      | .floats _ t _ _ (some _) => p.qs.func.layout.align t.ty
       | _ => none).getD 1
-  { consts, domainLits := Cases.dedup domLits, devMax, hCap, mCap, align := plan.align, elemAlign }
+  { consts, domainLits := Cases.dedup (plan.scopeLimit :: domLits), lsizeMax,
+    hCap := plan.scopeLimit + 1, mCap, align := plan.align, elemAlign }
 
-/-- The host's `lsize` at a shape: the `lsize_expr` of the binding entry whose domain holds. -/
-def hostLsize (plan : Binding.Plan) (devMax : Nat) (s : Shape) : Option Nat :=
-  (Cases.pick plan devMax s).toOption.bind fun v =>
-    (Expr.evalNat (Cases.env devMax s) Cases.noDisjoint v.lsizeExpr).toOption
+/-- The host's `lsize` at a shape: the `lsize_expr` of the pair's variant that applies. -/
+def hostLsize (p : Binding.PairPlan) (k : Cases.Consts) (s : Shape) : Option Nat :=
+  (Cases.pick p k s).toOption.bind fun v =>
+    (Expr.evalNat (Cases.env k s) Cases.noDisjoint v.lsizeExpr).toOption
 
-/-- Base points: per binding entry, the median candidate `H` of the entry's domain, with the
-    median `M`, `tgid = 0`, weighted, aligned, and the host's `lsize` (else the median
+/-- The in-scope candidates of `H` for one binding entry's domain. -/
+def inDomain (si : Cases.SpreadInput) (k : Cases.Consts) (d : Expr.Ex) : List Nat :=
+  (Cases.candidates si "H").filter fun h =>
+    (Expr.evalBool (Cases.env k { (default : Shape) with H := h }) Cases.noDisjoint d).toOption == some true
+
+/-- Base points: per binding entry of the pair, the median candidate `H` of the entry's domain,
+    with the median `M`, `tgid = 0`, weighted, aligned, and the host's `lsize` (else the median
     candidate). -/
-def basePoints (plan : Binding.Plan) (si : Cases.SpreadInput) : List Shape :=
-  let resolved := plan.variants.filterMap (·.toOption)
-  let entries := resolved.foldl (fun acc v => if acc.any (·.entry == v.entry) then acc else acc ++ [v]) []
+def basePoints (p : Binding.PairPlan) (si : Cases.SpreadInput) (k : Cases.Consts) : List Shape :=
   let lsizes := Cases.candidates si "lsize"
-  Cases.dedupShapes <| entries.flatMap fun v =>
-    let ev (s : Shape) e := Expr.evalBool (Cases.env si.devMax s) Cases.noDisjoint e
-    let inDom := (Cases.candidates si "H").filter fun h => (ev { (default : Shape) with H := h } v.domain).toOption == some true
-    let hs := [median inDom].filterMap id
-    hs.filterMap fun h => (median (Cases.candidates si "M")).map fun m =>
+  let domains := (p.variants.filterMap Cases.domainOf).foldl (fun acc d => if acc.contains d then acc else acc ++ [d]) []
+  Cases.dedupShapes <| domains.filterMap fun d =>
+    (median (inDomain si k d)).bind fun h => (median (Cases.candidates si "M")).map fun m =>
       let s : Shape := { H := h, M := m, lsize := 1, tgid := 0, has_weight := 1, x_align := 0 }
-      let lsize := match hostLsize plan si.devMax s with
+      let lsize := match hostLsize p k s with
         | some l => if lsizes.contains l then l else (median lsizes).getD 1
         | none => (median lsizes).getD 1
       { s with lsize }
 
 /-- One case, evaluated inside an IO action so that its time is measured around it. -/
-@[noinline] def evalCase (plan : Binding.Plan) (devMax : Nat) (pair : Cases.Pair) (s : Shape) :
+@[noinline] def evalCase (p : Binding.PairPlan) (k : Cases.Consts) (r : Cases.Runner) (s : Shape) :
     IO Cases.Outcome := do
-  let out := Cases.run plan devMax pair s
-  if out.detail.length == 0 && out.verdict == .unsupported then IO.eprintln s!"{s.render}: empty detail"
+  let out := Cases.run p k r s
+  if out.detail.length == 0 && out.verdict == .unsupported then IO.eprintln s!"{s.fields}: empty detail"
   pure out
 
 def main (args : List String) : IO UInt32 := do
-  let [pairsDir, catalog, leanDir, mCapS, sampleS, seedS, chunksS] := args | do
-    IO.eprintln "usage: l5-claims <pairs dir> <device catalog> <lean dir> <M bound> <sample size> <seed> <chunks>"
+  let [pairsDir, leanDir, deviceSha, mCapS, sampleS, seedS, chunksS] := args | do
+    IO.eprintln "usage: l5-claims <pairs dir> <lean dir> <device profile sha256> <M bound> <sample size> <seed> <chunks>"
     return 2
   let (mCap, sampleN, seed, chunks) := (mCapS.toNat!, sampleS.toNat!, seedS.toNat!, max chunksS.toNat! 1)
-  let devMax ← IO.ofExcept (Binding.deviceMaxThreads (← IO.FS.readFile catalog))
-  IO.println s!"device max threads per threadgroup: {devMax}"
+  let dev ← Binding.readDevice (System.FilePath.mk pairsDir / Binding.deviceFile)
+  IO.println s!"device {dev.deviceId} ({dev.chip}, {dev.gpuFamily}, {dev.driverVersion}): max_threads_per_group {dev.maxThreads} (metal)"
+  let plans ← Binding.loadPlans pairsDir Gen.kernels
   let mut cases : Array Case := #[]
-  let mut spreads : List (String × Json) := []
+  let mut pairsJson : List Json := []
   let mut refused : List Json := []
   let t0 ← IO.monoMsNow
-  for fam in OpFamily.all do
-    let json ← IO.ofExcept (Lean.Json.parse (← IO.FS.readFile (System.FilePath.mk pairsDir / s!"{fam.name}.json")))
-    let plan ← match Binding.resolve fam json Gen.kernels with
-      | .ok p => pure p
-      | .error e => throw (IO.userError s!"{fam.name}: {e}")
+  for plan in plans do
     for v in plan.variants do
       if let .error r := v then
         refused := refused ++ [Json.mkObj [("entry", r.entry), ("variant", r.variant), ("reason", r.reason)]]
-    let si := spreadInput plan devMax mCap
-    let bases := basePoints plan si
-    let shapes := Cases.dedupShapes
-      (bases.flatMap (Cases.oneAtATime si (hostLsize plan devMax)) ++ Cases.sample si seed sampleN)
-    IO.println s!"{fam.name}: {shapes.length} cases ({bases.length} base points, sample {sampleN}, seed {seed})"
-    spreads := spreads ++ [(fam.name, Json.mkObj [
-      ("constants", natsJson si.consts),
-      ("bounds", Json.mkObj [("H", (si.hCap : Json)), ("M", (si.mCap : Json)), ("lsize", (si.devMax : Json))]),
-      ("launch_alignment", (si.align : Json)),
-      ("candidates", Json.mkObj (Shape.fieldNames.map fun p => (p, natsJson (Cases.candidates si p)))),
-      ("base_points", Json.arr (bases.map shapeJson).toArray),
-      ("skipped_entries", Json.arr (plan.skipped.map fun (k, w) => Json.mkObj [("entry", k), ("why", w)]).toArray)])]
-    let pair : Cases.Pair := {
-      qsFunc := qsFunc fam, mlxFunc := mlxFunc fam, qsLaunch := qsLaunch fam, mlxLaunch := mlxLaunch fam,
-      check := Equiv.check }
-    for s in shapes do
-      let c0 ← IO.monoMsNow
-      let out ← evalCase plan devMax pair s
-      let v := out.verdict.name
-      let c1 ← IO.monoMsNow
-      IO.println s!"  {s.render}: {v} ({c1 - c0} ms) {out.entry}"
-      cases := cases.push { fam, shape := s, out, ms := c1 - c0 }
+    for p in plan.pairs do
+      let some gp := pairOf p.id | throw (IO.userError s!"pair {p.id} is not in Gen.Pairs")
+      let runner : Cases.Runner := {
+        qsFunc := Gen.Pairs.qsFunc gp, mlxFunc := Gen.Pairs.mlxFunc gp,
+        qsLaunch := Gen.Pairs.qsLaunch gp, mlxLaunch := Gen.Pairs.mlxLaunch gp, check := Equiv.check }
+      let (lsizeMax, boundSource) := Cases.lsizeBound dev.maxThreads runner.qsFunc runner.mlxFunc
+      let k : Cases.Consts := { lsizeMax, scopeLimit := plan.scopeLimit }
+      let si := spreadInput plan p lsizeMax mCap
+      let bases := basePoints p si k
+      let shapes := Cases.dedupShapes
+        (bases.flatMap (Cases.oneAtATime si (hostLsize p k)) ++ Cases.sample si seed sampleN)
+      let inside := shapes.filter (Cases.inScope p k)
+      let outside := shapes.length - inside.length
+      IO.println s!"{p.id}: {shapes.length} spread cases, {inside.length} in claimed scope, {outside} outside; lsize bound {lsizeMax} ({boundSource})"
+      let mut counts : Array Nat := #[0, 0, 0, 0]
+      for s in inside do
+        let c0 ← IO.monoMsNow
+        let out ← evalCase p k runner s
+        let v := out.verdict.name
+        let c1 ← IO.monoMsNow
+        IO.println s!"  {s.fields}: {v} ({c1 - c0} ms) {out.entry}"
+        let i := match out.verdict with | .proved => 0 | .different => 1 | .excluded => 2 | .unsupported => 3
+        counts := counts.modify i (· + 1)
+        cases := cases.push { pair := p.id, family := p.family, shape := s, out, ms := c1 - c0 }
+      pairsJson := pairsJson ++ [Json.mkObj [
+        ("pair", p.id), ("family", p.family),
+        ("counts", Json.mkObj [("PROVED", (counts[0]! : Json)), ("DIFFERENT", (counts[1]! : Json)),
+          ("EXCLUDED", (counts[2]! : Json)), ("OUTSIDE_CLAIMED_SCOPE", (outside : Json)),
+          ("UNSUPPORTED", (counts[3]! : Json))]),
+        ("lsize_bound", Json.mkObj [("value", (lsizeMax : Json)), ("source", boundSource)]),
+        ("scope_constant", Json.mkObj [("value", (plan.scopeLimit : Json)),
+          ("source", "binding domain text (pending machine source)")]),
+        ("constants", natsJson si.consts),
+        ("bounds", Json.mkObj [("H", (si.hCap : Json)), ("M", (si.mCap : Json)), ("lsize", (si.lsizeMax : Json))]),
+        ("launch_alignment", (si.align : Json)),
+        ("candidates", Json.mkObj (Shape.fieldNames.map fun f => (f, natsJson (Cases.candidates si f)))),
+        ("base_points", Json.arr (bases.map shapeJson).toArray),
+        ("outside_claimed_scope", Json.arr ((shapes.filter (!Cases.inScope p k ·)).map shapeJson).toArray)]]
+      IO.println s!"{p.id}: PROVED {counts[0]!}, DIFFERENT {counts[1]!}, EXCLUDED {counts[2]!}, outside claimed scope {outside}, UNSUPPORTED {counts[3]!}"
   let t1 ← IO.monoMsNow
   -- Theorems and the manifest, from one list of records.
   let mut proved : Array Proved := #[]
-  for fam in OpFamily.all do
-    let ps := (cases.toList.filter fun c => c.fam == fam && c.out.verdict == .proved).zipIdx
-    for (c, n) in ps do
-      let k := n % chunks
-      let module := if chunks == 1 then s!"Gen.Proofs.{camel fam.name}" else s!"Gen.Proofs.{camel fam.name}{k}"
-      proved := proved.push { name := s!"{fam.name}_{n}", fam, shape := c.shape, module }
+  let mut n := 0
+  for c in cases do
+    if c.out.verdict == .proved then
+      let module := s!"Gen.Proofs.{camel c.family}{n % chunks}"
+      proved := proved.push { name := s!"{c.pair}_{n}", pair := c.pair, shape := c.shape, module }
+      n := n + 1
   let modules := proved.toList.foldl (fun acc p => if acc.contains p.module then acc else acc ++ [p.module]) []
   IO.FS.createDirAll (System.FilePath.mk leanDir / "Gen" / "Proofs")
   for m in modules do
@@ -153,29 +176,31 @@ def main (args : List String) : IO UInt32 := do
   let manifest := Json.mkObj [("schema", "quickproof/proof-gate-manifest/v1"),
     ("theorems", Json.arr (proved.map (·.json)))]
   IO.FS.writeFile (System.FilePath.mk leanDir / "theorems.json") (manifest.pretty ++ "\n")
-  let count (v : Cases.Verdict) := (cases.filter (·.out.verdict == v)).size
-  let counts := [Cases.Verdict.proved, .different, .excluded, .unsupported].map fun v => (v.name, count v)
   let report := Json.mkObj [("schema", "llvmlean/l5-report/v1"),
-    ("device_max_threads", (devMax : Json)),
-    ("spread", Json.mkObj spreads),
+    ("device", Json.mkObj [("file", Binding.deviceFile), ("sha256", deviceSha),
+      ("device_id", dev.deviceId), ("chip", dev.chip), ("gpu_family", dev.gpuFamily),
+      ("driver_version", dev.driverVersion), ("max_threads_per_group", (dev.maxThreads : Json)),
+      ("max_threads_per_group_provenance", "metal")]),
+    ("pairs", Json.arr pairsJson.toArray),
+    ("skipped_entries", Json.arr (plans.flatMap fun pl => pl.skipped.map fun (k, w) =>
+      Json.mkObj [("entry", k), ("why", w)]).toArray),
     ("refused_variants", Json.arr refused.toArray),
-    ("counts", Json.mkObj (counts.map fun (n, c) => (n, (c : Json)))),
     ("eval_ms_total", ((t1 - t0 : Nat) : Json)),
     ("cases", Json.arr (cases.map fun c => Json.mkObj [
-      ("op_family", c.fam.name), ("shape", shapeJson c.shape), ("proved_shape", c.shape.render),
+      ("pair", c.pair), ("family", c.family), ("shape", shapeJson c.shape),
       ("verdict", c.out.verdict.name), ("detail", c.out.detail), ("binding", c.out.entry),
       ("host_lsize", match c.out.hostLsize with | some b => (b : Json) | none => Json.null),
       ("eval_ms", (c.ms : Json))]))]
   IO.FS.writeFile (System.FilePath.mk leanDir / "l5-report.json") (report.pretty ++ "\n")
-  IO.println s!"cases: {cases.size}; {", ".intercalate (counts.map fun (n, c) => s!"{n} {c}")}; eval {t1 - t0} ms; {proved.size} theorems in {modules.length} modules"
+  IO.println s!"cases run: {cases.size}; eval {t1 - t0} ms; {proved.size} theorems in {modules.length} modules"
   -- Each distinct reason once, with its count and first shape (every case is in the report).
   let mut reasons : Array (String × Nat × Shape) := #[]
   for c in cases do
     if c.out.verdict != .proved then
-      let key := s!"{c.out.verdict.name} [{c.out.entry}]: {c.out.detail}"
+      let key := s!"{c.out.verdict.name} [{c.pair}: {c.out.entry}]: {c.out.detail}"
       match reasons.findIdx? (·.1 == key) with
-      | some i => reasons := reasons.modify i fun (k, n, s) => (k, n + 1, s)
+      | some i => reasons := reasons.modify i fun (k, cnt, s) => (k, cnt + 1, s)
       | none => reasons := reasons.push (key, 1, c.shape)
-  for (k, n, s) in reasons do
-    IO.println s!"{n} x {k} (first at {s.render})"
+  for (k, cnt, s) in reasons do
+    IO.println s!"{cnt} x {k} (first at {s.fields})"
   return 0

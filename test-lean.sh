@@ -38,13 +38,14 @@ printf 'import Llvmlean\n%s\n/-- The kernels test-lean.sh extracted (mlxflags), 
 
 cd "$dir/lean"
 # The vendored generator inputs are the bytes their README names.
-(cd pairs && shasum -a 256 rms_norm.json quickdevice-catalog.zig.txt && shasum -a 256 -c SHA256SUMS)
+(cd pairs && shasum -a 256 *.json && shasum -a 256 -c SHA256SUMS)
 
 start=$SECONDS
 lake exe l5-pairs pairs Gen/Pairs.lean
 echo "l5-pairs: $((SECONDS - start)) s (build and run)"
 start=$SECONDS
-lake exe l5-claims pairs pairs/quickdevice-catalog.zig.txt . "${L5_M_BOUND:-3}" "${L5_SAMPLE:-16}" "${L5_SEED:-1}" "${L5_CHUNKS:-4}"
+device_sha=$(shasum -a 256 pairs/quickdevice-probe.json | cut -d' ' -f1)
+lake exe l5-claims pairs . "$device_sha" "${L5_M_BOUND:-3}" "${L5_SAMPLE:-16}" "${L5_SEED:-1}" "${L5_CHUNKS:-4}"
 echo "l5-claims: $((SECONDS - start)) s (build and run)"
 start=$SECONDS
 lake build

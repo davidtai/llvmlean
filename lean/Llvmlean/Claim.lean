@@ -1,25 +1,14 @@
 /-
-  The claim vocabulary shared by the generator, the generated modules and the proof gate: the op
-  families, the integer launch shape and its one renderer, what a pair claim compares, and the
-  pieces a generated launch is built from. The claim constant itself (`PairClaim`) lives in the
-  generated module `Gen.Pairs`, because it names the generated kernels.
+  The claim vocabulary shared by the generator and the generated modules: the integer launch
+  shape, what a pair claim compares, and the pieces a generated launch is built from. The kernel
+  pairs and the claim constant (`Gen.Pairs.Pair`, `Gen.Pairs.PairClaim`) live in the generated
+  module `Gen.Pairs`, because they name the generated kernels. Labels of claims are rendered by
+  the proof gate only.
 -/
 import Lean.Elab.Command
 import Llvmlean.Sem
 
 namespace Llvmlean
-
-/-- Op families, named exactly as the ledger's `op_family` strings. -/
-inductive OpFamily where
-  | rms_norm
-  deriving DecidableEq, Repr, Inhabited
-
-/-- Every family, in declaration order. -/
-def OpFamily.all : List OpFamily := [.rms_norm]
-
-/-- The ledger name: the constructor's own name, read from its `Repr`. -/
-def OpFamily.name (f : OpFamily) : String :=
-  ((reprStr f).splitOn ".").getLast!
 
 /-- The integer launch shape of one claim. Both kernels of a pair run at the same shape. -/
 structure Shape where
@@ -51,10 +40,6 @@ run_cmd do
   unless names == Shape.fieldNames do
     throwError "Shape.fields does not list the fields of Shape in declaration order: {names}"
 
-/-- The one renderer of a shape: `H=256,M=1,lsize=64,tgid=0,has_weight=1,x_align=0`. -/
-def Shape.render (s : Shape) : String :=
-  ",".intercalate (s.fields.map fun (n, v) => s!"{n}={v}")
-
 /-- The value of field `n`. -/
 def Shape.get? (s : Shape) (n : String) : Option Nat := s.fields.lookup n
 
@@ -77,16 +62,6 @@ def Shape.set (s : Shape) (n : String) (v : Nat) : Shape :=
 /-- Final contents of every writable buffer after a run under the free model. -/
 def buffers (f : Func) (l : Launch FT) : Except Err (List (List (Cell FT))) :=
   (runFree f l).map (writableBuffers · l)
-
-/-- The kernel of a shape outside every binding domain: its run fails, so no claim holds there. -/
-def noKernel : Func where
-  name := "no binding domain holds"
-  layout := Layout.llvmDefault
-  params := #[]
-  binds := #[.tid]
-  globals := #[]
-  regNames := #[]
-  blocks := #[]
 
 /-- The launch of a shape that no binding variant admits: it binds no buffer, so a run fails. -/
 def noLaunch (s : Shape) : Launch FT := { lsize := s.lsize, tgid := s.tgid, regions := #[] }

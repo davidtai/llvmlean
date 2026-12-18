@@ -1,6 +1,7 @@
 /-
   Stage 2 of the claim generator, as library code: the spread of shapes (computed from the
-  kernels, the binding and the device limit) and the verdict of one case.
+  kernels, the binding and the pair's `lsize` bound), the pair's claimed scope, and the verdict
+  of one case. Cases outside the scope are not run.
 
   Verdicts (QS refines MLX):
   - EXCLUDED: MLX's run fails, or a binding precondition is false at the shape;
@@ -11,7 +12,6 @@
 -/
 import Llvmlean.Binding
 import Llvmlean.Diff
-import Llvmlean.Generate
 
 namespace Llvmlean.Cases
 
@@ -46,9 +46,9 @@ structure SpreadInput where
   consts : List Nat
   /-- Integer literals of the binding's domains (the boundaries between MLX kernels). -/
   domainLits : List Nat := []
-  /-- Device maximum threads per threadgroup. -/
-  devMax : Nat
-  /-- Upper bound of `H` (one above the largest literal of the binding domains). -/
+  /-- Upper bound of `lsize`: the kernels' declared limit, else the probed one (`lsizeBound`). -/
+  lsizeMax : Nat
+  /-- Upper bound of `H`: one above the scope constant. -/
   hCap : Nat
   /-- Upper bound of `M`. -/
   mCap : Nat
@@ -58,14 +58,14 @@ structure SpreadInput where
   deriving Repr
 
 /-- Legal values of each parameter, as candidates: the smallest legal values, the neighbours of
-    the kernels' constants and of the domain boundaries, and powers of two up to the device
-    limit, each within its bound. `tgid` is filtered against `M` per shape. -/
+    the kernels' constants and of the domain boundaries, and powers of two up to the `lsize`
+    bound, each within its bound. `tgid` is filtered against `M` per shape. -/
 def candidates (si : SpreadInput) (param : String) : List Nat :=
-  let pool := around (si.consts ++ si.domainLits) ++ pow2Upto si.devMax
+  let pool := around (si.consts ++ si.domainLits) ++ pow2Upto si.lsizeMax
   match param with
   | "H" => dedup ([1] ++ pool) |>.filter fun v => 1 ≤ v && v ≤ si.hCap
   | "M" => dedup ([1] ++ pool) |>.filter fun v => 1 ≤ v && v ≤ si.mCap
-  | "lsize" => dedup ([1] ++ pool) |>.filter fun v => 1 ≤ v && v ≤ si.devMax
+  | "lsize" => dedup ([1] ++ pool) |>.filter fun v => 1 ≤ v && v ≤ si.lsizeMax
   | "tgid" => dedup ([0] ++ pool ++ (List.range si.mCap)) |>.filter (· < si.mCap)
   | "has_weight" => dedup ([0, 1] ++ pool) |>.filter (· < 2 ^ 32)
   | "x_align" => (List.range (si.align / max si.elemAlign 1)).map (· * si.elemAlign)
@@ -109,16 +109,25 @@ def dedupShapes (ss : List Shape) : List Shape :=
 
 /-! ## Evaluating binding expressions at a shape -/
 
-/-- Names an expression may read at a shape: `p.<shape field>`, `tgid`, the device's limit and
-    the threadgroup's other dimensions (the interpreter's threadgroup is one-dimensional). -/
-def env (devMax : Nat) (s : Shape) : Expr.Env := fun n =>
+/-- What binding expressions read besides the shape: the pair's `lsize` bound (the MLX
+    pipeline's thread limit) and the scope constant. -/
+structure Consts where
+  lsizeMax : Nat
+  scopeLimit : Nat
+  deriving Repr
+
+/-- Names an expression may read at a shape: `p.<shape field>`, `tgid`, `scope_limit`, the MLX
+    thread limit (the pair's `lsize` bound) and the threadgroup's other dimensions (the
+    interpreter's threadgroup is one-dimensional). -/
+def env (k : Consts) (s : Shape) : Expr.Env := fun n =>
   match n.splitOn "." with
   | [_, f] => match s.get? f with
     | some v => pure (.int v)
     | none => throw s!"UNSUPPORTED: `{n}` has no integer value at a shape"
   | _ => match n with
     | "tgid" => pure (.int s.tgid)
-    | "mlx_max_total_threads_per_threadgroup" => pure (.int devMax)
+    | "scope_limit" => pure (.int k.scopeLimit)
+    | "mlx_max_total_threads_per_threadgroup" => pure (.int k.lsizeMax)
     | "threadgroup_dim_y" | "threadgroup_dim_z" => pure (.int 1)
     | _ => throw s!"UNSUPPORTED: name `{n}` in a binding expression"
 
@@ -196,20 +205,44 @@ def errText (f : Func) (e : Err) : String :=
   let th := (e.tid.map fun t => s!" (thread {t})").getD ""
   s!"{e.msg}{loc}{th}"
 
-/-- The generated definitions a case runs: the claim's own functions. -/
-structure Pair where
+/-- The generated definitions of one pair that a case runs: the claim's own functions. -/
+structure Runner where
   qsFunc : Func
-  mlxFunc : Shape → Func
+  mlxFunc : Func
   qsLaunch : Shape → Launch FT
   mlxLaunch : Shape → Launch FT
   check : Func → Func → Launch FT → Launch FT → Bool
 
-/-- The variant that applies at `s`: the entries whose domain holds (exactly one), then its
-    resolved variants whose shape preconditions hold (exactly one). -/
-def pick (plan : Plan) (devMax : Nat) (s : Shape) : Except String Variant := do
-  let ev (e : Ex) := Expr.evalBool (env devMax s) noDisjoint e
+/-- The domain of a binding variant, if it parsed. -/
+def domainOf : Except Refused Variant → Option Ex
+  | .ok v => some v.domain
+  | .error r => r.domain
+
+/-- The shape is in the pair's claimed scope: one of its binding entries' domains holds. -/
+def inScope (p : PairPlan) (k : Consts) (s : Shape) : Bool :=
+  p.variants.any fun v => match domainOf v with
+    | some d => (Expr.evalBool (env k s) noDisjoint d).toOption == some true
+    | none => false
+
+/-- The `lsize` bound of a pair: the minimum of the device's maximum threads per threadgroup
+    and the kernels' declared limits (`air.max_work_group_size`), with its source. -/
+def lsizeBound (deviceMax : Nat) (qs mlx : Func) : Nat × String :=
+  let declared (side : String) (f : Func) : List (Nat × String) :=
+    match f.maxThreads with
+    | some m => [(m, s!"{side} air.max_work_group_size {m}")]
+    | none => []
+  let all := (deviceMax, s!"device max_threads_per_group {deviceMax}") :: declared "QS" qs ++ declared "MLX" mlx
+  let b := all.foldl (fun m (v, _) => min m v) deviceMax
+  let undeclared := (if qs.maxThreads.isNone then ["QS"] else []) ++ (if mlx.maxThreads.isNone then ["MLX"] else [])
+  let note := if undeclared.isEmpty then "" else s!"; no declared limit: {", ".intercalate undeclared}"
+  (b, s!"min of {", ".intercalate (all.map (·.2))}{note}")
+
+/-- The variant that applies at `s`: the pair's entries whose domain holds (exactly one), then
+    its resolved variants whose shape preconditions hold (exactly one). -/
+def pick (p : PairPlan) (k : Consts) (s : Shape) : Except String Variant := do
+  let ev (e : Ex) := Expr.evalBool (env k s) noDisjoint e
   let mut hits : List (String × List (Except Refused Variant)) := []
-  for v in plan.variants do
+  for v in p.variants do
     let (key, dom) := match v with
       | .ok v => (v.entry, some v.domain)
       | .error r => (r.entry, r.domain)
@@ -226,26 +259,23 @@ def pick (plan : Plan) (devMax : Nat) (s : Shape) : Except String Variant := do
       if let .ok v := v then
         if (← v.select.allM ev) then chosen := chosen ++ [v]
     match chosen with
-    | [v] =>
-      if (Generate.condLean v.domain).toOption.isNone then
-        throw s!"UNSUPPORTED: domain of `{key}` has no Lean rendering"
-      pure v
+    | [v] => pure v
     | [] =>
       let reasons := vs.filterMap fun | .error r => some s!"{r.variant}: {r.reason}" | .ok _ => none
       throw s!"UNSUPPORTED: no variant of `{key}` applies{if reasons.isEmpty then "" else s!" ({"; ".intercalate reasons})"}"
     | _ => throw s!"UNSUPPORTED: two variants of `{key}` apply"
   | _ => throw s!"UNSUPPORTED: binding domains overlap ({", ".intercalate (hits.map (·.1))})"
 
-/-- The verdict of one case. -/
-def run (plan : Plan) (devMax : Nat) (pair : Pair) (s : Shape) : Outcome :=
-  match pick plan devMax s with
+/-- The verdict of one case of a pair, at a shape in its claimed scope. -/
+def run (p : PairPlan) (k : Consts) (pair : Runner) (s : Shape) : Outcome :=
+  match pick p k s with
   | .error m => { verdict := .unsupported, detail := m }
   | .ok v =>
     let entry := s!"{v.entry}/{v.variant}"
-    let e := env devMax s
+    let e := env k s
     let ql := pair.qsLaunch s
     let ml := pair.mlxLaunch s
-    let mf := pair.mlxFunc s
+    let mf := pair.mlxFunc
     let host := (Expr.evalNat e noDisjoint v.lsizeExpr).toOption.map (· == s.lsize)
     let base : Outcome := { verdict := .unsupported, detail := "", entry, hostLsize := host }
     let dis (names : List String) : Except String Bool := do

@@ -227,6 +227,9 @@ structure Func where
   argTypes : Array String := #[]
   /-- One per parameter: the `air.struct_type_info` members, `[]` for a non-struct argument. -/
   argFields : Array (List Field) := #[]
+  /-- The kernel's declared maximum threads per threadgroup (`air.max_work_group_size`), if
+      its `!air.kernel` entry declares one. -/
+  maxThreads : Option Nat := none
   globals : Array Global
   /-- Source names of the registers, for reports. -/
   regNames : Array String

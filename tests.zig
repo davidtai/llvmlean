@@ -1209,7 +1209,23 @@ test "AIR: typed pointers, named types, the !air.kernel binding" {
         }
     }
     // Without an entry there is no description either.
-    try expectContains(try termOf(a, try replace(a, AIR_MODULE, &.{.{ "!air.kernel = !{!10}", "!air.kernel = !{}" }}), "k"), "argNames := #[]\n  argTypes := #[]\n  argFields := #[]");
+    try expectContains(try termOf(a, try replace(a, AIR_MODULE, &.{.{ "!air.kernel = !{!10}", "!air.kernel = !{}" }}), "k"), "argNames := #[]\n  argTypes := #[]\n  argFields := #[]\n  maxThreads := none");
+
+    // `air.max_work_group_size` is the kernel's declared thread limit: carried when present,
+    // `none` when absent, and refused when malformed or repeated.
+    try expectContains(got, "maxThreads := none");
+    const with_max = try replace(a, AIR_MODULE, &.{
+        .{ "@k, !11, !12}", "@k, !11, !12, !17}" },
+        .{ "!16 = !{", "!17 = !{!\"air.max_work_group_size\", i32 64}\n!16 = !{" },
+    });
+    try expectContains(try termOf(a, with_max, "k"), "maxThreads := (some 64)");
+    try expectContains(try termOf(a, try replace(a, with_max, &.{.{ "i32 64}", "i32 128}" }}), "k"), "maxThreads := (some 128)");
+    for ([_][2]S{
+        .{ "i32 64}", "!\"64\"}" },
+        .{ "i32 64}", "i32 0}" },
+        .{ "i32 64}", "i32 -1}" },
+        .{ "@k, !11, !12, !17}", "@k, !11, !12, !17, !17}" },
+    }) |r| try testing.expectError(error.Malformed, termOf(a, try replace(a, with_max, &.{r}), "k"));
 
     // `alloca` gives a typed pointer in address space 0, and the lifetime markers take `i8*`.
     const stack =

@@ -34,10 +34,10 @@ The translation is exact or it fails. Validity and meaning have separate owners:
   - `--inventory <ir.ll>...`.
 - **`category.rb`**: the instruction classifier of the inventory.
 - **The claim generator** (`lean/`): writes the claims and their theorems from the IR and declared input files only.
-  - Inputs: the extracted kernels, whose `Func` carries each argument's `air.arg_name`, `air.arg_type_name` and `air.struct_type_info` members; and the vendored files in `lean/pairs/` (a launch binding per op family and the quickdevice catalog excerpt), each checked against `lean/pairs/SHA256SUMS`.
-  - `Llvmlean/Claim.lean` is the pinned vocabulary: `OpFamily`, `Shape` and its one renderer `Shape.render`.
-  - Stage 1, `lake exe l5-pairs`, writes `Gen/Pairs.lean`: per family the QS kernel, the MLX kernel chosen by the binding's domains, both launches as functions of the shape, and `PairClaim`.
-  - Stage 2, `lake exe l5-claims`, computes the spread of shapes, evaluates every case with the compiled evaluator and writes one theorem per PROVED case (`Gen/Proofs/`), the proof-gate manifest `theorems.json` from the same records, and `l5-report.json` with every case's verdict (PROVED, DIFFERENT, EXCLUDED or UNSUPPORTED), detail and time.
+  - Inputs: the extracted kernels, whose `Func` carries each argument's `air.arg_name`, `air.arg_type_name` and `air.struct_type_info` members and the kernel's declared `air.max_work_group_size`; and the launch bindings in `lean/pairs/` (one per op family), each checked against `lean/pairs/SHA256SUMS`.
+  - `Llvmlean/Claim.lean` holds `Shape`, the integer launch of a claim. Claim labels are rendered by the proof gate only.
+  - Stage 1, `lake exe l5-pairs`, writes `Gen/Pairs.lean` (namespace `Gen.Pairs`): `Pair`, one constructor per kernel pair named `<qs kernel>__<mlx AIR function name>`; `Pair.family`, a literal list; and per pair the QS kernel, its one MLX kernel, both launches as functions of the shape, and `PairClaim`.
+  - Stage 2, `lake exe l5-claims`, computes each pair's spread of shapes, runs the cases inside the pair's claimed scope (its binding entries' domains) with the compiled evaluator and counts the others, and writes one theorem per PROVED case (`Gen/Proofs/`), the proof-gate manifest `theorems.json` (name and module of each theorem), and `l5-report.json` with every pair's bounds and counts and every case's verdict (PROVED, DIFFERENT, EXCLUDED or UNSUPPORTED), detail and time.
 
 ## Not modelled
 
