@@ -65,8 +65,9 @@ def spreadInput (plan : Binding.Plan) (p : Binding.PairPlan) (lsizeMax mCap : Na
   let elemAlign := (resolved.findSome? fun v => v.qsPlan.fills.toList.findSome? fun
       | .floats _ t _ _ (some _) => p.qs.func.layout.align t.ty
       | _ => none).getD 1
+  let largest := (consts ++ domLits ++ [plan.scopeLimit]).foldl max 0
   { consts, domainLits := Cases.dedup (plan.scopeLimit :: domLits), lsizeMax,
-    hCap := plan.scopeLimit + 1, mCap, align := plan.align, elemAlign }
+    hCap := plan.scopeLimit + 1, hPowMax := 4 * largest, mCap, align := plan.align, elemAlign }
 
 /-- The host's `lsize` at a shape: the `lsize_expr` of the pair's variant that applies. -/
 def hostLsize (p : Binding.PairPlan) (k : Cases.Consts) (s : Shape) : Option Nat :=
@@ -78,14 +79,15 @@ def inDomain (si : Cases.SpreadInput) (k : Cases.Consts) (d : Expr.Ex) : List Na
   (Cases.candidates si "H").filter fun h =>
     (Expr.evalBool (Cases.env k { (default : Shape) with H := h }) Cases.noDisjoint d).toOption == some true
 
-/-- Base points: per binding entry of the pair, the median candidate `H` of the entry's domain,
-    with the median `M`, `tgid = 0`, weighted, aligned, and the host's `lsize` (else the median
-    candidate). -/
+/-- Base points: per binding entry of the pair, the median candidate `H` of the entry's domain
+    up to `hCap` (larger `H` are reached by varying `H`, which bounds the cost of a base point's
+    variations), with the median `M`, `tgid = 0`, weighted, aligned, and the host's `lsize`
+    (else the median candidate). -/
 def basePoints (p : Binding.PairPlan) (si : Cases.SpreadInput) (k : Cases.Consts) : List Shape :=
   let lsizes := Cases.candidates si "lsize"
   let domains := (p.variants.filterMap Cases.domainOf).foldl (fun acc d => if acc.contains d then acc else acc ++ [d]) []
   Cases.dedupShapes <| domains.filterMap fun d =>
-    (median (inDomain si k d)).bind fun h => (median (Cases.candidates si "M")).map fun m =>
+    (median ((inDomain si k d).filter (· ≤ si.hCap))).bind fun h => (median (Cases.candidates si "M")).map fun m =>
       let s : Shape := { H := h, M := m, lsize := 1, tgid := 0, has_weight := 1, x_align := 0 }
       let lsize := match hostLsize p k s with
         | some l => if lsizes.contains l then l else (median lsizes).getD 1
@@ -148,7 +150,8 @@ def main (args : List String) : IO UInt32 := do
         ("scope_constant", Json.mkObj [("value", (plan.scopeLimit : Json)),
           ("source", "binding domain text (pending machine source)")]),
         ("constants", natsJson si.consts),
-        ("bounds", Json.mkObj [("H", (si.hCap : Json)), ("M", (si.mCap : Json)), ("lsize", (si.lsizeMax : Json))]),
+        ("bounds", Json.mkObj [("H", ((max si.hCap si.hPowMax : Nat) : Json)), ("H_base_points", (si.hCap : Json)),
+          ("H_powers_of_two_up_to", (si.hPowMax : Json)), ("M", (si.mCap : Json)), ("lsize", (si.lsizeMax : Json))]),
         ("launch_alignment", (si.align : Json)),
         ("candidates", Json.mkObj (Shape.fieldNames.map fun f => (f, natsJson (Cases.candidates si f)))),
         ("base_points", Json.arr (bases.map shapeJson).toArray),

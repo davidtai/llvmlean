@@ -142,6 +142,14 @@ def constFunc (i : Inst) : Func where
 #guard Cases.intConsts (constFunc (.gep true .f32 (.reg 1) [(.int 64, .int 64 9)])) == []
 #guard Cases.around [0] == [0, 1]
 
+-- H takes every power of two up to four times the largest constant, and no larger value.
+def siH (powMax : Nat) : Cases.SpreadInput :=
+  { consts := [4], domainLits := [4096], lsizeMax := 1024, hCap := 4097, hPowMax := powMax, mCap := 1, align := 8, elemAlign := 2 }
+#guard [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384].all ((Cases.candidates (siH 16384) "H").contains ·)
+#guard ((Cases.candidates (siH 16384) "H").foldl max 0) == 16384
+#guard !(Cases.candidates (siH 8192) "H").contains 16384
+#guard (Cases.candidates (siH 16384) "lsize").foldl max 0 == 1024
+
 /-! ## The launch-value vocabulary, on the vendored binding -/
 
 def resolveText (text : String) : IO Binding.Plan := do

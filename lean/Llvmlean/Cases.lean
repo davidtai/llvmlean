@@ -46,10 +46,13 @@ structure SpreadInput where
   consts : List Nat
   /-- Integer literals of the binding's domains (the boundaries between MLX kernels). -/
   domainLits : List Nat := []
-  /-- Upper bound of `lsize`: the kernels' declared limit, else the probed one (`lsizeBound`). -/
+  /-- Upper bound of `lsize` (`lsizeBound`). -/
   lsizeMax : Nat
-  /-- Upper bound of `H`: one above the scope constant. -/
+  /-- Bound of the base points' `H`: one above the scope constant. -/
   hCap : Nat
+  /-- Powers of two of `H` go up to this: four times the largest constant the kernels and the
+      domains compare against. It is also the upper bound of `H`. -/
+  hPowMax : Nat := 0
   /-- Upper bound of `M`. -/
   mCap : Nat
   /-- Launch alignment and the element alignment of the aligned buffer. -/
@@ -59,11 +62,12 @@ structure SpreadInput where
 
 /-- Legal values of each parameter, as candidates: the smallest legal values, the neighbours of
     the kernels' constants and of the domain boundaries, and powers of two up to the `lsize`
-    bound, each within its bound. `tgid` is filtered against `M` per shape. -/
+    bound (for `H`, up to `hPowMax`), each within its bound. `tgid` is filtered against `M` per
+    shape. -/
 def candidates (si : SpreadInput) (param : String) : List Nat :=
   let pool := around (si.consts ++ si.domainLits) ++ pow2Upto si.lsizeMax
   match param with
-  | "H" => dedup ([1] ++ pool) |>.filter fun v => 1 ≤ v && v ≤ si.hCap
+  | "H" => dedup ([1] ++ pool ++ pow2Upto si.hPowMax) |>.filter fun v => 1 ≤ v && v ≤ max si.hCap si.hPowMax
   | "M" => dedup ([1] ++ pool) |>.filter fun v => 1 ≤ v && v ≤ si.mCap
   | "lsize" => dedup ([1] ++ pool) |>.filter fun v => 1 ≤ v && v ≤ si.lsizeMax
   | "tgid" => dedup ([0] ++ pool ++ (List.range si.mCap)) |>.filter (· < si.mCap)
