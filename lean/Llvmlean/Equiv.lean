@@ -291,6 +291,15 @@ theorem ite_nat {β γ : Type} {c : Prop} [Decidable c] {a b : β} {a' b' : γ} 
   · rw [if_pos hc, if_pos hc]; exact h1 hc
   · rw [if_neg hc, if_neg hc]; exact h2 hc
 
+/-- `ite_nat` when the two conditions are equal but not syntactically the same. -/
+theorem ite_nat_eq {β γ : Type} {c c' : Prop} [Decidable c] [Decidable c'] {a b : β} {a' b' : γ}
+    {ψ : γ → β} (hc : c = c') (h1 : c' → a = ψ a') (h2 : ¬c' → b = ψ b') :
+    (if c then a else b) = ψ (if c' then a' else b') := by
+  subst hc
+  by_cases hc : c
+  · rw [if_pos hc, if_pos hc]; exact h1 hc
+  · rw [if_neg hc, if_neg hc]; exact h2 hc
+
 /-! ## Naturality of the memory operations -/
 
 section MemOps
@@ -364,22 +373,6 @@ theorem load_map (mem : Mem F) (tid : Nat) (t : Ty) (p : Val F) (align : Nat) :
         rcases vals with _ | ⟨v, _ | ⟨v', vals⟩⟩ <;> simp
   · rfl
 
-/- The two cell tests of `store`, stated on its own matchers (a `match` written here would
-   elaborate to a different auxiliary matcher, so `simp` could not use it). -/
-theorem fresh_map (o : Option (Cell F)) :
-    store.match_3 (fun _ => Bool) (o.map (Cell.map h)) (fun _ => true) (fun _ => false) =
-      store.match_3 (fun _ => Bool) o (fun _ => true) (fun _ => false) := by
-  cases o with
-  | none => rfl
-  | some c => cases c <;> rfl
-
-theorem same_map (o : Option (Cell F)) (e : Ty) :
-    store.match_5 (fun _ => Bool) (o.map (Cell.map h)) (fun e' _ => e' == e) (fun _ => false) =
-      store.match_5 (fun _ => Bool) o (fun e' _ => e' == e) (fun _ => false) := by
-  cases o with
-  | none => rfl
-  | some c => cases c <;> rfl
-
 theorem store_map (mem : Mem F) (tid : Nat) (t : Ty) (v p : Val F) (align : Nat) :
     store (Mem.map h mem) tid t (v.map h) (p.map h) align = Mem.map h <$> store mem tid t v p align := by
   unfold store
@@ -415,9 +408,17 @@ theorem store_map (mem : Mem F) (tid : Nat) (t : Ty) (v p : Val F) (align : Nat)
       dsimp only
       split
       · rename_i sz _
-        simp only [Region.map_cells, Array.getElem?_map, fresh_map, same_map]
-        split
-        · simp only [Except.throw_bind', Except.map_throw']
+        simp only [Region.map_cells, Array.getElem?_map]
+        refine ite_nat_eq ?_ (fun _ => by simp only [Except.throw_bind', Except.map_throw']) fun _ => ?_
+        · -- The cell tests read only the cell kinds, which the map keeps.
+          congr 3
+          · congr 1; funext k
+            cases reg'.cells[o + d + k]? with
+            | none => rfl
+            | some c => cases c <;> rfl
+          · cases reg'.cells[o + d]? with
+            | none => rfl
+            | some c => cases c <;> rfl
         · refine nat_bind (Region.map h) (noteWrite_map h reg' _ tid) ?_
           intro reg''
           refine nat_bind (Array.map (Cell.map h))
@@ -1049,42 +1050,17 @@ macro "tclose" : tactic => `(tactic| first
   | (simp only [throwG_bind, ExceptT.map_throw, map_pure, stepMap]; done)
   | rfl)
 
-theorem match1_nat {β γ : Type} {s : Status F} {a : Option Nat → Prim → List (Val F) → β} {b : Status F → β}
-    {a' : Option Nat → Prim → List (Val F) → γ} {b' : Status F → γ} {ψ : γ → β}
-    (ha : ∀ d p args, a d p args = ψ (a' d p args)) (hb : ∀ x, b x = ψ (b' x)) :
-    resolveSimd.match_1 (fun _ => β) s a b = ψ (resolveSimd.match_1 (fun _ => γ) s a' b') := by
+theorem Status.map_eq_coll (h : F → G) {s : Status F} {d : Option Nat} {p : Prim} {args : List (Val G)}
+    (hs : s.map h = .coll d p args) : ∃ args0, s = .coll d p args0 ∧ args = args0.map (Val.map h) := by
   cases s with
-  | coll d p args => exact ha d p args
-  | _ => exact hb _
+  | coll d' p' a' =>
+    simp only [Status.map_coll, Status.coll.injEq] at hs
+    obtain ⟨rfl, rfl, rfl⟩ := hs
+    exact ⟨a', rfl, rfl⟩
+  | _ => cases hs
 
-theorem match7_nat {β γ : Type} {s : Status F} {a : Option Nat → Prim → Val F → List (Val F) → β}
-    {b : Status F → β} {a' : Option Nat → Prim → Val F → List (Val F) → γ} {b' : Status F → γ} {ψ : γ → β}
-    (ha : ∀ d p x tl, a d p x tl = ψ (a' d p x tl)) (hb : ∀ x, b x = ψ (b' x)) :
-    resolveSimd.match_7 (fun _ => β) s a b = ψ (resolveSimd.match_7 (fun _ => γ) s a' b') := by
-  cases s with
-  | coll d p args =>
-    cases args with
-    | nil => exact hb _
-    | cons x tl => exact ha d p x tl
-  | _ => exact hb _
-
-theorem match4_nat {β γ : Type} {p : Prim} {a1 a2 : FTy → β} {a3 : Prim → β} {b1 b2 : FTy → γ}
-    {b3 : Prim → γ} {ψ : γ → β} (h1 : ∀ t, a1 t = ψ (b1 t)) (h2 : ∀ t, a2 t = ψ (b2 t))
-    (h3 : ∀ x, a3 x = ψ (b3 x)) :
-    resolveSimd.match_4 (fun _ => β) p a1 a2 a3 = ψ (resolveSimd.match_4 (fun _ => γ) p b1 b2 b3) := by
-  cases p with
-  | simdSum t => exact h1 t
-  | simdBroadcast t => exact h2 t
-  | _ => exact h3 _
-
-theorem match13_nat {β γ : Type} {o : Option (Option Nat)} {a : Nat → β} {b : Option (Option Nat) → β}
-    {a' : Nat → γ} {b' : Option (Option Nat) → γ} {ψ : γ → β}
-    (ha : ∀ k, a k = ψ (a' k)) (hb : ∀ x, b x = ψ (b' x)) :
-    resolveSimd.match_13 (fun _ => β) o a b = ψ (resolveSimd.match_13 (fun _ => γ) o a' b') := by
-  rcases o with _ | _ | k
-  · exact hb _
-  · exact hb _
-  · exact ha k
+@[simp] theorem Except.map_ok' {ε α β : Type} (f : α → β) (a : α) :
+    f <$> (Except.ok a : Except ε α) = .ok (f a) := rfl
 
 /-- The map on the result of `resolveBarrier`. -/
 def MA.map (h : F → G) (x : Mem F × Array (Thread F)) : Mem G × Array (Thread G) :=
@@ -1146,51 +1122,6 @@ theorem forIn_nat_arr' {m : Type → Type} [Monad m] [LawfulMonad m] {α β γ :
   rw [← Array.forIn_toList, ← Array.forIn_toList]
   exact forIn_nat φ hfg _ b
 
-/-! Sem's own matchers in `resolveSimd`, on a mapped status. -/
-
-theorem match1_map {β : Type} (h : F → G) (s : Status F) (a : Option Nat → Prim → List (Val G) → β)
-    (b : Status G → β) :
-    resolveSimd.match_1 (fun _ => β) (s.map h) a b =
-      resolveSimd.match_1 (fun _ => β) s (fun d p args => a d p (args.map (Val.map h))) (fun x => b (x.map h)) := by
-  cases s <;> rfl
-
-theorem match7_map {β : Type} (h : F → G) (s : Status F) (a : Option Nat → Prim → Val G → List (Val G) → β)
-    (b : Status G → β) :
-    resolveSimd.match_7 (fun _ => β) (s.map h) a b =
-      resolveSimd.match_7 (fun _ => β) s (fun d p x tl => a d p (x.map h) (tl.map (Val.map h)))
-        (fun x => b (x.map h)) := by
-  cases s with
-  | coll d p args => cases args <;> rfl
-  | _ => rfl
-
-theorem match11_map {β : Type} (h : F → G) (s : Status F) (a : Option Nat → Prim → Val G → Nat → β)
-    (b : Status G → β) :
-    resolveSimd.match_11 (fun _ => β) (s.map h) a b =
-      resolveSimd.match_11 (fun _ => β) s (fun d p x k => a d p (x.map h) k) (fun x => b (x.map h)) := by
-  cases s with
-  | coll d p args =>
-    rcases args with _ | ⟨x, _ | ⟨y, rest⟩⟩
-    · rfl
-    · rfl
-    · cases y with
-      | int w k =>
-        -- The pattern tests `w = 16`, which reduces only on a numeral or on `w + 17`.
-        rcases w with _|_|_|_|_|_|_|_|_|_|_|_|_|_|_|_|_|w <;>
-          first | rfl | (rcases rest with _ | ⟨u, rest⟩ <;> rfl)
-      | _ => first | rfl | (cases rest <;> rfl)
-  | _ => rfl
-
-theorem match9_nat {β γ : Type} (h : F → G) {R : Except String (List (Option F))}
-    {R' : Except String (List (Option G))} {aG : List (Option G) → β} {bG : String → β}
-    {aF : List (Option F) → γ} {bF : String → γ} {ψ : γ → β}
-    (hR : R' = List.map (Option.map h) <$> R) (ha : ∀ v, aG (v.map (Option.map h)) = ψ (aF v))
-    (hb : ∀ e, bG e = ψ (bF e)) :
-    resolveSimd.match_9 (fun _ => β) R' aG bG = ψ (resolveSimd.match_9 (fun _ => γ) R aF bF) := by
-  subst hR
-  cases R with
-  | error e => exact hb e
-  | ok v => exact ha v
-
 theorem join_isNone_map (h : F → G) (v : List (Option F)) (k : Nat) :
     ((v.map (Option.map h))[k]?.join).isNone = (v[k]?.join).isNone := by
   rw [List.getElem?_map]
@@ -1226,43 +1157,100 @@ include hH
 macro "updLoop" : tactic => `(tactic|
   (refine nat_bind (Array.map (Thread.map _)) (forIn_nat' _ _ _ rfl ?_) fun s' => by tclose
    intro t s''
-   simp only [getElem!_map_thread, Thread.map_status, match1_map]
-   refine match1_nat (ψ := Functor.map _) (fun d p args => ?_) (fun _ => by tclose)
-   exact upd_leaf _ _ _ _ _ _ rfl))
+   simp only [getElem!_map_thread, Thread.map_status]
+   cases (s''[t]!).status with
+   | coll d p args => exact upd_leaf _ _ _ _ _ _ rfl
+   | _ => tclose))
 
+/- The proof names no matcher of `resolveSimd`. A `match` whose scrutinee is closed is split with
+   `split` or `cases`. A `match` under a binder (the lane filters and the broadcast lanes) cannot be
+   split in place, so its list is generalized on each side and the two lists are shown equal
+   pointwise with `cases` on the lane's status. -/
 set_option maxHeartbeats 4000000 in
 theorem resolveSimd_map (ths : Array (Thread F)) : resolveSimd N (ths.map (Thread.map h)) =
     Option.map (Array.map (Thread.map h)) <$> resolveSimd M ths := by
   unfold resolveSimd
   dsimp only
   simp (config := { maxSteps := 10000000 }) only [Array.size_map, getElem!_map_thread, Thread.map_status, Thread.map_loc, Thread.map_tid,
-    Status.isDone_map, match1_map, match7_map, match11_map]
+    Status.isDone_map]
   refine nat_bind (fun s : Array (Thread F) × Bool => (s.1.map (Thread.map h), s.2))
     (forIn_nat' _ _ (ths, false) rfl ?_) ?_
   · rintro g ⟨out, prog⟩
     dsimp only
+    -- The waiting lanes: the left side tests the mapped statuses.
+    generalize hw' : List.filter _ (List.filter _ _) = w'
+    generalize hw : List.filter _ (List.filter _ _) = w
+    obtain rfl : w' = w := by
+      subst hw' hw
+      congr 1; funext t
+      cases (ths[t]!).status <;> rfl
     refine ite_nat (ψ := Functor.map _) (fun _ => by tclose) fun _ => ?_
     refine ite_nat (ψ := Functor.map _) (fun _ => by tclose) fun _ => ?_
-    refine match1_nat (ψ := Functor.map _) (fun d p args => ?_) (fun _ => by tclose)
-    refine nat_bind_eq rfl fun _ => ?_
-    refine match9_nat h (ψ := Functor.map _) ?_ ?_ (fun _ => by tclose)
-    · refine mapM_nat (Option.map h) (fun k => ?_) _
-      refine ite_nat (ψ := Functor.map _) (fun _ => ?_) (fun _ => by tclose)
-      refine match7_nat (ψ := Functor.map _) (fun d' p' x tl => ?_) (fun _ => by tclose)
-      refine match4_nat (ψ := Functor.map _) (fun t => ?_) (fun t => ?_) (fun _ => by tclose)
-      · rw [needFloat_map h]; cases needFloat _ _ <;> rfl
-      · rw [needFloat_map h]; cases needFloat _ _ <;> rfl
-    · intro v
-      simp only [pure_bind]
-      refine match4_nat (ψ := Functor.map _) (fun t => ?_) (fun t => ?_) (fun _ => by tclose)
-      · simp only [liftG_eq, pure_bind, hH.simdSum]
-        updLoop
-      · refine match13_nat (ψ := Functor.map _) (fun k => ?_) (fun _ => by tclose)
-        refine ite_nat (ψ := Functor.map _) (fun _ => by tclose) fun _ => ?_
-        simp only [join_isNone_map]
-        refine ite_nat (ψ := Functor.map _) (fun _ => by tclose) fun _ => ?_
-        simp only [liftG_eq, pure_bind, hH.simdBroadcast]
-        updLoop
+    -- The first waiting lane's collective.
+    split
+    next d p args heq =>
+      obtain ⟨args0, hs, rfl⟩ := Status.map_eq_coll h heq
+      simp only [hs]
+      refine nat_bind_eq ?_ fun _ => ?_
+      · congr 1; funext t u
+        cases (ths[t]!).status <;> rfl
+      -- The lane arguments.
+      generalize hR' : List.mapM (m := Except String) _ (List.range 32) = R'
+      generalize hR : List.mapM (m := Except String) _ (List.range 32) = R
+      obtain rfl : R' = List.map (Option.map h) <$> R := by
+        subst hR' hR
+        refine mapM_nat (Option.map h) (fun k => ?_) _
+        refine ite_nat (ψ := Functor.map _) (fun _ => ?_) (fun _ => by tclose)
+        cases (ths[32 * g + k]!).status with
+        | coll d' p' args' =>
+          cases args' with
+          | nil => rfl
+          | cons x tl =>
+            simp only [Status.map_coll, List.map_cons]
+            split
+            · rw [needFloat_map h]; cases needFloat _ _ <;> rfl
+            · rw [needFloat_map h]; cases needFloat _ _ <;> rfl
+            · tclose
+        | _ => rfl
+      cases R with
+      | error e => rfl
+      | ok v =>
+        simp only [Except.map_ok', pure_bind]
+        split
+        · simp only [liftG_eq, pure_bind, hH.simdSum]
+          updLoop
+        · -- The broadcast lanes.
+          generalize hk' : List.map _ w' = ks'
+          generalize hk : List.map _ w' = ks
+          obtain rfl : ks' = ks := by
+            subst hk' hk
+            congr 1; funext t
+            cases (ths[t]!).status with
+            | coll d p args =>
+              rcases args with _ | ⟨x, _ | ⟨y, rest⟩⟩
+              · rfl
+              · rfl
+              · cases y with
+                | int w k =>
+                  -- The pattern tests `w = 16`, which reduces only on a numeral or on `w + 17`.
+                  rcases w with _|_|_|_|_|_|_|_|_|_|_|_|_|_|_|_|_|w <;>
+                    first | rfl | (rcases rest with _ | ⟨u, rest⟩ <;> rfl)
+                | _ => first | rfl | (cases rest <;> rfl)
+            | _ => rfl
+          split
+          · refine ite_nat (ψ := Functor.map _) (fun _ => by tclose) fun _ => ?_
+            simp only [join_isNone_map]
+            refine ite_nat (ψ := Functor.map _) (fun _ => by tclose) fun _ => ?_
+            simp only [liftG_eq, pure_bind, hH.simdBroadcast]
+            updLoop
+          · tclose
+        · tclose
+    next =>
+      split
+      next d p args hs =>
+        rename_i hne _
+        exact (hne _ _ _ (by rw [hs, Status.map_coll])).elim
+      · tclose
   · rintro ⟨out, prog⟩
     cases prog <;> rfl
 
@@ -1558,6 +1546,9 @@ def Val.decEqList : (xs ys : List (Val F)) → Decidable (xs = ys)
     | _, isFalse h2 => isFalse (by intro e; injection e with _ e2; exact h2 e2)
 end
 
+/-- Written by hand because the `DecidableEq` deriving handler does not support `Val`'s nesting
+    (`Val.vec` holds a `List (Val F)`). A `Decidable` instance carries its own proof, so it cannot
+    decide wrongly. -/
 instance : DecidableEq (Val F) := Val.decEq
 
 end DecEq
