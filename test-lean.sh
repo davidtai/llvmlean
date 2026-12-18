@@ -151,10 +151,12 @@ echo "lake build: $((SECONDS - start)) s"
 deps=$(printf '%s\n' 'import EquivTest' 'import RmsEval' \
     '#print axioms Llvmlean.Equiv.check_sound' \
     '#print axioms Llvmlean.Lawful.check_sound_lawful' \
+    '#print axioms Llvmlean.Lawful.all_models_implies_lawful' \
     '#print axioms EquivTest.addXY_reordered' \
     '#print axioms RmsEval.rmsLoopedEquiv' | lake env lean --stdin)
 echo "$deps"
-for name in Llvmlean.Equiv.check_sound Llvmlean.Lawful.check_sound_lawful EquivTest.addXY_reordered; do
+for name in Llvmlean.Equiv.check_sound Llvmlean.Lawful.check_sound_lawful \
+    Llvmlean.Lawful.all_models_implies_lawful EquivTest.addXY_reordered; do
     line=$(echo "$deps" | tr '\n' ' ' | grep -o "'$name' depends on axioms: \[[^]]*\]" || true)
     [[ -n $line ]] || { echo "no dependency list for $name" >&2; exit 1; }
     for d in $(echo "${line#*[}" | tr -d '],'); do
