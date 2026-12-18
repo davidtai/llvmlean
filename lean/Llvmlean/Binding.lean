@@ -122,11 +122,18 @@ def checkSchema (family : String) (j : Json) : Except String Unit := do
 
 /-! ## Types and literals -/
 
-/-- A float element type by its AIR or binding name. -/
+/-- The element type of a buffer argument, by its `air.arg_type_name` in the kernel's
+    `!air.kernel` metadata (`Func.argTypes`). -/
 def floatTy : String → Option FTy
-  | "bfloat" | "bfloat16_t" => some .bf16
+  | "bfloat" => some .bf16
   | "float" => some .f32
   | _ => none
+
+/-- The export's `const_buffer.dtype` names (Metal's type names) and their element types: the one
+    table of dtype names. Any other dtype is UNSUPPORTED. -/
+def dtypeTable : List (String × FTy) := [("bfloat16_t", .bf16), ("float", .f32)]
+
+def dtypeTy (dtype : String) : Option FTy := dtypeTable.lookup dtype
 
 /-- A scalar type by its AIR name: the type a load of it uses. -/
 def scalarTy : String → Option Ty
@@ -189,6 +196,7 @@ structure LaunchPlan where
 structure Variant where
   entry : String
   variant : String
+  qs : Kernel
   mlx : Kernel
   domain : Ex
   /-- Preconditions over shape fields only: they choose the variant in the generated launch. -/
@@ -204,7 +212,8 @@ structure Variant where
 structure Refused where
   entry : String
   variant : String
-  mlx : Option Kernel
+  qs : Kernel
+  mlx : Kernel
   domain : Option Ex
   reason : String
 
@@ -217,10 +226,6 @@ structure Plan where
   sourceSha : String
   /-- The export's homology family (`family`). -/
   homologyFamily : String
-  qs : Kernel
-  /-- Alignment of the launch's base addresses: the largest alignment any access or parameter
-      of the family's kernels requires. -/
-  align : Nat
   /-- The scope constant, measured by the probe kernel (`scopeLimit`); the domains name it
       `scope_limit`. -/
   scopeLimit : Nat
@@ -228,6 +233,9 @@ structure Plan where
   variants : List (Except Refused Variant)
   /-- Entries whose kernels were not extracted. -/
   skipped : List (String × String)
+  /-- Pairs whose QS or MLX kernel the extractor refused: (pair id, entry, the extractor's
+      message). They are UNSUPPORTED, with that message. -/
+  refusedPairs : List (String × String × String) := []
 
 /-- The switch arm of a homology entry key `<qs kernel>[op=<N>:<name>]`, if the key has one:
     `N` in strict decimal (`Input.strictNat?`) followed by `:`. A key that has `[op=` without
@@ -273,25 +281,22 @@ structure PairPlan where
   family : String
   qs : Kernel
   mlx : Kernel
+  /-- Alignment of the launch's base addresses: the largest alignment any access or parameter
+      of the pair's two kernels requires (`Func.maxAlign`). -/
+  align : Nat
   variants : List (Except Refused Variant)
 
-def mlxOf : Except Refused Variant → Option Kernel
-  | .ok v => some v.mlx
+def qsOf : Except Refused Variant → Kernel
+  | .ok v => v.qs
+  | .error r => r.qs
+
+def mlxOf : Except Refused Variant → Kernel
+  | .ok v => v.mlx
   | .error r => r.mlx
 
 def entryOf : Except Refused Variant → String
   | .ok v => v.entry
   | .error r => r.entry
-
-/-- The family's pairs, one per pair id (MLX kernel and switch arm), in binding order. -/
-def Plan.pairs (p : Plan) : List PairPlan :=
-  p.variants.foldl (fun acc v => match mlxOf v with
-    | none => acc
-    | some m =>
-      let id := pairId p.qs.func.name m.func.name (switchArm (entryOf v))
-      if acc.any (·.id == id) then
-        acc.map fun q => if q.id == id then { q with variants := q.variants ++ [v] } else q
-      else acc ++ [{ id, family := p.family, qs := p.qs, mlx := m, variants := [v] }]) []
 
 /-! ## The scope constant -/
 
@@ -367,6 +372,19 @@ def Func.maxAlign (f : Func) : Nat :=
     | .load _ _ al | .store _ _ _ al => max m al
     | _ => m) 1
   f.params.foldl (fun m p => max m (p.align.getD 1)) a
+
+/-- The family's pairs, one per pair id (QS kernel, MLX kernel and switch arm), in binding
+    order. -/
+def Plan.pairs (p : Plan) : List PairPlan :=
+  p.variants.foldl (fun acc v =>
+    let q := qsOf v
+    let m := mlxOf v
+    let id := pairId q.func.name m.func.name (switchArm (entryOf v))
+    if acc.any (·.id == id) then
+      acc.map fun pp => if pp.id == id then { pp with variants := pp.variants ++ [v] } else pp
+    else
+      let align := max (Func.maxAlign q.func) (Func.maxAlign m.func)
+      acc ++ [{ id, family := p.family, qs := q, mlx := m, align, variants := [v] }]) []
 
 /-- The binding role of a builtin and the `Bind` the AIR front end gives it. -/
 def roleBind : String → Option Bind
@@ -491,6 +509,9 @@ def qsFills (qs : Func) (bufs : List (String × Json)) (count : List String) :
         | some (key, b) =>
           named := named ++ [(key, slot)]
           fill ← constFill space (← field b "const_buffer")
+          if let .lit _ t _ _ := fill then
+            unless floatTy tyName == some t do
+              unsupported s!"buffer `{key}`: the const_buffer dtype is not the element type `{tyName}` of QS `{name}`"
         | none => unsupported s!"QS argument `{name}` has no binding"
     while fills.size ≤ slot do fills := fills.push none
     if (fills[slot]!).isSome then unsupported s!"two QS arguments at slot {slot}"
@@ -500,7 +521,7 @@ def qsFills (qs : Func) (bufs : List (String × Json)) (count : List String) :
 where
   constFill (space : Nat) (cb : Json) : Except String Fill := do
     let dt ← str cb "dtype"
-    let some t := floatTy dt | unsupported s!"const_buffer dtype `{dt}`"
+    let some t := dtypeTy dt | unsupported s!"const_buffer dtype `{dt}` is not in the dtype table"
     let len ← match (← field cb "len").getNat? with
       | .ok n => pure n
       | .error _ => unsupported "const_buffer len is not a natural number"
@@ -573,8 +594,9 @@ def intWidth (fs : List Func) (members : List (String × (Ty × SVal))) : Nat :=
   (ps ++ members.map (width ·.2.1)).foldl max 0
 
 /-- Resolves one variant of one entry. -/
-def resolveVariant (entry vname : String) (e v : Json) (qs : Func) (mlx : Kernel) (domain : Ex) :
+def resolveVariant (entry vname : String) (e v : Json) (qsK mlx : Kernel) (domain : Ex) :
     Except String Variant := do
+  let qs := qsK.func
   let grid ← field e "launch_grid"
   let tgidBound ← tree "tgid_bound" (← field grid "tgid_bound")
   let lsizeExpr ← tree "lsize_expr" (← field grid "lsize_expr")
@@ -610,14 +632,18 @@ def resolveVariant (entry vname : String) (e v : Json) (qs : Func) (mlx : Kernel
   for f in qsPlan.fills.toList ++ mlxPlan.fills.toList do
     if let .lit _ _ len _ := f then
       unless len < bound do unsupported s!"const_buffer len {len} {beyond}"
-  pure { entry, variant := vname, mlx, domain, select := checks.filter isShapeOnly, checks,
+  pure { entry, variant := vname, qs := qsK, mlx, domain, select := checks.filter isShapeOnly, checks,
          lsizeExpr, tgidBound, qsPlan, mlxPlan }
 
 /-- Resolves a family's binding file against the extracted kernels. An entry takes part when
-    both its QS kernel and its MLX kernel (`mlx_host_name`) were extracted; all such entries
-    must name one QS kernel. The scope constant is measured by the probe kernel (`scopeLimit`);
-    the literal the domains state must equal it, else every variant is refused naming both. -/
-def resolve (family : String) (binding : Json) (kernels : List Kernel) : Except String Plan := do
+    both its QS kernel and its MLX kernel (`mlx_host_name`) were extracted; entries may name
+    different QS kernels (each pair has one). An entry whose QS or MLX kernel the extractor
+    refused (`refused`: AIR function name and the extractor's message) gives an UNSUPPORTED pair
+    with that message, not a skipped entry. The scope constant is measured by the probe kernel
+    (`scopeLimit`); the literal the domains state must equal it, else every variant is refused
+    naming both. -/
+def resolve (family : String) (binding : Json) (kernels : List Kernel)
+    (refused : List (String × String) := []) : Except String Plan := do
   checkSchema family binding
   let byName (n : String) := kernels.find? (·.func.name == n)
   let all ← entries (← field binding "bindings")
@@ -629,7 +655,7 @@ def resolve (family : String) (binding : Json) (kernels : List Kernel) : Except 
     some s!"UNSUPPORTED: scope constant: the binding domains state {stated}, MLX's RMS_LOOPED_LIMIT (probe {scopeProbeKernel}) is {limit}"
   let mut variants : List (Except Refused Variant) := []
   let mut skipped : List (String × String) := []
-  let mut qsK : Option Kernel := none
+  let mut refusedPairs : List (String × String × String) := []
   for ((key, e), dom) in all.zip domains do
     if (key.splitOn "[op=").length > 1 && (switchArm key).isNone then
       throw s!"entry key `{key}`: `[op=` without a switch arm `[op=<N>:<name>]` (N in strict decimal)"
@@ -638,25 +664,23 @@ def resolve (family : String) (binding : Json) (kernels : List Kernel) : Except 
     let dom := dom.map (withScopeLimit stated)
     match byName qn, byName mn with
     | some q, some m =>
-      if let some q0 := qsK then
-        if q0.func.name != q.func.name then unsupported s!"entries name two QS kernels: {q0.func.name}, {q.func.name}"
-      qsK := some q
       for (vname, v) in ← entries (← field e "variants") do
         let r : Except String Variant := do
           if let some msg := mismatch then throw msg
           let d ← match dom with
             | .ok d => pure d
             | .error msg => unsupported s!"domain ({msg})"
-          resolveVariant key vname e v q.func m d
+          resolveVariant key vname e v q m d
         variants := variants ++ [r.mapError fun reason =>
-          { entry := key, variant := vname, mlx := some m, domain := dom.toOption, reason }]
-    | _, _ => skipped := skipped ++ [(key, s!"kernels {qn} and {mn} are not both extracted")]
-  let some qs := qsK | unsupported s!"no entry of family {family} has both kernels extracted"
-  let mlxFuncs := variants.filterMap fun v => (mlxOf v).map (·.func)
-  let align := (qs.func :: mlxFuncs).foldl (fun a f => max a (Func.maxAlign f)) 1
+          { entry := key, variant := vname, qs := q, mlx := m, domain := dom.toOption, reason }]
+    | _, _ =>
+      match refused.lookup qn, refused.lookup mn with
+      | some msg, _ | none, some msg =>
+        refusedPairs := refusedPairs ++ [(pairId qn mn (switchArm key), key, s!"UNSUPPORTED: extraction refused: {msg}")]
+      | none, none => skipped := skipped ++ [(key, s!"kernels {qn} and {mn} are not both extracted")]
+  if variants.isEmpty then unsupported s!"no entry of family {family} has both kernels extracted"
   pure { family, source := ← str binding "source", sourceSha := ← str binding "source_sha256",
-         homologyFamily := ← str binding "family", qs, align,
-         scopeLimit := limit, variants, skipped }
+         homologyFamily := ← str binding "family", scopeLimit := limit, variants, skipped, refusedPairs }
 
 /-! ## The device profile -/
 
@@ -740,14 +764,17 @@ def bindingFiles (dir : System.FilePath) : IO (List (String × System.FilePath))
     fs := fs.push ((n.dropEnd exportSuffix.length).toString, dir / n)
   pure (fs.qsort (fun a b => a.1 < b.1)).toList
 
-/-- Reads and resolves every binding of a folder against the kernels. -/
-def loadPlans (dir : System.FilePath) (kernels : List Kernel) : IO (List Plan) := do
+/-- Reads and resolves every binding of a folder against the kernels, and the kernels the
+    extractor refused (`resolve`). -/
+def loadPlans (dir : System.FilePath) (kernels : List Kernel) (refused : List (String × String) := []) :
+    IO (List Plan) := do
   let plans ← (← bindingFiles dir).mapM fun (family, path) => do
     let json ← IO.ofExcept (Input.parseJson path.toString (← Input.readRegularText path))
-    match resolve family json kernels with
+    match resolve family json kernels refused with
     | .ok p => pure p
     | .error e => throw (IO.userError s!"{family}: {e}")
-  match checkPairIds ((plans.flatMap (·.pairs)).map (·.id)) with
+  let refusedIds := (plans.flatMap (·.refusedPairs)).map (·.1) |>.eraseDups
+  match checkPairIds ((plans.flatMap (·.pairs)).map (·.id) ++ refusedIds) with
   | .ok () => pure plans
   | .error e => throw (IO.userError e)
 

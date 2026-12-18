@@ -324,6 +324,8 @@ def run (p : PairPlan) (k : Consts) (pair : Runner) (s : Shape) : Outcome :=
     if let some (vd, d) := pre then { base with verdict := vd, detail := d }
     else if mf.name != v.mlx.func.name then
       { base with detail := s!"UNSUPPORTED: generated mlxFunc gives {mf.name}, the binding {v.mlx.func.name}" }
+    else if pair.qsFunc.name != v.qs.func.name then
+      { base with detail := s!"UNSUPPORTED: generated qsFunc gives {pair.qsFunc.name}, the binding {v.qs.func.name}" }
     else if pair.check pair.qsFunc mf ql ml then { base with verdict := .proved, detail := "check holds" }
     else
       match runFree mf ml, runFree pair.qsFunc ql with

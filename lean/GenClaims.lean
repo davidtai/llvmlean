@@ -70,7 +70,7 @@ def spreadInput (plan : Binding.Plan) (p : Binding.PairPlan) (lsizeMax mCap : Na
       | _ => none).getD 1
   let largest := (consts ++ domLits ++ [plan.scopeLimit]).foldl max 0
   { consts, domainLits := Cases.dedup (plan.scopeLimit :: domLits), lsizeMax,
-    hCap := plan.scopeLimit + 1, hPowMax := 4 * largest, mCap, align := plan.align, elemAlign }
+    hCap := plan.scopeLimit + 1, hPowMax := 4 * largest, mCap, align := p.align, elemAlign }
 
 /-- The host's `lsize` at a shape: the `lsize_expr` of the pair's variant that applies. -/
 def hostLsize (p : Binding.PairPlan) (k : Cases.Consts) (s : Shape) : Option Nat :=
@@ -160,7 +160,7 @@ def main (args : List String) : IO UInt32 := do
   let scopeSource ← probeSource root
   let dev ← Binding.readDevice (System.FilePath.mk pairsDir / Binding.deviceFile)
   IO.println s!"device {dev.deviceId} ({dev.chip}, {dev.gpuFamily}, {dev.driverVersion}): max_threads_per_group {dev.maxThreads} (metal)"
-  let plans ← Binding.loadPlans pairsDir Gen.kernels
+  let plans ← Binding.loadPlans pairsDir Gen.kernels Gen.refusedKernels
   let mut cases : Array Case := #[]
   let mut pairsJson : List Json := []
   let mut refused : List Json := []
@@ -184,6 +184,7 @@ def main (args : List String) : IO UInt32 := do
       let outside := shapes.length - inside.length
       IO.println s!"{p.id}: {shapes.length} spread cases, {inside.length} in claimed scope, {outside} outside; lsize bound {lsizeMax} ({boundSource})"
       let mut counts : Array Nat := #[0, 0, 0, 0]
+      let mut pairMs := 0
       for s in inside do
         let c0 ← IO.monoMsNow
         let out ← evalCase p k runner s
@@ -192,9 +193,10 @@ def main (args : List String) : IO UInt32 := do
         IO.println s!"  {s.fields}: {v} ({c1 - c0} ms) {out.entry}"
         let i := match out.verdict with | .proved => 0 | .different => 1 | .excluded => 2 | .unsupported => 3
         counts := counts.modify i (· + 1)
+        pairMs := pairMs + (c1 - c0)
         cases := cases.push { pair := p.id, family := p.family, shape := s, out, ms := c1 - c0 }
       pairsJson := pairsJson ++ [Json.mkObj [
-        ("pair", p.id), ("family", p.family),
+        ("pair", p.id), ("family", p.family), ("eval_ms", (pairMs : Json)),
         ("counts", Json.mkObj [("PROVED", (counts[0]! : Json)), ("DIFFERENT", (counts[1]! : Json)),
           ("EXCLUDED", (counts[2]! : Json)), ("OUTSIDE_CLAIMED_SCOPE", (outside : Json)),
           ("UNSUPPORTED", (counts[3]! : Json))]),
@@ -208,7 +210,16 @@ def main (args : List String) : IO UInt32 := do
         ("candidates", Json.mkObj (Shape.fieldNames.map fun f => (f, natsJson (Cases.candidates si f)))),
         ("base_points", Json.arr (bases.map shapeJson).toArray),
         ("outside_claimed_scope", Json.arr ((shapes.filter (!Cases.inScope p k ·)).map shapeJson).toArray)]]
-      IO.println s!"{p.id}: PROVED {counts[0]!}, DIFFERENT {counts[1]!}, EXCLUDED {counts[2]!}, outside claimed scope {outside}, UNSUPPORTED {counts[3]!}"
+      IO.println s!"{p.id}: PROVED {counts[0]!}, DIFFERENT {counts[1]!}, EXCLUDED {counts[2]!}, outside claimed scope {outside}, UNSUPPORTED {counts[3]!} ({pairMs} ms)"
+    -- Pairs whose kernel the extractor refused: UNSUPPORTED, with the extractor's message.
+    let refusedIds : List String := (plan.refusedPairs.map (·.1)).eraseDups
+    for id in refusedIds do
+      let rows := plan.refusedPairs.filter (·.1 == id)
+      let why := (rows.head?.map (·.2.2)).getD ""
+      pairsJson := pairsJson ++ [Json.mkObj [("pair", (id : Json)), ("family", plan.family),
+        ("verdict", "UNSUPPORTED"), ("reason", why),
+        ("entries", Json.arr (rows.map fun r => (r.2.1 : Json)).toArray)]]
+      IO.println s!"{id}: UNSUPPORTED, {why}"
   let t1 ← IO.monoMsNow
   -- Theorems and the manifest, from one list of records.
   let mut proved : Array Proved := #[]

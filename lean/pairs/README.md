@@ -36,10 +36,19 @@ decimal (no `_`, no leading zero).
   count of the case's float buffers (`M * H`) makes the case UNSUPPORTED.
 - The generator uses the entries whose QS kernel (`qs_kernel`) and MLX kernel (`mlx_host_name`)
   are both extracted. Each (QS kernel, MLX kernel) is one pair, with id `<qs kernel>__<mlx AIR
-  function name>`. Today these are `qs_rms_norm_mlx_bf16__rms_loopedbfloat16` (entry `looped`)
-  and `qs_rms_norm_mlx_bf16__rmsbfloat16` (entries `single_row_aligned` and `single_row_tail`),
-  weighted and unweighted. The `f32` entries and `qs_rms_norm_bf16` are skipped and listed as
-  skipped in the report.
+  function name>`, and has its own launch alignment (the largest any access or parameter of its
+  two kernels requires). `test-lean.sh` extracts every RMSNorm kernel the export names. Today
+  the pairs are `qs_rms_norm_mlx_bf16__rms_loopedbfloat16` (entry `looped`),
+  `qs_rms_norm_mlx_bf16__rmsbfloat16` (entries `single_row_aligned` and `single_row_tail`),
+  `qs_rms_norm_mlx_f32__rms_loopedfloat32` and `qs_rms_norm_mlx_f32__rmsfloat32`, weighted and
+  unweighted. An entry whose kernel the extractor refuses is an UNSUPPORTED pair in the report,
+  with the extractor's message (`Gen.refusedKernels`): today the QS-order kernels
+  `qs_rms_norm_bf16` (its `shufflevector` is not in the meaning table) and `qs_rms_norm_f32`
+  (`@air.fma.f32` is not a listed primitive).
+- Element types come from the inputs: a buffer's from its `air.arg_type_name` in the kernel's
+  metadata (`Binding.floatTy`), a `const_buffer`'s from the export's `dtype` through the one
+  dtype table (`Binding.dtypeTable`: `bfloat16_t`, `float`). An unknown dtype, or a dtype that is
+  not the element type of the QS argument it stands for, makes the variant UNSUPPORTED.
 - A pair's claimed scope is the union of its entries' domains. A shape is outside it only when
   every domain evaluates to false; a domain that does not evaluate (an unknown name, a division
   by zero) makes the shape a case, UNSUPPORTED and naming the domain. The scope constant (4096

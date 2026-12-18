@@ -11,38 +11,69 @@ zig build-exe "$dir/extract.zig" -O Debug -femit-bin="$work/llvmlean-extract"
 gen=$dir/lean/Gen
 rm -rf "$gen" "$dir/lean/theorems.json" "$dir/lean/l5-report.json"
 mkdir -p "$gen"
+# Extracts one kernel into Gen/<module>.lean. On a refusal it returns 1 and leaves the
+# extractor's message in $work/emit.err.
 emit() {
     local ir=$1 fn=$2 def=$3 module=$4
-    "$work/llvmlean-extract" --lean "$dir/admission/air/$ir" "$fn" "$def" > "$work/$module.lean"
+    "$work/llvmlean-extract" --lean "$dir/admission/air/$ir" "$fn" "$def" > "$work/$module.lean" 2> "$work/emit.err" || return 1
     printf 'import Llvmlean\n\n' | cat - "$work/$module.lean" > "$gen/$module.lean"
 }
+# A Lean string literal of the first line of the extractor's message, the repository path
+# removed.
+leanMsg() {
+    local m
+    m=$(head -n 1 "$work/emit.err" | sed "s|$dir/||g")
+    m=${m//\\/\\\\}
+    m=${m//\"/\\\"}
+    printf '"%s"' "$m"
+}
 # mlxflags is the working pair; qsflags (same bodies, other language version) is the check.
-# The working kernels are listed in Gen/Kernels.lean, the claim generator's kernel index.
+# The working kernels are listed in Gen/Kernels.lean, the claim generator's kernel index. A
+# kernel the extractor refuses (mlxflags) is listed in Gen.refusedKernels with the extractor's
+# message, and the generator reports its pairs UNSUPPORTED with it; the same kernel's qsflags
+# check may be refused too. Any other refusal fails the run.
 imports=""
 index=""
 sources=""
+refused=""
+refusedFns=" "
 for flags in mlxflags qsflags; do
     sfx=$([[ $flags == qsflags ]] && echo Q || true)
+    # Every RMSNorm kernel the binding export names: the MLX-order QS kernels, the QS-order QS
+    # kernels, and MLX's single-row and looped kernels, in bf16 and f32.
     for k in "qs_ops qs_rms_norm_mlx_bf16 qsRmsNormBf16 QsRms" \
              "mlx_rms_norm rmsbfloat16 mlxRmsSingleRowBf16 MlxRmsSingleRow" \
-             "mlx_rms_norm rms_loopedbfloat16 mlxRmsLoopedBf16 MlxRmsLooped"; do
+             "mlx_rms_norm rms_loopedbfloat16 mlxRmsLoopedBf16 MlxRmsLooped" \
+             "qs_ops qs_rms_norm_mlx_f32 qsRmsNormF32 QsRmsF32" \
+             "mlx_rms_norm rmsfloat32 mlxRmsSingleRowF32 MlxRmsSingleRowF32" \
+             "mlx_rms_norm rms_loopedfloat32 mlxRmsLoopedF32 MlxRmsLoopedF32" \
+             "qs_ops qs_rms_norm_bf16 qsRmsNormQsOrderBf16 QsRmsQsOrderBf16" \
+             "qs_ops qs_rms_norm_f32 qsRmsNormQsOrderF32 QsRmsQsOrderF32"; do
         read -r ir fn def module <<< "$k"
-        emit "$ir.$flags.ll" "$fn" "$def$sfx" "$module$sfx"
-        if [[ $flags == mlxflags ]]; then
-            imports+="import Gen.$module"$'\n'
-            index+="${index:+, }⟨\"${def}\", ${def}⟩"
-            sources+="${sources:+, }(\"${def}\", \"admission/air/$ir.$flags.ll\")"
+        if emit "$ir.$flags.ll" "$fn" "$def$sfx" "$module$sfx"; then
+            if [[ $flags == mlxflags ]]; then
+                imports+="import Gen.$module"$'\n'
+                index+="${index:+, }⟨\"${def}\", ${def}⟩"
+                sources+="${sources:+, }(\"${def}\", \"admission/air/$ir.$flags.ll\")"
+            fi
+        elif [[ $flags == mlxflags ]]; then
+            echo "extraction refused: $fn: $(head -n 1 "$work/emit.err" | sed "s|$dir/||g")"
+            refused+="${refused:+, }(\"$fn\", $(leanMsg))"
+            refusedFns+="$fn "
+        elif [[ $refusedFns != *" $fn "* ]]; then
+            cat "$work/emit.err" >&2
+            exit 1
         fi
     done
 done
 # The scope-constant probe: MLX's RMS_LOOPED_LIMIT, admitted and run by the interpreter.
 probe=mlx_rms_looped_limit.mlxflags.ll
-emit "$probe" rms_looped_limit_probe mlxRmsLoopedLimitProbe MlxRmsLoopedLimit
+emit "$probe" rms_looped_limit_probe mlxRmsLoopedLimitProbe MlxRmsLoopedLimit || { cat "$work/emit.err" >&2; exit 1; }
 imports+="import Gen.MlxRmsLoopedLimit"$'\n'
 index+=", ⟨\"mlxRmsLoopedLimitProbe\", mlxRmsLoopedLimitProbe⟩"
 sources+=", (\"mlxRmsLoopedLimitProbe\", \"admission/air/$probe\")"
-printf 'import Llvmlean\n%s\n/-- The kernels test-lean.sh extracted (mlxflags), by Lean name. -/\ndef Gen.kernels : List Llvmlean.Binding.Kernel := [%s]\n\n/-- The admitted module each kernel was extracted from, by Lean name. -/\ndef Gen.kernelSources : List (String × String) := [%s]\n' \
-    "$imports" "$index" "$sources" > "$gen/Kernels.lean"
+printf 'import Llvmlean\n%s\n/-- The kernels test-lean.sh extracted (mlxflags), by Lean name. -/\ndef Gen.kernels : List Llvmlean.Binding.Kernel := [%s]\n\n/-- The admitted module each kernel was extracted from, by Lean name. -/\ndef Gen.kernelSources : List (String × String) := [%s]\n\n/-- The kernels the extractor refused (mlxflags), by AIR function name, with its message. -/\ndef Gen.refusedKernels : List (String × String) := [%s]\n' \
+    "$imports" "$index" "$sources" "$refused" > "$gen/Kernels.lean"
 
 cd "$dir/lean"
 # The vendored generator inputs are the bytes their README names.
@@ -163,4 +194,4 @@ for name in Llvmlean.Equiv.check_sound EquivTest.addXY_reordered; do
         esac
     done
 done
-echo "llvmlean Lean tests passed"
+echo "llvmlean Lean tests passed in $SECONDS s"
