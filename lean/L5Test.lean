@@ -47,7 +47,7 @@ def reads (json : String) : Bool := (tj json).toOption.isSome
 
 def H : Expr.Ex := .var "p.H"
 def lsizeTree : Expr.Ex :=
-  .call "min" [.call "max" [.binop "*" (.num 32) (.call "ceil" [.binop "/" H (.num 128)]), .num 32], .num 1024]
+  .call .min [.call .max [.binop .mul (.num 32) (.call .ceil [.binop .div H (.num 128)]), .num 32], .num 1024]
 
 def evalAt (e : Expr.Ex) (h : Nat) : Option Nat :=
   (Expr.evalNat (Cases.env k0 { s0 with H := h }) Cases.noDisjoint e).toOption
@@ -57,32 +57,32 @@ def evalAt (e : Expr.Ex) (h : Nat) : Option Nat :=
 #guard evalAt lsizeTree 129 == some 64
 #guard evalAt lsizeTree 128 == some 32
 #guard evalAt lsizeTree 4352 == some 1024
-#guard evalAt (.binop "/" H (.num 128)) 256 == some 2
-#guard evalAt (.binop "/" H (.num 128)) 200 == none
-#guard evalAt (.binop "+" (.var "scope_limit") (.num 1)) 0 == some 4097
+#guard evalAt (.binop .div H (.num 128)) 256 == some 2
+#guard evalAt (.binop .div H (.num 128)) 200 == none
+#guard evalAt (.binop .add (.var "scope_limit") (.num 1)) 0 == some 4097
 #guard evalAt (.neg (.num 3)) 0 == none
-#guard evalAt (.binop "+" (.neg (.num 3)) (.num 4)) 0 == some 1
+#guard evalAt (.binop .add (.neg (.num 3)) (.num 4)) 0 == some 1
 -- `%` by a positive divisor is floor mod (Python's), also for a negative dividend; a negative
 -- divisor is refused, naming the expression, and so is a zero one.
-#guard evalAt (.binop "%" H (.num 4)) 6 == some 2
-#guard evalAt (.binop "%" (.neg (.num 3)) (.num 4)) 0 == some 1
-#guard evalAt (.binop "%" H (.neg (.num 4))) 6 == none
-#guard evalAt (.binop "%" H (.num 0)) 6 == none
-#guard match Expr.eval (Cases.env k0 { s0 with H := 6 }) Cases.noDisjoint (.binop "%" H (.neg (.num 4))) with
+#guard evalAt (.binop .mod H (.num 4)) 6 == some 2
+#guard evalAt (.binop .mod (.neg (.num 3)) (.num 4)) 0 == some 1
+#guard evalAt (.binop .mod H (.neg (.num 4))) 6 == none
+#guard evalAt (.binop .mod H (.num 0)) 6 == none
+#guard match Expr.eval (Cases.env k0 { s0 with H := 6 }) Cases.noDisjoint (.binop .mod H (.neg (.num 4))) with
   | .error m => m == "% by a negative divisor in (p.H % -4)"
   | .ok _ => false
 #guard (Expr.toLean (Generate.fieldLean 4096)
-    (.and [.cmp "<=" H (.var "scope_limit"), .cmp "==" (.binop "%" H (.num 4)) (.num 0)])).toOption
+    (.and [.cmp .le H (.var "scope_limit"), .cmp .eq (.binop .mod H (.num 4)) (.num 0)])).toOption
   == some "((decide (s.H <= 4096)) && ((s.H % 4) == 0))"
-#guard (Expr.toLean (Generate.fieldLean 4096) (.cmp ">" (.binop "-" H (.num 1)) (.num 0))).toOption.isNone
+#guard (Expr.toLean (Generate.fieldLean 4096) (.cmp .gt (.binop .sub H (.num 1)) (.num 0))).toOption.isNone
 
 -- Each node kind reads to its tree.
 #guard (tj "{\"num\": 4096}").toOption == some (.num 4096)
 #guard (tj "{\"ident\": [\"p\", \"H\"]}").toOption == some H
 #guard (tj "{\"neg\": {\"num\": 1}}").toOption == some (.neg (.num 1))
-#guard (tj "{\"binop\": \"%\", \"l\": {\"ident\": [\"p\", \"H\"]}, \"r\": {\"num\": 4}}").toOption == some (.binop "%" H (.num 4))
-#guard (tj "{\"call\": \"ceil\", \"args\": [{\"num\": 1}]}").toOption == some (.call "ceil" [.num 1])
-#guard (tj "{\"cmp\": \">=\", \"l\": {\"num\": 1}, \"r\": {\"num\": 2}}").toOption == some (.cmp ">=" (.num 1) (.num 2))
+#guard (tj "{\"binop\": \"%\", \"l\": {\"ident\": [\"p\", \"H\"]}, \"r\": {\"num\": 4}}").toOption == some (.binop .mod H (.num 4))
+#guard (tj "{\"call\": \"ceil\", \"args\": [{\"num\": 1}]}").toOption == some (.call .ceil [.num 1])
+#guard (tj "{\"cmp\": \">=\", \"l\": {\"num\": 1}, \"r\": {\"num\": 2}}").toOption == some (.cmp .ge (.num 1) (.num 2))
 #guard (tj "{\"and\": [{\"num\": 1}]}").toOption == some (.and [.num 1])
 #guard (tj "{\"disjoint\": [\"x\", \"out\"]}").toOption == some (.disjoint ["x", "out"])
 
@@ -140,16 +140,16 @@ def probeStoring (n : Nat) : Func :=
 #guard (Binding.scopeLimit { mlxRmsLoopedLimitProbe with blocks := mlxRmsLoopedLimitProbe.blocks.map fun b => { b with insts := #[] } }).toOption == none
 #guard (Binding.scopeLimit { mlxRmsLoopedLimitProbe with argTypes := #["float"] }).toOption == none
 
-def aligned (n : Nat) : Expr.Ex := .and [.cmp "<=" H (.num n), .cmp "==" (.binop "%" H (.num 4)) (.num 0)]
-def tail (n : Nat) : Expr.Ex := .and [.cmp "<=" H (.num n), .cmp "!=" (.binop "%" H (.num 4)) (.num 0)]
+def aligned (n : Nat) : Expr.Ex := .and [.cmp .le H (.num n), .cmp .eq (.binop .mod H (.num 4)) (.num 0)]
+def tail (n : Nat) : Expr.Ex := .and [.cmp .le H (.num n), .cmp .ne (.binop .mod H (.num 4)) (.num 0)]
 
-#guard (Binding.domainLimit [.cmp ">" H (.num 4096), aligned 4096, tail 4096]).toOption == some 4096
-#guard (Binding.domainLimit [.cmp ">" H (.num 5000), aligned 4096]).toOption == none
-#guard (Binding.domainLimit [.cmp "==" (.binop "%" H (.num 4)) (.num 0)]).toOption == none
-#guard (Binding.domainLimit [.cmp ">=" (.num 4096) H]).toOption == some 4096
+#guard (Binding.domainLimit [.cmp .gt H (.num 4096), aligned 4096, tail 4096]).toOption == some 4096
+#guard (Binding.domainLimit [.cmp .gt H (.num 5000), aligned 4096]).toOption == none
+#guard (Binding.domainLimit [.cmp .eq (.binop .mod H (.num 4)) (.num 0)]).toOption == none
+#guard (Binding.domainLimit [.cmp .ge (.num 4096) H]).toOption == some 4096
 -- The domain names the constant; other literals stay.
 #guard (Binding.withScopeLimit 4096 (aligned 4096)).text == "((p.H <= scope_limit) && ((p.H % 4) == 0))"
-#guard (Binding.withScopeLimit 4096 (.cmp "<=" H (.num 4095))).text == "(p.H <= 4095)"
+#guard (Binding.withScopeLimit 4096 (.cmp .le H (.num 4095))).text == "(p.H <= 4095)"
 
 /-! ## Pair ids and `Pair.family`: every pair once, named by its kernels -/
 
@@ -219,7 +219,7 @@ def profile (maxField prov : String) : String :=
 def deviceOf (text : String) : Option Binding.Device :=
   (Lean.Json.parse text).toOption.bind (Binding.device · |>.toOption)
 
-#guard (deviceOf (profile ", \"max_threads_per_group\": 512" "metal")).map (·.maxThreads) == some 512
+#guard (deviceOf (profile ", \"max_threads_per_group\": 512" "metal")).map (·.maxThreadsPerGroup) == some 512
 #guard (deviceOf (profile ", \"max_threads_per_group\": 512" "catalog")).isNone
 #guard (deviceOf (profile ", \"max_threads_per_group\": 512" "host")).isNone
 #guard (deviceOf (profile "" "metal")).isNone
@@ -227,7 +227,7 @@ def deviceOf (text : String) : Option Binding.Device :=
 #guard (deviceOf (profile ", \"max_threads_per_group\": 0" "metal")).isNone
 #guard (deviceOf ((profile ", \"max_threads_per_group\": 512" "metal").replace "\"chip\": \"c\", " "")).isNone
 -- At most 2^16.
-#guard (deviceOf (profile ", \"max_threads_per_group\": 65536" "metal")).map (·.maxThreads) == some 65536
+#guard (deviceOf (profile ", \"max_threads_per_group\": 65536" "metal")).map (·.maxThreadsPerGroup) == some 65536
 #guard (deviceOf (profile ", \"max_threads_per_group\": 65537" "metal")).isNone
 #guard (match (Lean.Json.parse (profile ", \"max_threads_per_group\": 1000000" "metal")).toOption.map Binding.device with
   | some (.error e) => (e.splitOn "1000000").length > 1
@@ -282,7 +282,7 @@ def accepts (dir : System.FilePath) : IO Bool := (do discard <| Binding.vendored
   let absent := !(← reads)
   unless absent do throw (IO.userError "an absent device profile was read")
   IO.FS.writeFile path (profile ", \"max_threads_per_group\": 256" "metal")
-  unless (← Binding.readDevice path).maxThreads == 256 do throw (IO.userError "device profile fixture")
+  unless (← Binding.readDevice path).maxThreadsPerGroup == 256 do throw (IO.userError "device profile fixture")
   IO.FS.writeFile path (profile ", \"max_threads_per_group\": 256" "catalog")
   let refused := !(← reads)
   unless refused do throw (IO.userError "a catalog max_threads_per_group was read")

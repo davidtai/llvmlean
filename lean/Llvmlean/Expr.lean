@@ -1,15 +1,13 @@
 /-
-  The expression trees of a launch binding export (`quicksilver/homology-binding-parsed/v1`):
-  `domain`, `preconditions`, `lsize_expr`, `tgid_bound`, `row_slice` and the scalar values.
-  Quicksilver's binding generator owns the grammar and exports the parse trees; llvmlean reads
-  the trees with `Lean.Json` into a closed type and evaluates them. There is no parser of binding
-  text here.
+  The expression trees of a launch binding export: `domain`, `preconditions`, `lsize_expr`,
+  `tgid_bound`, `row_slice` and the scalar values. Quicksilver's binding generator owns the
+  grammar and exports the parse trees; llvmlean reads the trees into this closed type and
+  evaluates them. There is no parser of binding text here.
 
-  The node set is closed: `{"num": n}`, `{"ident": [path…]}`, `{"neg": x}`,
-  `{"binop": + - * / %, "l", "r"}`, `{"call": min | max | ceil, "args"}`,
-  `{"cmp": == != < <= > >=, "l", "r"}`, `{"and": [..]}`, `{"disjoint": [names]}`. Any other node,
-  key or operator is refused, and the run fails. Values are exact rationals, so `ceil(p.H / 128)`
-  means what it says.
+  The node set is closed: `num`, `var` (an ident path joined with `.`), `neg`, `binop`
+  (`BinOp`: + - * / %), `call` (`Fn`: min, max, ceil), `cmp` (`CmpOp`: == != < <= > >=), `and`,
+  `disjoint`. The operators are closed types too, so an unknown node or operator is not a value
+  of `Ex`. Values are exact rationals, so `ceil(p.H / 128)` means what it says.
 -/
 import Lean.Data.Json
 import Std.Data.TreeMap.Raw
@@ -18,23 +16,63 @@ namespace Llvmlean.Expr
 
 open Lean (Json)
 
+/-- The arithmetic operators of a `binop` node. -/
+inductive BinOp where
+  | add
+  | sub
+  | mul
+  | div
+  | mod
+  deriving DecidableEq, Repr, Inhabited
+
+/-- The comparisons of a `cmp` node. -/
+inductive CmpOp where
+  | eq
+  | ne
+  | lt
+  | le
+  | gt
+  | ge
+  deriving DecidableEq, Repr, Inhabited
+
+/-- The functions of a `call` node. -/
+inductive Fn where
+  | min
+  | max
+  | ceil
+  deriving DecidableEq, Repr, Inhabited
+
+def BinOp.text : BinOp → String
+  | .add => "+" | .sub => "-" | .mul => "*" | .div => "/" | .mod => "%"
+
+def CmpOp.text : CmpOp → String
+  | .eq => "==" | .ne => "!=" | .lt => "<" | .le => "<=" | .gt => ">" | .ge => ">="
+
+def Fn.text : Fn → String
+  | .min => "min" | .max => "max" | .ceil => "ceil"
+
+/-- The order comparisons (`<`, `<=`, `>`, `>=`). -/
+def CmpOp.isOrder : CmpOp → Bool
+  | .lt | .le | .gt | .ge => true
+  | .eq | .ne => false
+
 inductive Ex where
   | num (n : Nat)
   /-- An `ident` path, joined with `.` (`p.H`, `tgid`). -/
   | var (name : String)
   | neg (a : Ex)
-  | binop (op : String) (a b : Ex)
-  | call (f : String) (args : List Ex)
-  | cmp (op : String) (a b : Ex)
+  | binop (op : BinOp) (a b : Ex)
+  | call (f : Fn) (args : List Ex)
+  | cmp (op : CmpOp) (a b : Ex)
   | and (xs : List Ex)
   | disjoint (names : List String)
   deriving Repr, BEq, Inhabited
 
-def binops : List String := ["+", "-", "*", "/", "%"]
-def cmps : List String := ["==", "!=", "<", "<=", ">", ">="]
-def calls : List String := ["min", "max", "ceil"]
-
 /-! ## Reading trees -/
+
+def binops : List BinOp := [.add, .sub, .mul, .div, .mod]
+def cmps : List CmpOp := [.eq, .ne, .lt, .le, .gt, .ge]
+def calls : List Fn := [.min, .max, .ceil]
 
 /-- The keys of a JSON object, or a failure. -/
 def keysOf (j : Json) : Except String (List String) :=
@@ -73,16 +111,16 @@ partial def ofJson (j : Json) : Except String Ex := do
   | ["neg"] => pure (.neg (← ofJson (← get "neg")))
   | ["binop", "l", "r"] =>
     let op ← strOf "binop" (← get "binop")
-    unless binops.contains op do throw s!"binding tree: binop `{op}`"
-    pure (.binop op (← ofJson (← get "l")) (← ofJson (← get "r")))
+    let some o := binops.find? (·.text == op) | throw s!"binding tree: binop `{op}`"
+    pure (.binop o (← ofJson (← get "l")) (← ofJson (← get "r")))
   | ["args", "call"] =>
     let f ← strOf "call" (← get "call")
-    unless calls.contains f do throw s!"binding tree: call `{f}`"
-    pure (.call f (← (← arrOf "args" (← get "args")).mapM ofJson))
+    let some g := calls.find? (·.text == f) | throw s!"binding tree: call `{f}`"
+    pure (.call g (← (← arrOf "args" (← get "args")).mapM ofJson))
   | ["cmp", "l", "r"] =>
     let op ← strOf "cmp" (← get "cmp")
-    unless cmps.contains op do throw s!"binding tree: cmp `{op}`"
-    pure (.cmp op (← ofJson (← get "l")) (← ofJson (← get "r")))
+    let some o := cmps.find? (·.text == op) | throw s!"binding tree: cmp `{op}`"
+    pure (.cmp o (← ofJson (← get "l")) (← ofJson (← get "r")))
   | ["and"] => pure (.and (← (← arrOf "and" (← get "and")).mapM ofJson))
   | ["disjoint"] => pure (.disjoint (← (← arrOf "disjoint" (← get "disjoint")).mapM (strOf "disjoint name")))
   | _ => throw s!"binding tree: unknown node with keys {ks}: {j.compress}"
@@ -92,8 +130,9 @@ partial def Ex.text : Ex → String
   | .num n => toString n
   | .var n => n
   | .neg a => "-" ++ a.text
-  | .binop op a b | .cmp op a b => "(" ++ a.text ++ " " ++ op ++ " " ++ b.text ++ ")"
-  | .call f args => f ++ "(" ++ ", ".intercalate (args.map Ex.text) ++ ")"
+  | .binop op a b => "(" ++ a.text ++ " " ++ op.text ++ " " ++ b.text ++ ")"
+  | .cmp op a b => "(" ++ a.text ++ " " ++ op.text ++ " " ++ b.text ++ ")"
+  | .call f args => f.text ++ "(" ++ ", ".intercalate (args.map Ex.text) ++ ")"
   | .and xs => "(" ++ " && ".intercalate (xs.map Ex.text) ++ ")"
   | .disjoint ns => "disjoint(" ++ ", ".intercalate ns ++ ")"
 
@@ -107,16 +146,16 @@ inductive V where
 
 def V.int (n : Int) : V := .q n 1
 
-private def cmpQ (op : String) (a : Int) (da : Nat) (b : Int) (db : Nat) : Bool :=
+private def cmpQ (op : CmpOp) (a : Int) (da : Nat) (b : Int) (db : Nat) : Bool :=
   let x := a * db
   let y := b * da
   match op with
-  | "<" => x < y
-  | "<=" => x ≤ y
-  | ">" => x > y
-  | ">=" => x ≥ y
-  | "==" => x == y
-  | _ => x != y
+  | .lt => x < y
+  | .le => x ≤ y
+  | .gt => x > y
+  | .ge => x ≥ y
+  | .eq => x == y
+  | .ne => x != y
 
 /-- `⌈a / d⌉` for `d > 0`. -/
 def ceilDiv (a : Int) (d : Nat) : Int := -((-a) / (d : Int))
@@ -142,37 +181,37 @@ partial def eval (env : Env) (dis : Disjoint) : Ex → Except String V
       | .b v => r := r && v
       | .q .. => throw "`and` of a number"
     pure (.b r)
-  | .call "ceil" [a] => do
+  | .call .ceil [a] => do
     match ← eval env dis a with
     | .q x d => pure (.int (ceilDiv x d))
     | .b _ => throw "ceil of a truth value"
   | .call f [a, b] => do
     match f, ← eval env dis a, ← eval env dis b with
-    | "min", .q x dx, .q y dy => pure (if x * dy ≤ y * dx then .q x dx else .q y dy)
-    | "max", .q x dx, .q y dy => pure (if x * dy ≥ y * dx then .q x dx else .q y dy)
-    | _, _, _ => throw s!"call {f} on these arguments"
-  | .call f _ => throw s!"call {f} with this many arguments"
+    | .min, .q x dx, .q y dy => pure (if x * dy ≤ y * dx then .q x dx else .q y dy)
+    | .max, .q x dx, .q y dy => pure (if x * dy ≥ y * dx then .q x dx else .q y dy)
+    | _, _, _ => throw s!"call {f.text} on these arguments"
+  | .call f _ => throw s!"call {f.text} with this many arguments"
   | .binop op l r => do
     match op, ← eval env dis l, ← eval env dis r with
-    | "+", .q a da, .q b db => pure (.q (a * db + b * da) (da * db))
-    | "-", .q a da, .q b db => pure (.q (a * db - b * da) (da * db))
-    | "*", .q a da, .q b db => pure (.q (a * b) (da * db))
-    | "/", .q a da, .q b db =>
+    | .add, .q a da, .q b db => pure (.q (a * db + b * da) (da * db))
+    | .sub, .q a da, .q b db => pure (.q (a * db - b * da) (da * db))
+    | .mul, .q a da, .q b db => pure (.q (a * b) (da * db))
+    | .div, .q a da, .q b db =>
       if b == 0 then throw "division by zero"
       else if b > 0 then pure (.q (a * db) (da * b.toNat)) else pure (.q (-(a * db)) (da * (-b).toNat))
     -- A negative divisor is refused: Lean's `%` and the exporter's (Python's floor mod) agree
     -- for positive divisors only.
-    | "%", .q a 1, .q b 1 =>
+    | .mod, .q a 1, .q b 1 =>
       if b == 0 then throw s!"% by zero in {(Ex.binop op l r).text}"
       else if b < 0 then throw s!"% by a negative divisor in {(Ex.binop op l r).text}"
       else pure (.int (a % b))
-    | o, _, _ => throw s!"binop {o} on these operands"
+    | o, _, _ => throw s!"binop {o.text} on these operands"
   | .cmp op a b => do
     match op, ← eval env dis a, ← eval env dis b with
-    | "==", .b u, .b v => pure (.b (u == v))
-    | "!=", .b u, .b v => pure (.b (u != v))
+    | .eq, .b u, .b v => pure (.b (u == v))
+    | .ne, .b u, .b v => pure (.b (u != v))
     | o, .q a da, .q b db => pure (.b (cmpQ o a da b db))
-    | o, _, _ => throw s!"cmp {o} on these operands"
+    | o, _, _ => throw s!"cmp {o.text} on these operands"
 
 /-- A truth value, or a failure. -/
 def evalBool (env : Env) (dis : Disjoint) (e : Ex) : Except String Bool := do
@@ -217,14 +256,14 @@ partial def toLean (field : String → Except String String) : Ex → Except Str
     let x ← toLean field a
     let y ← toLean field b
     match op with
-    | "+" | "*" | "%" => pure s!"({x} {op} {y})"
-    | _ => throw s!"binop {op} has no Lean rendering"
+    | .add | .mul | .mod => pure s!"({x} {op.text} {y})"
+    | _ => throw s!"binop {op.text} has no Lean rendering"
   | .cmp op a b => do
     let x ← toLean field a
     let y ← toLean field b
     match op with
-    | "==" | "!=" => pure s!"({x} {op} {y})"
-    | _ => pure s!"(decide ({x} {op} {y}))"
+    | .eq | .ne => pure s!"({x} {op.text} {y})"
+    | _ => pure s!"(decide ({x} {op.text} {y}))"
   | e => throw s!"no Lean rendering of {e.text}"
 
 end Llvmlean.Expr

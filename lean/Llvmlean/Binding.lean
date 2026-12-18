@@ -14,6 +14,7 @@ import Lean.Data.Json
 import Std.Data.TreeMap.Raw
 import Llvmlean.Claim
 import Llvmlean.Expr
+import Llvmlean.Export
 import Llvmlean.Sha256
 import Llvmlean.Input
 
@@ -66,8 +67,8 @@ def tree (what : String) (j : Json) : Except String Ex :=
 
 /-! ## The export's schema -/
 
-/-- The schema of a binding export. -/
-def exportSchema : String := "quicksilver/homology-binding-parsed/v1"
+/-- The schema of a JSON binding export. -/
+def jsonExportSchema : String := "quicksilver/homology-binding-parsed/v1"
 
 /-- An object with exactly the `required` keys and some of the `optional` ones. -/
 def closed (what : String) (j : Json) (required : List String) (optional : List String := []) :
@@ -88,7 +89,7 @@ def sourceOf (family : String) : String := s!"targets/bindings/{family}.json"
 def checkSchema (family : String) (j : Json) : Except String Unit := do
   closed "the export" j ["schema", "source", "source_sha256", "family", "bindings"]
   let schema ← str j "schema"
-  unless schema == exportSchema do throw s!"binding export: schema `{schema}`, not `{exportSchema}`"
+  unless schema == jsonExportSchema do throw s!"binding export: schema `{schema}`, not `{jsonExportSchema}`"
   let some hf := (j.getObjValAs? String "family").toOption | throw "binding export: `family` is not a string"
   if hf.isEmpty then throw "binding export: `family` is empty"
   let src ← str j "source"
@@ -295,8 +296,6 @@ def Plan.pairs (p : Plan) : List PairPlan :=
 
 /-! ## The scope constant -/
 
-def isOrder (op : String) : Bool := ["<", "<=", ">", ">="].contains op
-
 def isShapeField (n : String) : Bool :=
   match n.splitOn "." with
   | [_, f] => Shape.fieldNames.contains f
@@ -304,9 +303,10 @@ def isShapeField (n : String) : Bool :=
 
 /-- The integer literals a domain compares a shape field against with an order. -/
 partial def orderLits : Ex → List Nat
-  | .cmp op (.var v) (.num n) => if isOrder op && isShapeField v then [n] else []
-  | .cmp op (.num n) (.var v) => if isOrder op && isShapeField v then [n] else []
-  | .cmp _ a b | .binop _ a b => orderLits a ++ orderLits b
+  | .cmp op (.var v) (.num n) => if op.isOrder && isShapeField v then [n] else []
+  | .cmp op (.num n) (.var v) => if op.isOrder && isShapeField v then [n] else []
+  | .cmp _ a b => orderLits a ++ orderLits b
+  | .binop _ a b => orderLits a ++ orderLits b
   | .neg a => orderLits a
   | .call _ args | .and args => args.flatMap orderLits
   | _ => []
@@ -341,8 +341,8 @@ def scopeLimit (probe : Func) : Except String Nat := do
 
 /-- A domain with its scope constant `l` named `scope_limit`. -/
 partial def withScopeLimit (l : Nat) : Ex → Ex
-  | e@(.cmp op (.var v) (.num n)) => if isOrder op && isShapeField v && n == l then .cmp op (.var v) (.var "scope_limit") else e
-  | e@(.cmp op (.num n) (.var v)) => if isOrder op && isShapeField v && n == l then .cmp op (.var "scope_limit") (.var v) else e
+  | e@(.cmp op (.var v) (.num n)) => if op.isOrder && isShapeField v && n == l then .cmp op (.var v) (.var "scope_limit") else e
+  | e@(.cmp op (.num n) (.var v)) => if op.isOrder && isShapeField v && n == l then .cmp op (.var "scope_limit") (.var v) else e
   | .cmp op a b => .cmp op (withScopeLimit l a) (withScopeLimit l b)
   | .binop op a b => .binop op (withScopeLimit l a) (withScopeLimit l b)
   | .neg a => .neg (withScopeLimit l a)
@@ -419,12 +419,12 @@ def shapeFieldOf (what : String) (e : Ex) : Except String String :=
 
 def rowsOf (e : Ex) : Except String String :=
   match e with
-  | .cmp "<" (.var "tgid") r => shapeFieldOf "tgid_bound" r
+  | .cmp .lt (.var "tgid") r => shapeFieldOf "tgid_bound" r
   | _ => unsupported s!"tgid_bound `{e.text}` is not `tgid < p.<field>`"
 
 def rowLenOf (e : Ex) : Except String String :=
   match e with
-  | .binop "*" (.var "tgid") r => shapeFieldOf "row_slice" r
+  | .binop .mul (.var "tgid") r => shapeFieldOf "row_slice" r
   | _ => unsupported s!"row_slice `{e.text}` is not `tgid * p.<field>`"
 
 /-- Lean-renderable selection preconditions: those that read only `p.<shape field>`. -/
@@ -660,35 +660,47 @@ def resolve (family : String) (binding : Json) (kernels : List Kernel) : Except 
 
 /-! ## The device profile -/
 
-/-- The device a profile describes, and its maximum threads per threadgroup. -/
-structure Device where
-  deviceId : String
-  chip : String
-  gpuFamily : String
-  driverVersion : String
-  maxThreads : Nat
-  deriving Repr, BEq
+/-- The constructor name of a provenance, for messages. -/
+def originName (o : Origin) : String := ((reprStr o).splitOn ".").getLast!
+
+/-- The device maximum threads per threadgroup of a profile: a number from 1 to 2^16 measured
+    on the device (provenance `metal`). Another provenance or a value outside that range
+    fails. -/
+def deviceMaxThreads (d : Device) : Except String Nat := do
+  let n := d.maxThreadsPerGroup
+  if n == 0 then throw "device profile: max_threads_per_group is 0"
+  if n > 2 ^ 16 then throw s!"device profile: max_threads_per_group {n} is above 2^16"
+  unless d.maxThreadsPerGroupOrigin == .metal do
+    throw s!"device profile: max_threads_per_group has provenance `{originName d.maxThreadsPerGroupOrigin}`, not `metal`"
+  pure n
+
+/-- The provenance names of a JSON profile. -/
+def originOf? : String → Option Origin
+  | "missing" => some .missing | "host" => some .host | "metal" => some .metal
+  | "catalog" => some .catalog | "derived" => some .derived | "declared" => some .declared
+  | "user" => some .user | "project" => some .project | "environment" => some .environment
+  | "explicit" => some .explicit | _ => none
 
 /-- Reads a quickdevice profile (`quickdevice probe --json --no-overlay`): the device identity
-    and `max_threads_per_group`, which must be a number from 1 to 2^16 measured on the device
-    (provenance `metal`). Any missing field, value outside that range or other provenance
+    and `max_threads_per_group` with its provenance (`deviceMaxThreads`). Any missing field
     fails. -/
 def device (j : Json) : Except String Device := do
   let need (k : String) : Except String String := match j.getObjValAs? String k with
     | .ok s => pure s
     | .error _ => throw s!"device profile: no string field `{k}`"
-  let maxThreads ← match j.getObjValAs? Nat "max_threads_per_group" with
-    | .ok n =>
-      if n == 0 then throw "device profile: max_threads_per_group is 0"
-      else if n > 2 ^ 16 then throw s!"device profile: max_threads_per_group {n} is above 2^16"
-      else pure n
+  let n ← match j.getObjValAs? Nat "max_threads_per_group" with
+    | .ok n => pure n
     | .error _ => throw "device profile: no natural-number field `max_threads_per_group`"
   let prov ← match (j.getObjVal? "provenance").bind (·.getObjValAs? String "max_threads_per_group") with
     | .ok p => pure p
     | .error _ => throw "device profile: no provenance of max_threads_per_group"
-  unless prov == "metal" do throw s!"device profile: max_threads_per_group has provenance `{prov}`, not `metal`"
-  pure { deviceId := ← need "device_id", chip := ← need "chip", gpuFamily := ← need "gpu_family",
-         driverVersion := ← need "driver_version", maxThreads }
+  let some origin := originOf? prov | throw s!"device profile: provenance `{prov}`"
+  let d : Device := {
+    schema := deviceSchema, deviceId := ← need "device_id", chip := ← need "chip",
+    gpuFamily := ← need "gpu_family", driverVersion := ← need "driver_version",
+    maxThreadsPerGroup := n, maxThreadsPerGroupOrigin := origin }
+  discard <| deviceMaxThreads d
+  pure d
 
 /-- Reads the device profile file: a regular file of JSON (`Input.readRegularText`,
     `Input.parseJson`); anything else fails. -/

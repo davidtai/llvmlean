@@ -159,7 +159,8 @@ def main (args : List String) : IO UInt32 := do
     return 1
   let scopeSource ← probeSource root
   let dev ← Binding.readDevice (System.FilePath.mk pairsDir / Binding.deviceFile)
-  IO.println s!"device {dev.deviceId} ({dev.chip}, {dev.gpuFamily}, {dev.driverVersion}): max_threads_per_group {dev.maxThreads} (metal)"
+  let deviceMax ← IO.ofExcept (Binding.deviceMaxThreads dev)
+  IO.println s!"device {dev.deviceId} ({dev.chip}, {dev.gpuFamily}, {dev.driverVersion}): max_threads_per_group {deviceMax} (metal)"
   let plans ← Binding.loadPlans pairsDir Gen.kernels
   let mut cases : Array Case := #[]
   let mut pairsJson : List Json := []
@@ -174,7 +175,7 @@ def main (args : List String) : IO UInt32 := do
       let runner : Cases.Runner := {
         qsFunc := Gen.Pairs.qsFunc gp, mlxFunc := Gen.Pairs.mlxFunc gp,
         qsLaunch := Gen.Pairs.qsLaunch gp, mlxLaunch := Gen.Pairs.mlxLaunch gp, check := Equiv.check }
-      let (lsizeMax, boundSource) := Cases.lsizeBound dev.maxThreads runner.qsFunc runner.mlxFunc
+      let (lsizeMax, boundSource) := Cases.lsizeBound deviceMax runner.qsFunc runner.mlxFunc
       let k : Cases.Consts := { scopeLimit := plan.scopeLimit }
       let si := spreadInput plan p lsizeMax mCap
       let bases := basePoints p si k
@@ -234,7 +235,7 @@ def main (args : List String) : IO UInt32 := do
   let report := Json.mkObj [("schema", "llvmlean/l5-report/v1"),
     ("device", Json.mkObj [("file", Binding.deviceFile), ("sha256", deviceSha),
       ("device_id", dev.deviceId), ("chip", dev.chip), ("gpu_family", dev.gpuFamily),
-      ("driver_version", dev.driverVersion), ("max_threads_per_group", (dev.maxThreads : Json)),
+      ("driver_version", dev.driverVersion), ("max_threads_per_group", (deviceMax : Json)),
       ("max_threads_per_group_provenance", "metal")]),
     ("bindings", Json.arr (plans.map fun pl =>
       let file := pl.family ++ Binding.exportSuffix

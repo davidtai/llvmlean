@@ -5,6 +5,7 @@ import Llvmlean.RefModel
 import Llvmlean.Diff
 import Llvmlean.Claim
 import Llvmlean.Expr
+import Llvmlean.Export
 import Llvmlean.Sha256
 import Llvmlean.Input
 import Llvmlean.Binding
