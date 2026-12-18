@@ -2,10 +2,13 @@
 # compile.sh MLX_CLONE: compile the scope-constant probe against MLX's defines.h at the pin, with
 # MLX's flags, into admission/air/mlx_rms_looped_limit.mlxflags.ll. Then admit it with admission.sh.
 set -euo pipefail
-pin=266a9bd0145351e3c5f95b8341a576ca1d61f1b9
 mlx=${1:?usage: compile.sh MLX_CLONE}
 dir=$(cd -P "$(dirname "$0")/../.." && pwd)
-out=$dir/admission/air/mlx_rms_looped_limit.mlxflags.ll
+rel=admission/air/mlx_rms_looped_limit.mlxflags.ll
+out=$dir/$rel
+# The MLX commit is the probe's row in admission/pins.tsv.
+pin=$(awk -F '\t' -v p="$rel" '$1 == p { print $3 }' "$dir/admission/pins.tsv")
+[[ $pin =~ ^[0-9a-f]{40}$ ]] || { echo "compile.sh: no 40-digit pin for $rel in admission/pins.tsv" >&2; exit 1; }
 tmp=/tmp/llvmlean-probe
 rm -rf "$tmp"
 mkdir -p "$tmp"

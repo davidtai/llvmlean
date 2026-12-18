@@ -1,10 +1,13 @@
 /-
   Tests of the claim generator. Each rule has a test, and a mutation that must change its
   result: float literals of a `const_buffer`, the closed tree vocabulary of the binding export,
-  the export's schema, the scope constant, pair ids and `Pair.family`, the device profile and the
-  `lsize` bound, the claimed
-  scope, spread extraction, the launch-value vocabulary, the verdict and location of a mutated
-  kernel, and the agreement of `theorems.json` with the generated theorems and the report.
+  the export's schema, the scope constant and its admission records, pair ids and
+  `Pair.family`, strict decimal numbers, regular-file reads, the
+  device profile and the `lsize` bound, integer and `const_buffer` bounds, the claimed scope
+  (and domains that do not evaluate), spread extraction, the launch-value vocabulary, the
+  verdict and location of a mutated kernel, and the agreement of `theorems.json` with the
+  generated theorems and the report. `test-lean.sh` tests the command-line numbers and a
+  symlink, a FIFO and a directory in place of each vendored input.
 -/
 import Llvmlean
 import Gen.Pairs
@@ -164,6 +167,26 @@ def ctorId (p : Pair) : String := ((reprStr p).splitOn ".").getLast!
 #guard Binding.pairId "qs_unary_bf16" "v_Expbfloat16bfloat16" (Binding.switchArm "qs_unary_bf16[op=0:exp]")
   == "qs_unary_bf16_op0__v_Expbfloat16bfloat16"
 #guard Binding.pairId "qs_unary_bf16" "v_Expbfloat16bfloat16" (some 1) != "qs_unary_bf16_op0__v_Expbfloat16bfloat16"
+-- The arm number is strict decimal followed by `:` (`resolve` refuses a key with `[op=` and no arm).
+#guard Binding.switchArm "qs_unary_bf16[op=03:exp]" == none
+#guard Binding.switchArm "qs_unary_bf16[op=1_0:exp]" == none
+#guard Binding.switchArm "qs_unary_bf16[op=3]" == none
+#guard Binding.switchArm "qs_unary_bf16[op=:exp]" == none
+
+/-! ## Strict decimal numbers -/
+
+#guard Input.strictNat? "0" == some 0
+#guard Input.strictNat? "10" == some 10
+#guard Input.strictNat? "4096" == some 4096
+#guard Input.strictNat? "1_0" == none
+#guard Input.strictNat? "003" == none
+#guard Input.strictNat? "00" == none
+#guard Input.strictNat? "" == none
+#guard Input.strictNat? "+1" == none
+#guard Input.strictNat? "-1" == none
+#guard Input.strictNat? "1e3" == none
+#guard Input.strictNat? " 1" == none
+#guard Input.strictNat? "١" == none
 
 -- One escape rule: a byte outside [A-Za-z0-9_] is `_x` and two lowercase hex digits.
 #guard Binding.pairId "qs.k" "mlx-k" none == "qs_x2ek__mlx_x2dk"
@@ -263,7 +286,22 @@ def accepts (dir : System.FilePath) : IO Bool := (do discard <| Binding.vendored
   IO.FS.writeFile path (profile ", \"max_threads_per_group\": 256" "catalog")
   let refused := !(← reads)
   unless refused do throw (IO.userError "a catalog max_threads_per_group was read")
+  -- A directory in the profile's place is not read.
+  IO.FS.removeFile path
+  IO.FS.createDir path
+  let isDir := !(← reads)
+  unless isDir do throw (IO.userError "a directory was read as the device profile")
   IO.FS.removeDirAll dir
+
+-- Only regular files are read: a directory is refused, naming what it is.
+#eval show IO Unit from do
+  let msg ← try
+      discard <| Input.readRegular "pairs"
+      pure ""
+    catch e => pure (toString e)
+  unless (msg.splitOn "is a directory, not a regular file").length > 1 do
+    throw (IO.userError s!"readRegular on a directory: `{msg}`")
+  discard <| Input.readRegular ("pairs" / exportFile)
 
 /-! ## The `lsize` bound: the device max and the kernels' declared limits -/
 
@@ -308,7 +346,8 @@ def siH (powMax : Nat) : Cases.SpreadInput :=
 
 open Lean (Json) in
 /-- The vendored export, as JSON. -/
-def exportJson : IO Json := do IO.ofExcept (Json.parse (← IO.FS.readFile ("pairs" / exportFile)))
+def exportJson : IO Json := do
+  IO.ofExcept (Input.parseJson exportFile (← Input.readRegularText ("pairs" / exportFile)))
 
 open Lean (Json) in
 /-- The value at `path` (object keys, and array indices in decimal). -/
@@ -316,7 +355,7 @@ partial def getAt (j : Json) : List String → Option Json
   | [] => some j
   | k :: rest => match j with
     | .obj _ => (j.getObjVal? k).toOption.bind (getAt · rest)
-    | .arr xs => (k.toNat? >>= (xs[·]?)).bind (getAt · rest)
+    | .arr xs => (Input.strictNat? k >>= (xs[·]?)).bind (getAt · rest)
     | _ => none
 
 open Lean (Json) in
@@ -326,7 +365,7 @@ partial def setAt (j : Json) : List String → Json → Option Json
   | k :: rest, v => match j with
     | .obj _ => do pure (j.setObjVal! k (← setAt (← (j.getObjVal? k).toOption) rest v))
     | .arr xs => do
-      let i ← k.toNat?
+      let i ← Input.strictNat? k
       pure (.arr (xs.set! i (← setAt (← xs[i]?) rest v)))
     | _ => none
 
@@ -459,10 +498,31 @@ open Lean (Json) in
   let rs := refusals (← resolveJson tenth)
   unless rs.length == 3 && rs.all (contains · "const_buffer value") do
     throw (IO.userError s!"const_buffer 0.1: {rs}")
-  -- A switch-arm entry key gives the `_op<N>` pair id.
+  -- A switch-arm entry key gives the `_op<N>` pair id; a key with `[op=` and an arm number that is
+  -- not strict decimal fails the run.
   let arm ← resolveJson (← mutate j ["bindings"] (renameKey loopedE "qs_rms_norm_mlx_bf16[op=3:looped]"))
   unless (arm.pairs.map (·.id)).contains "qs_rms_norm_mlx_bf16_op3__rms_loopedbfloat16" do
     throw (IO.userError s!"switch arm: {arm.pairs.map (·.id)}")
+  for k in ["qs_rms_norm_mlx_bf16[op=03:looped]", "qs_rms_norm_mlx_bf16[op=0_3:looped]", "qs_rms_norm_mlx_bf16[op=3]"] do
+    expectRunFails j ["bindings"] (renameKey loopedE k) "without a switch arm"
+  -- Integers are below the signed bound of the widest integer type of the kernels (2^31 for
+  -- i32): a literal or a const_buffer len of 2^31 is refused, naming the value and the bound;
+  -- 2^31 - 1 is not.
+  let i32Bound := "is not below 2^31 = 2147483648, the signed bound of i32"
+  expectRefused j ["bindings", alignedE, "variants", "weighted", "scalars", "w_stride"] (fun _ => numJ (2 ^ 31))
+    "literal 2147483648 in scalar"
+  expectRefused j ["bindings", alignedE, "variants", "weighted", "scalars", "w_stride"] (fun _ => numJ (2 ^ 31))
+    i32Bound
+  expectRefused j ["bindings", tailE, "domain", "and", "1", "l", "r"] (fun _ => numJ (2 ^ 31))
+    "literal 2147483648 in domain"
+  expectRefused j ["bindings", alignedE, "variants", "weighted", "preconditions", "0", "r"] (fun _ => numJ (2 ^ 40))
+    "literal 1099511627776 in precondition"
+  expectRefused j ["bindings", alignedE, "variants", "unweighted", "buffers", "w", "const_buffer", "len"]
+    (fun _ => ((2 ^ 31 : Nat) : Json)) s!"const_buffer len 2147483648 {i32Bound}"
+  for (path, v) in [(["bindings", alignedE, "variants", "weighted", "scalars", "w_stride"], numJ (2 ^ 31 - 1)),
+      (["bindings", alignedE, "variants", "unweighted", "buffers", "w", "const_buffer", "len"], ((2 ^ 31 - 1 : Nat) : Json))] do
+    let rs := refusals (← resolveJson (← mutate j path fun _ => v))
+    unless rs.isEmpty do throw (IO.userError s!"2^31 - 1 at {path} was refused: {rs}")
   -- The generator refuses a duplicate pair id.
   unless (Generate.pairsModule [base] "Gen.Kernels").toOption.isSome do throw (IO.userError "one plan refused")
   unless (Generate.pairsModule [base, base] "Gen.Kernels").toOption.isNone do throw (IO.userError "a duplicate pair id was generated")
@@ -477,6 +537,40 @@ open Lean (Json) in
   match Binding.resolve "rms_norm" j (Gen.kernels.filter (·.func.name != Binding.scopeProbeKernel)) with
   | .ok _ => throw (IO.userError "resolved without the scope probe")
   | .error _ => pure ()
+
+/-! ## Admission records: the scope probe's manifest row and source pin -/
+
+def probePath := "admission/air/mlx_rms_looped_limit.mlxflags.ll"
+def mlxPin := "266a9bd0145351e3c5f95b8341a576ca1d61f1b9"
+
+#eval show IO Unit from do
+  -- The extracted probe is recorded with its admitted module.
+  unless Gen.kernelSources.lookup "mlxRmsLoopedLimitProbe" == some probePath do
+    throw (IO.userError s!"kernel sources: {Gen.kernelSources}")
+  let manifest ← Input.readRegularText "../admission/manifest.tsv"
+  let pins ← Input.readRegularText "../admission/pins.tsv"
+  let sha ← IO.ofExcept (Input.manifestSha manifest probePath)
+  unless sha == Sha256.hex (← Input.readRegular (System.FilePath.mk ".." / probePath)) do
+    throw (IO.userError "the probe module's bytes are not the manifest's")
+  let pin ← IO.ofExcept (Input.pinOf pins probePath)
+  unless pin == { repo := "ml-explore/mlx", commit := mlxPin, source := "mlx/backend/metal/kernels/defines.h" } do
+    throw (IO.userError s!"pin: {repr pin}")
+  -- The manifest row must be one four-field `pass` row.
+  let row := s!"{sha}\tpass\t{probePath}\t-"
+  unless contains manifest row do throw (IO.userError "the manifest row is not the expected text")
+  for (bad, why) in [(manifest.replace row (row.replace "\tpass\t" "\tfail\t"), "a fail row"),
+      (manifest ++ row ++ "\n", "two rows"), (manifest.replace row "", "no row"),
+      (manifest.replace row (row.replace "\t-" ""), "three fields"),
+      (manifest.replace row (row.replace sha (String.ofList (sha.toList.drop 1))), "a short sha256")] do
+    if (Input.manifestSha bad probePath).toOption.isSome then throw (IO.userError s!"manifest with {why} accepted")
+  -- The pin must be one four-field row with a full commit.
+  let prow := s!"{probePath}\tml-explore/mlx\t{mlxPin}\tmlx/backend/metal/kernels/defines.h"
+  unless contains pins prow do throw (IO.userError "the pins row is not the expected text")
+  for (bad, why) in [(pins.replace prow (prow.replace mlxPin "266a9bd01"), "a short commit"),
+      (pins.replace prow "", "no row"), (pins ++ prow ++ "\n", "two rows"),
+      (pins.replace prow (prow.replace "\tmlx/backend/metal/kernels/defines.h" ""), "three fields"),
+      (pins.replace prow (prow.replace "ml-explore/mlx" ""), "an empty repository")] do
+    if (Input.pinOf bad probePath).toOption.isSome then throw (IO.userError s!"pins with {why} accepted")
 
 /-! ## A mutated QS kernel is DIFFERENT, at the mutated instruction -/
 
@@ -574,6 +668,29 @@ open Lean (Json) in
   let u := Cases.run unk k0 (runnerOf single (qsFunc single)) s0
   unless u.verdict == .unsupported && contains u.detail "`p.Q`" do
     throw (IO.userError s!"unknown ident in a domain: {u.verdict.name} {u.detail}")
+  -- A domain that does not evaluate makes the shape a case, UNSUPPORTED and naming the domain; it
+  -- is not counted outside the claimed scope. (No other domain of the pair holds at either shape.)
+  unless Cases.inScope unk k0 s0 && contains u.detail "domain ((p.H <= scope_limit) && ((p.Q % 4) == 0))" do
+    throw (IO.userError s!"a domain that does not evaluate: in scope {Cases.inScope unk k0 s0}, {u.detail}")
+  let byZero ← pairPlan (← resolveJson (← mutate j ["bindings", tailE, "domain", "and", "1", "l"]
+    (fun _ => Json.mkObj [("binop", "/"), ("l", identJ ["p", "H"]), ("r", numJ 0)]))) single
+  let bz := Cases.run byZero k0 (runnerOf single (qsFunc single)) { s0 with H := 4097 }
+  unless Cases.inScope byZero k0 { s0 with H := 4097 } && bz.verdict == .unsupported
+      && contains bz.detail "division by zero" && contains bz.detail "(p.H / 0)" do
+    throw (IO.userError s!"a domain dividing by zero: {bz.verdict.name} {bz.detail}")
+  -- A domain that evaluates to false everywhere is outside the claimed scope, as before.
+  unless !Cases.inScope sp k0 { s0 with H := 4097 } && (Cases.scopeOf sp k0 { s0 with H := 4097 }).toOption == some false do
+    throw (IO.userError "outside the claimed scope")
+  -- A const_buffer longer than the case's float buffers (M * H elements) is UNSUPPORTED, naming
+  -- both; one as long is not refused for its length.
+  let unweighted : Shape := { s0 with has_weight := 0 }
+  for (len, refused) in [(257, true), (256, false), (1, false)] do
+    let cb ← pairPlan (← resolveJson (← mutate j ["bindings", alignedE, "variants", "unweighted", "buffers", "w",
+      "const_buffer", "len"] fun _ => (len : Json))) single
+    let c := Cases.run cb k0 (runnerOf single (qsFunc single)) unweighted
+    let named := c.verdict == .unsupported && contains c.detail s!"const_buffer len {len} is above 256"
+    unless named == refused do
+      throw (IO.userError s!"const_buffer len {len}: {c.verdict.name} {c.detail}")
   -- A tgid outside the binding's grid is excluded too.
   let t := Cases.run sp k0 (runnerOf single (qsFunc single)) { s0 with tgid := 1 }
   unless t.verdict == .excluded do throw (IO.userError s!"tgid = M: {t.verdict.name} {t.detail}")
@@ -668,9 +785,14 @@ def hasProblem (ps : List String) (sub : String) : Bool := ps.any fun p => (p.sp
 
 open Lean Meta in
 #eval show MetaM Unit from do
-  let j ← IO.ofExcept (Json.parse (← IO.FS.readFile "theorems.json"))
-  let report ← IO.ofExcept (Json.parse (← IO.FS.readFile "l5-report.json"))
+  let j ← IO.ofExcept (Input.parseJson "theorems.json" (← Input.readRegularText "theorems.json"))
+  let report ← IO.ofExcept (Input.parseJson "l5-report.json" (← Input.readRegularText "l5-report.json"))
   let rows := ((j.getObjValAs? (Array Json) "theorems").toOption.getD #[]).toList
+  -- The report's scope-constant source is the probe's pin and admitted module.
+  let srcs := ((report.getObjValAs? (Array Json) "pairs").toOption.getD #[]).toList.map fun p =>
+    ((p.getObjVal? "scope_constant").bind (·.getObjValAs? String "source")).toOption.getD ""
+  unless !srcs.isEmpty && srcs.all (fun s => contains s mlxPin && contains s probePath && contains s "ml-explore/mlx") do
+    throwError "scope-constant sources: {srcs}"
   let ps ← manifestProblems rows report
   unless ps.isEmpty do throwError "theorems.json: {ps}"
   unless (← generatedTheorems).length == rows.length do throwError "the generated theorems are not the rows"

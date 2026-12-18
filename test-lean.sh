@@ -20,6 +20,7 @@ emit() {
 # The working kernels are listed in Gen/Kernels.lean, the claim generator's kernel index.
 imports=""
 index=""
+sources=""
 for flags in mlxflags qsflags; do
     sfx=$([[ $flags == qsflags ]] && echo Q || true)
     for k in "qs_ops qs_rms_norm_mlx_bf16 qsRmsNormBf16 QsRms" \
@@ -30,6 +31,7 @@ for flags in mlxflags qsflags; do
         if [[ $flags == mlxflags ]]; then
             imports+="import Gen.$module"$'\n'
             index+="${index:+, }⟨\"${def}\", ${def}⟩"
+            sources+="${sources:+, }(\"${def}\", \"admission/air/$ir.$flags.ll\")"
         fi
     done
 done
@@ -38,8 +40,9 @@ probe=mlx_rms_looped_limit.mlxflags.ll
 emit "$probe" rms_looped_limit_probe mlxRmsLoopedLimitProbe MlxRmsLoopedLimit
 imports+="import Gen.MlxRmsLoopedLimit"$'\n'
 index+=", ⟨\"mlxRmsLoopedLimitProbe\", mlxRmsLoopedLimitProbe⟩"
-printf 'import Llvmlean\n%s\n/-- The kernels test-lean.sh extracted (mlxflags), by Lean name. -/\ndef Gen.kernels : List Llvmlean.Binding.Kernel := [%s]\n' \
-    "$imports" "$index" > "$gen/Kernels.lean"
+sources+=", (\"mlxRmsLoopedLimitProbe\", \"admission/air/$probe\")"
+printf 'import Llvmlean\n%s\n/-- The kernels test-lean.sh extracted (mlxflags), by Lean name. -/\ndef Gen.kernels : List Llvmlean.Binding.Kernel := [%s]\n\n/-- The admitted module each kernel was extracted from, by Lean name. -/\ndef Gen.kernelSources : List (String × String) := [%s]\n' \
+    "$imports" "$index" "$sources" > "$gen/Kernels.lean"
 
 cd "$dir/lean"
 # The vendored generator inputs are the bytes their README names.
@@ -49,15 +52,93 @@ start=$SECONDS
 lake exe l5-pairs pairs Gen/Pairs.lean
 echo "l5-pairs: $((SECONDS - start)) s (build and run)"
 start=$SECONDS
-lake exe l5-claims pairs . "$dir/admission/air/$probe" "${L5_M_BOUND:-3}" "${L5_SAMPLE:-16}" "${L5_SEED:-1}" "${L5_CHUNKS:-4}"
+lake exe l5-claims pairs . "$dir" "${L5_M_BOUND:-3}" "${L5_SAMPLE:-16}" "${L5_SEED:-1}" "${L5_CHUNKS:-4}"
 echo "l5-claims: $((SECONDS - start)) s (build and run)"
-# A malformed or out-of-range number argument exits 2 with a message, before any work.
-for bad in "x 16 1 4" "3 -1 1 4" "0 16 1 4" "3 16 1 0" "3 16 1e3 4"; do
+# A number argument that is not strict decimal, or out of range, exits 2 with a message, before
+# any work: each number must be below 2^31, and M at most its cap (GenClaims.mBoundCap, 12).
+for bad in "x 16 1 4" "3 -1 1 4" "0 16 1 4" "3 16 1 0" "3 16 1e3 4" "1_0 16 1 4" "003 16 1 4" "3 16 01 4" \
+    "13 16 1 4" "2147483648 16 1 4" "3 2147483648 1 4" "3 16 2147483648 4" "3 16 1 2147483648"; do
     rc=0
     # shellcheck disable=SC2086
-    lake exe l5-claims pairs . "$dir/admission/air/$probe" $bad > "$work/bad.log" 2>&1 || rc=$?
+    lake exe l5-claims pairs . "$dir" $bad > "$work/bad.log" 2>&1 || rc=$?
     [[ $rc -eq 2 ]] || { echo "l5-claims with numbers '$bad' exited $rc, not 2" >&2; cat "$work/bad.log" >&2; exit 1; }
 done
+# The largest numbers are accepted: the run passes the number checks and stops at the missing
+# pairs folder (exit 1), before any work.
+for good in "12 16 1 4" "3 2147483647 2147483647 2147483647"; do
+    rc=0
+    # shellcheck disable=SC2086
+    lake exe l5-claims "$work/no-pairs" . "$dir" $good > "$work/good.log" 2>&1 || rc=$?
+    if [[ $rc -ne 1 ]] || grep -q "^l5-claims: " "$work/good.log"; then
+        echo "l5-claims with numbers '$good' exited $rc, not 1 at the missing pairs folder" >&2
+        cat "$work/good.log" >&2
+        exit 1
+    fi
+done
+# The scope probe's bytes must have the sha256 of its admission manifest row: in a copy of the
+# admission records whose probe module has one more byte, l5-claims fails naming the mismatch,
+# before any work.
+probeRoot=$work/probe-root
+mkdir -p "$probeRoot/admission/air"
+cp "$dir/admission/manifest.tsv" "$dir/admission/pins.tsv" "$probeRoot/admission/"
+cp "$dir/admission/air/$probe" "$probeRoot/admission/air/"
+printf '\n' >> "$probeRoot/admission/air/$probe"
+rc=0
+lake exe l5-claims pairs "$work" "$probeRoot" 3 16 1 4 > "$work/probe.log" 2>&1 || rc=$?
+if [[ $rc -eq 0 ]] || ! grep -q "admission/air/$probe has sha256 [0-9a-f]\{64\}, the admission manifest records" "$work/probe.log"; then
+    echo "l5-claims with a changed probe module exited $rc without naming the sha256 mismatch" >&2
+    cat "$work/probe.log" >&2
+    exit 1
+fi
+echo "probe module rule: bytes that are not the manifest row's are refused"
+# Every vendored input is read only as a regular file: a symlink to the real file, a FIFO and a
+# directory in its place are refused (a FIFO would block a plain read), and a plain copy passes.
+# Each run is watched, so a read that hangs fails the test instead of the test hanging.
+watch() {
+    local log=$1
+    shift
+    "$@" > "$log" 2>&1 &
+    local pid=$! waited=0
+    while kill -0 "$pid" 2> /dev/null; do
+        if ((waited >= 60)); then
+            pkill -P "$pid" 2> /dev/null || true
+            kill "$pid" 2> /dev/null || true
+            wait "$pid" 2> /dev/null || true
+            echo "hung: $*" >> "$log"
+            return 124
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+    wait "$pid"
+}
+fails=()
+for kind in copy symlink fifo dir; do
+    for f in rms_norm.parsed.json quickdevice-probe.json SHA256SUMS; do
+        bad=$work/pairs-$kind-${f//./-}
+        mkdir -p "$bad"
+        cp pairs/* "$bad/"
+        case $kind in
+            copy) ;;
+            symlink) rm "$bad/$f" && ln -s "$dir/lean/pairs/$f" "$bad/$f" ;;
+            fifo) rm "$bad/$f" && mkfifo "$bad/$f" ;;
+            dir) rm "$bad/$f" && mkdir "$bad/$f" ;;
+        esac
+        rc=0
+        log=$work/regular-$kind-${f//./-}.log
+        watch "$log" lake exe l5-pairs "$bad" "$work/Pairs.lean" || rc=$?
+        if [[ $kind == copy ]]; then
+            [[ $rc -eq 0 ]] || fails+=("l5-pairs refused a plain copy of pairs/ ($f): $(tail -n 3 "$log")")
+        elif [[ $rc -eq 0 || $rc -eq 124 ]] || ! grep -q "not a regular file" "$log"; then
+            fails+=("l5-pairs with $f as a $kind exited $rc without refusing it as not a regular file: $(tail -n 3 "$log")")
+        fi
+    done
+done
+if ((${#fails[@]} > 0)); then
+    printf '%s\n' "${fails[@]}" >&2
+    exit 1
+fi
+echo "regular-file rule: a symlink, a FIFO and a directory are refused for each vendored input"
 # L5Test reads pairs/, theorems.json and l5-report.json, which lake does not track as inputs:
 # drop its build outputs and Gen's so every run checks the files on disk.
 rm -rf .lake/build/lib/lean/L5Test.* .lake/build/ir/L5Test.* .lake/build/lib/lean/Gen .lake/build/ir/Gen

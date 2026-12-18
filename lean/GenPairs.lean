@@ -1,7 +1,7 @@
 /-
-  `lake exe l5-pairs <pairs dir> <out file>`: stage 1 of the claim generator. Reads every launch
-  binding (`<pairs dir>/<family>.json`) with `Lean.Json`, resolves it against the extracted
-  kernels (`Gen.Kernels`), and writes `Gen.Pairs` (see `Llvmlean.Generate`).
+  `lake exe l5-pairs <pairs dir> <out file>`: stage 1 of the claim generator. Reads every binding
+  export (`<pairs dir>/<family>.parsed.json`) under the rules of `Llvmlean.Input`, resolves it
+  against the extracted kernels (`Gen.Kernels`), and writes `Gen.Pairs` (see `Llvmlean.Generate`).
 -/
 import Llvmlean
 import Gen.Kernels
