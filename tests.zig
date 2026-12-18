@@ -666,6 +666,8 @@ test "meaning table: the kernel's header, named metadata, globals and data layou
     for ([_]S{ "\"min-legal-vector-width\"=\"256\"", "\"min-legal-vector-width\"=\"\"", "\"min-legal-vector-width\"" }) |other| {
         try testing.expectError(error.Unsupported, termOf(a, try replace(a, base, &.{.{ mlvw, other }}), "k"));
     }
+    // A row without a value refuses its key with a value.
+    try testing.expectError(error.Unsupported, termOf(a, try replace(a, base, &.{.{ "\"no-builtins\"", "\"no-builtins\"=\"x\"" }}), "k"));
     const twice = try std.mem.concat(a, u8, &.{ try replace(a, base, &.{.{ "local_unnamed_addr #0 {", "local_unnamed_addr #0 #8 {" }}), "attributes #8 = { \"min-legal-vector-width\"=\"128\" }\n" });
     try testing.expectError(error.Unsupported, termOf(a, twice, "k"));
     _ = try termOf(a, try replace(a, twice, &.{.{ " " ++ mlvw, "" }}), "k");
