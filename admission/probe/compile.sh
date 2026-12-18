@@ -1,13 +1,6 @@
 #!/usr/bin/env bash
-# Compiles the scope-constant probe (rms_looped_limit.metal) against MLX's defines.h at the pin,
-# with MLX's flags, into admission/air/mlx_rms_looped_limit.mlxflags.ll.
-#
-#   compile.sh MLX_CLONE
-#
-# MLX_CLONE is a git clone of MLX that holds the pinned commit. defines.h is exported from git
-# (not read from the clone's working tree) into a fixed temporary directory, and the compiler
-# runs there with relative paths, so no local path but that directory's enters the module.
-# Admit the result with: bash admission/admission.sh admit admission/air/mlx_rms_looped_limit.mlxflags.ll
+# compile.sh MLX_CLONE: compile the scope-constant probe against MLX's defines.h at the pin, with
+# MLX's flags, into admission/air/mlx_rms_looped_limit.mlxflags.ll. Then admit it with admission.sh.
 set -euo pipefail
 pin=266a9bd0145351e3c5f95b8341a576ca1d61f1b9
 mlx=${1:?usage: compile.sh MLX_CLONE}
