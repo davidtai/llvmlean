@@ -527,7 +527,7 @@ test "anything outside the meaning table fails: no default leaf, no dropped cons
     try expectReject(a, "  %r = extractelement <4294967297 x bfloat> %v, i64 0", error.Unsupported);
 
     // I8 residue: a cast whose types its row does not relate.
-    for ([_]S{ "  %r = zext i32 %n to i16", "  %r = trunc i32 %n to i64", "  %r = fpext float %x to float", "  %r = fptrunc bfloat %b to bfloat", "  %r = sitofp i32 %n to i32", "  %r = ptrtoint float %x to i64", "  %r = bitcast bfloat addrspace(1)* %p to float addrspace(3)*", "  %r = bitcast i32 %n to float" }) |c|
+    for ([_]S{ "  %r = zext i32 %n to i16", "  %r = zext i32 %n to i32", "  %r = sext i32 %n to i32", "  %r = trunc i32 %n to i32", "  %r = trunc i32 %n to i64", "  %r = fpext float %x to float", "  %r = fptrunc bfloat %b to bfloat", "  %r = sitofp i32 %n to i32", "  %r = ptrtoint float %x to i64", "  %r = bitcast bfloat addrspace(1)* %p to float addrspace(3)*", "  %r = bitcast i32 %n to float" }) |c|
         try expectReject(a, c, error.Unsupported);
 
     // Flags: only the row's flags, each once (I2 residue).
@@ -988,6 +988,11 @@ test "module grammar: data layouts, typed constants, float literals, debug info"
         .{ .src = "define void @k() {\n  ret void, !foo !\"s\"\n}", .err = error.Syntax },
     };
     for (di_bad) |c| try testing.expectError(c.err, parse(a, c.src));
+
+    // The attribute set itself refuses a repeat, from one source or two.
+    const sets = try parse(a, "declare void @f() nounwind #1 #2\ndeclare void @g() #1 #1\nattributes #1 = { nounwind }\nattributes #2 = { readnone }\n");
+    try testing.expectError(error.Unsupported, module.attrSet(a, &sets, sets.functions[0].post));
+    try testing.expectError(error.Unsupported, module.attrSet(a, &sets, sets.functions[1].post));
 
     // Inline attributes count in the merged set like a group's: a word with arguments and a
     // string key with a value, at the call site; another token is outside the table.

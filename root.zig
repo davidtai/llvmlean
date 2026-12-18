@@ -2,6 +2,10 @@
 //! llvmlean: whole-function Apple AIR to Lean. `gate.zig` admits inputs (LLVM 16.0.4's recorded
 //! verdict); `lex.zig` and `module.zig` own the IR text (tokens, grammar, symbol tables, the
 //! meaning table); `translate.zig` prints one function as Lean.
+//!
+//! `translate` itself does not check admission: tests and the oracle call it on text no row
+//! admits. A term that a proof uses comes only from `extract --lean`, which reads the input once,
+//! requires its `pass` row and translates that same buffer.
 
 const std = @import("std");
 pub const gate = @import("gate.zig");

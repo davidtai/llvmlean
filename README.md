@@ -15,7 +15,7 @@ The translation is exact or it fails. Validity and meaning have separate owners:
   - `llvm16.sh` fetches the release named in `llvm-16.0.4.txt` into `.llvm-cache/` and checks its sha256. `LLVM16_BIN` may name an unpacked copy of the same release.
   - `air/`: the admitted modules, whole and as Apple's Metal compiler wrote them (see `air/README.md`). Only these are proof inputs.
   - `reject/`: one small module per kind of invalid IR, each a `fail` row. They show that the run path refuses what LLVM rejects.
-- **`gate.zig`**: the run path's input rule. The manifest is compiled in. The CLI reads the input once, hashes it, requires a `pass` row, and translates the same buffer.
+- **`gate.zig`**: the run path's input rule. The manifest is compiled in. The CLI reads the input once, hashes it, requires a `pass` row, and translates the same buffer. The library's `translate` does not check admission (tests and the oracle use it on other text), so a term that a proof uses comes only from `extract --lean`.
 - **`lex.zig`** and **`module.zig`**: the front end. They are the only code that reads IR text.
   - `lex.zig` follows LLVM's token grammar: whitespace and line breaks carry no meaning, `;` starts a comment, and an unknown token fails with its line and column.
   - `module.zig` parses the module and builds one symbol table per namespace. Every name compares by its unescaped bytes: `%x` and `%"x"` are one name, `!\61ir.kernel` is `!air.kernel`, `!\64bg` is `!dbg`, and `%5` is not `%"5"`. Repeated `attributes #N` lines merge, repeated named-metadata lines append, and structurally equal uniqued metadata nodes are one node, as in LLVM.

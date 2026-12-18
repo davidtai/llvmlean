@@ -44,6 +44,7 @@ admit)
     v=${out%%$'\n'*}
     if [[ $v == pass ]]; then
         [[ -z $expect ]] || { echo "admit: LLVM accepts $file; EXPECTED is only for files it rejects" >&2; exit 1; }
+        [[ $file == admission/air/* ]] || { echo "admit: a pass row is compiler output and lives in admission/air/" >&2; exit 1; }
         expect=-
     else
         err=${out#*$'\n'}
@@ -65,6 +66,13 @@ check)
         # The same row form as the gate (gate.zig): four columns, a sha256, a verdict.
         if [[ -n $extra || -z $expect || ! $sha =~ ^[0-9a-f]{64}$ || ! $v =~ ^(pass|fail)$ ]]; then
             echo "check: malformed row for $file" >&2
+            bad=$((bad + 1))
+            continue
+        fi
+        # The input rule: a pass row is compiler output, kept in admission/air/; a fail row names
+        # the error LLVM must give.
+        if [[ $v == pass && ( $file != admission/air/* || $expect != - ) ]] || [[ $v == fail && $expect == - ]]; then
+            echo "check: $file: a pass row must be in admission/air/ with EXPECTED -, a fail row needs EXPECTED" >&2
             bad=$((bad + 1))
             continue
         fi
