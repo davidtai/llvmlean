@@ -746,6 +746,7 @@ def resolveSimd (ths : Array (Thread F)) : ExceptT Err m (Option (Array (Thread 
     let vals ← match (List.range 32).mapM laneArg with
       | .ok v => pure v
       | .error e => throw (fail e)
+    -- Equiv.resolveSimd_map splits this match by arm position: reorder both together.
     let res ← match p with
       | .simdSum t => do pure (Val.flt t (← M.simdSum t0.loc t vals))
       | .simdBroadcast t =>

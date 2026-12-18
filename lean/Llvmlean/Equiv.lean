@@ -1165,7 +1165,8 @@ macro "updLoop" : tactic => `(tactic|
 /- The proof names no matcher of `resolveSimd`. A `match` whose scrutinee is closed is split with
    `split` or `cases`. A `match` under a binder (the lane filters and the broadcast lanes) cannot be
    split in place, so its list is generalized on each side and the two lists are shown equal
-   pointwise with `cases` on the lane's status. -/
+   pointwise with `cases` on the lane's status.
+   It splits the `let res ← match p with` in `resolveSimd` by arm position: reorder both together. -/
 set_option maxHeartbeats 4000000 in
 theorem resolveSimd_map (ths : Array (Thread F)) : resolveSimd N (ths.map (Thread.map h)) =
     Option.map (Array.map (Thread.map h)) <$> resolveSimd M ths := by
