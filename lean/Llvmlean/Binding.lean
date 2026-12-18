@@ -690,8 +690,8 @@ def device (j : Json) : Except String Device := do
   pure { deviceId := ← need "device_id", chip := ← need "chip", gpuFamily := ← need "gpu_family",
          driverVersion := ← need "driver_version", maxThreads }
 
-/-- Reads the device profile file: a regular file of JSON without a duplicate key
-    (`Input.readRegularText`, `Input.parseJson`); anything else fails. -/
+/-- Reads the device profile file: a regular file of JSON (`Input.readRegularText`,
+    `Input.parseJson`); anything else fails. -/
 def readDevice (path : System.FilePath) : IO Device := do
   let text ← Input.readRegularText path
   IO.ofExcept (device (← IO.ofExcept (Input.parseJson "device profile" text)))

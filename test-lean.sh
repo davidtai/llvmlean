@@ -75,6 +75,22 @@ for good in "12 16 1 4" "3 2147483647 2147483647 2147483647"; do
         exit 1
     fi
 done
+# The scope probe's bytes must have the sha256 of its admission manifest row: in a copy of the
+# admission records whose probe module has one more byte, l5-claims fails naming the mismatch,
+# before any work.
+probeRoot=$work/probe-root
+mkdir -p "$probeRoot/admission/air"
+cp "$dir/admission/manifest.tsv" "$dir/admission/pins.tsv" "$probeRoot/admission/"
+cp "$dir/admission/air/$probe" "$probeRoot/admission/air/"
+printf '\n' >> "$probeRoot/admission/air/$probe"
+rc=0
+lake exe l5-claims pairs "$work" "$probeRoot" 3 16 1 4 > "$work/probe.log" 2>&1 || rc=$?
+if [[ $rc -eq 0 ]] || ! grep -q "admission/air/$probe has sha256 [0-9a-f]\{64\}, the admission manifest records" "$work/probe.log"; then
+    echo "l5-claims with a changed probe module exited $rc without naming the sha256 mismatch" >&2
+    cat "$work/probe.log" >&2
+    exit 1
+fi
+echo "probe module rule: bytes that are not the manifest row's are refused"
 # Every vendored input is read only as a regular file: a symlink to the real file, a FIFO and a
 # directory in its place are refused (a FIFO would block a plain read), and a plain copy passes.
 # Each run is watched, so a read that hangs fails the test instead of the test hanging.

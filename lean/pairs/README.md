@@ -6,8 +6,8 @@ admission records (`admission/manifest.tsv`, `admission/pins.tsv`). `test-lean.s
 files against `SHA256SUMS` before it runs the generator.
 
 Every input is read under the rules of `Llvmlean.Input`: only a regular file is read (a
-symlink, a FIFO or a directory in its place is refused), JSON with a key twice in one object is
-refused, and a number read from text is strict decimal (no `_`, no leading zero).
+symlink, a FIFO or a directory in its place is refused), and a number read from text is strict
+decimal (no `_`, no leading zero).
 
 | File | Source | sha256 |
 |---|---|---|

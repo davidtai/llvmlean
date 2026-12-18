@@ -5,9 +5,9 @@
   profile's sha256 in the report, and the scope constant's source from the admission records
   (`admission/manifest.tsv`, `admission/pins.tsv` under the repository root) of the extracted
   probe module. A number argument that is not strict decimal, or out of range (not below 2^31;
-  `M` above `mBoundCap`), exits with code 2. For every kernel pair it computes the spread of shapes, runs the cases in
-  the pair's claimed scope with the compiled evaluator (the code `native_decide` runs), counts
-  the others, and writes:
+  `M` above `mBoundCap`), exits with code 2. For every kernel pair it computes the spread of
+  shapes, runs the cases in the pair's claimed scope with the compiled evaluator (the code
+  `native_decide` runs), counts the others, and writes:
   - `Gen/Proofs/<Family><k>.lean`: one theorem per PROVED case;
   - `theorems.json`: the proof-gate manifest (theorem name and module), from the same records
     as the theorems;

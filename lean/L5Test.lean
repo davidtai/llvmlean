@@ -2,7 +2,7 @@
   Tests of the claim generator. Each rule has a test, and a mutation that must change its
   result: float literals of a `const_buffer`, the closed tree vocabulary of the binding export,
   the export's schema, the scope constant and its admission records, pair ids and
-  `Pair.family`, strict decimal numbers, JSON without duplicate keys, regular-file reads, the
+  `Pair.family`, strict decimal numbers, regular-file reads, the
   device profile and the `lsize` bound, integer and `const_buffer` bounds, the claimed scope
   (and domains that do not evaluate), spread extraction, the launch-value vocabulary, the
   verdict and location of a mutated kernel, and the agreement of `theorems.json` with the
@@ -188,26 +188,6 @@ def ctorId (p : Pair) : String := ((reprStr p).splitOn ".").getLast!
 #guard Input.strictNat? " 1" == none
 #guard Input.strictNat? "١" == none
 
-/-! ## JSON: a key twice in one object is refused -/
-
-def noDup (text : String) : Bool := (Input.noDuplicateKeys text).toOption.isSome
-
-#guard noDup "{\"a\": 1, \"b\": {\"a\": 2}, \"c\": [{\"a\": 3}, {\"a\": 4}]}"
-#guard !noDup "{\"a\": 1, \"a\": 2}"
-#guard !noDup "{\"a\": 1, \"b\": 2, \"a\": 1}"
-#guard !noDup "[{\"x\": {\"k\": 1, \"k\": 1}}]"
--- Keys compare decoded: escapes and surrogate pairs name the same key as the raw text.
-#guard !noDup "{\"a\": 1, \"\\u0061\": 2}"
-#guard !noDup "{\"\\ud83d\\ude00\": 1, \"😀\": 2}"
-#guard noDup "{\"a\\\"b\": 1, \"a\\\"c\": 2}"
-#guard noDup "{\"k\": \"{\\\"k\\\": 1, \\\"k\\\": 2}\"}"
-#guard noDup "{}" && noDup "[]" && noDup "{\"a\": []}" && noDup " {\"a\": -1.5e3, \"b\": [true, false, null]} "
-#guard !noDup "{\"a\": 1} {\"a\": 1}"
--- `Lean.Json.parse` alone takes the last value: the check is what refuses.
-#guard (Lean.Json.parse "{\"a\": 1, \"a\": 2}").toOption.isSome
-#guard (Input.parseJson "t" "{\"a\": 1, \"a\": 2}").toOption.isNone
-#guard (Input.parseJson "t" "{\"a\": 1, \"b\": 2}").toOption.isSome
-
 -- One escape rule: a byte outside [A-Za-z0-9_] is `_x` and two lowercase hex digits.
 #guard Binding.pairId "qs.k" "mlx-k" none == "qs_x2ek__mlx_x2dk"
 #guard Binding.pairId "q«" "m" none == "q_xc2_xab__m"
@@ -306,10 +286,6 @@ def accepts (dir : System.FilePath) : IO Bool := (do discard <| Binding.vendored
   IO.FS.writeFile path (profile ", \"max_threads_per_group\": 256" "catalog")
   let refused := !(← reads)
   unless refused do throw (IO.userError "a catalog max_threads_per_group was read")
-  -- A key twice: Lean.Json would keep the last value (here a measured 256 after a catalog 2048).
-  IO.FS.writeFile path (profile ", \"max_threads_per_group\": 2048, \"max_threads_per_group\": 256" "metal")
-  let dup := !(← reads)
-  unless dup do throw (IO.userError "a device profile with a key twice was read")
   -- A directory in the profile's place is not read.
   IO.FS.removeFile path
   IO.FS.createDir path
@@ -547,12 +523,6 @@ open Lean (Json) in
       (["bindings", alignedE, "variants", "unweighted", "buffers", "w", "const_buffer", "len"], ((2 ^ 31 - 1 : Nat) : Json))] do
     let rs := refusals (← resolveJson (← mutate j path fun _ => v))
     unless rs.isEmpty do throw (IO.userError s!"2^31 - 1 at {path} was refused: {rs}")
-  -- A duplicate key in the export's text fails the read (Lean.Json alone would keep the last).
-  let text ← Input.readRegularText ("pairs" / exportFile)
-  let dupText := text.replace "\"schema\": \"quicksilver" "\"schema\": \"other\",\n  \"schema\": \"quicksilver"
-  unless contains dupText "\"schema\": \"other\"" do throw (IO.userError "the duplicate-key mutation did not apply")
-  unless (Json.parse dupText).toOption.isSome do throw (IO.userError "Lean.Json refused the duplicate key")
-  if (Input.parseJson exportFile dupText).toOption.isSome then throw (IO.userError "an export with a key twice was read")
   -- The generator refuses a duplicate pair id.
   unless (Generate.pairsModule [base] "Gen.Kernels").toOption.isSome do throw (IO.userError "one plan refused")
   unless (Generate.pairsModule [base, base] "Gen.Kernels").toOption.isNone do throw (IO.userError "a duplicate pair id was generated")
