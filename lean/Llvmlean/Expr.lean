@@ -1,117 +1,91 @@
 /-
-  The expression language of a launch binding's `domain`, `preconditions`, `lsize_expr`,
-  `tgid_bound` and `row_slice` strings: integer literals, names (`p.H`, `tgid`, environment
-  constants), `+ - * / %`, comparisons, `&&`, `||`, `!`, parentheses and the calls `min`, `max`,
-  `ceil` and `disjoint`. Values are exact rationals, so `ceil(p.H / 128)` means what it says.
-  A string outside this grammar does not parse, and the pair that uses it is UNSUPPORTED.
+  The expression trees of a launch binding export (`quicksilver/homology-binding-parsed/v1`):
+  `domain`, `preconditions`, `lsize_expr`, `tgid_bound`, `row_slice` and the scalar values.
+  Quicksilver's binding generator owns the grammar and exports the parse trees; llvmlean reads
+  the trees with `Lean.Json` into a closed type and evaluates them. There is no parser of binding
+  text here.
 
-  The launch values themselves (buffers and scalars) use a smaller vocabulary; see `Binding`.
+  The node set is closed: `{"num": n}`, `{"ident": [path…]}`, `{"neg": x}`,
+  `{"binop": + - * / %, "l", "r"}`, `{"call": min | max | ceil, "args"}`,
+  `{"cmp": == != < <= > >=, "l", "r"}`, `{"and": [..]}`, `{"disjoint": [names]}`. Any other node,
+  key or operator is refused, and the run fails. Values are exact rationals, so `ceil(p.H / 128)`
+  means what it says.
 -/
+import Lean.Data.Json
+import Std.Data.TreeMap.Raw
+
 namespace Llvmlean.Expr
+
+open Lean (Json)
 
 inductive Ex where
   | num (n : Nat)
+  /-- An `ident` path, joined with `.` (`p.H`, `tgid`). -/
   | var (name : String)
   | neg (a : Ex)
-  | not (a : Ex)
-  | bin (op : String) (a b : Ex)
+  | binop (op : String) (a b : Ex)
   | call (f : String) (args : List Ex)
+  | cmp (op : String) (a b : Ex)
+  | and (xs : List Ex)
+  | disjoint (names : List String)
   deriving Repr, BEq, Inhabited
 
-/-! ## Lexer -/
+def binops : List String := ["+", "-", "*", "/", "%"]
+def cmps : List String := ["==", "!=", "<", "<=", ">", ">="]
+def calls : List String := ["min", "max", "ceil"]
 
-inductive Tok where
-  | num (n : Nat)
-  | name (s : String)
-  | op (s : String)
-  deriving Repr, BEq, Inhabited
+/-! ## Reading trees -/
 
-def isNameChar (c : Char) : Bool := c.isAlphanum || c == '_' || c == '.'
+/-- The keys of a JSON object, or a failure. -/
+def keysOf (j : Json) : Except String (List String) :=
+  match j with
+  | .obj kvs => pure (kvs.toList.map (·.1))
+  | _ => throw s!"binding tree: a node is not an object: {j.compress}"
 
-/-- Two-character operators first. -/
-def ops : List String := ["<=", ">=", "==", "!=", "&&", "||", "<", ">", "+", "-", "*", "/", "%", "(", ")", ",", "!"]
+def strOf (what : String) (j : Json) : Except String String :=
+  match j with
+  | .str s => pure s
+  | _ => throw s!"binding tree: {what} is not a string: {j.compress}"
 
-partial def lex (s : String) : Except String (List Tok) :=
-  let rec go (cs : List Char) (acc : Array Tok) : Except String (Array Tok) :=
-    match cs with
-    | [] => pure acc
-    | c :: rest =>
-      if c == ' ' then go rest acc
-      else if c.isDigit then
-        let ds := cs.takeWhile Char.isDigit
-        let rest' := cs.dropWhile Char.isDigit
-        if rest'.head?.any isNameChar then throw s!"bad number in `{s}`"
-        else go rest' (acc.push (.num (String.ofList ds).toNat!))
-      else if c.isAlpha || c == '_' then
-        let n := cs.takeWhile isNameChar
-        go (cs.dropWhile isNameChar) (acc.push (.name (String.ofList n)))
-      else
-        match ops.find? fun o => o.toList.isPrefixOf cs with
-        | some o => go (cs.drop o.length) (acc.push (.op o))
-        | none => throw s!"unexpected `{c}` in `{s}`"
-  (go s.toList #[]).map (·.toList)
+def arrOf (what : String) (j : Json) : Except String (List Json) :=
+  match j with
+  | .arr xs => pure xs.toList
+  | _ => throw s!"binding tree: {what} is not an array: {j.compress}"
 
-/-! ## Parser (precedence climbing) -/
+/-- A path segment: a non-empty name without `.`. -/
+def segment (j : Json) : Except String String := do
+  let s ← strOf "ident segment" j
+  if s.isEmpty || s.contains '.' then throw s!"binding tree: ident segment `{s}`" else pure s
 
-/-- Binary operators by binding strength. -/
-def prec : String → Option Nat
-  | "||" => some 1
-  | "&&" => some 2
-  | "==" | "!=" => some 3
-  | "<" | "<=" | ">" | ">=" => some 4
-  | "+" | "-" => some 5
-  | "*" | "/" | "%" => some 6
-  | _ => none
-
-mutual
-partial def parseAtom : List Tok → Except String (Ex × List Tok)
-  | .num n :: ts => pure (.num n, ts)
-  | .op "(" :: ts => do
-    let (e, ts) ← parseBin 0 ts
-    match ts with
-    | .op ")" :: ts => pure (e, ts)
-    | _ => throw "expected `)`"
-  | .op "-" :: ts => do
-    let (e, ts) ← parseAtom ts
-    pure (.neg e, ts)
-  | .op "!" :: ts => do
-    let (e, ts) ← parseAtom ts
-    pure (.not e, ts)
-  | .name f :: .op "(" :: ts => do
-    let (args, ts) ← parseArgs ts []
-    pure (.call f args, ts)
-  | .name n :: ts => pure (.var n, ts)
-  | t :: _ => throw s!"unexpected {repr t}"
-  | [] => throw "unexpected end"
-
-partial def parseArgs (ts : List Tok) (acc : List Ex) : Except String (List Ex × List Tok) := do
-  let (e, ts) ← parseBin 0 ts
-  match ts with
-  | .op "," :: ts => parseArgs ts (acc ++ [e])
-  | .op ")" :: ts => pure (acc ++ [e], ts)
-  | _ => throw "expected `,` or `)`"
-
-partial def parseBin (minPrec : Nat) (ts : List Tok) : Except String (Ex × List Tok) := do
-  let (lhs, ts) ← parseAtom ts
-  let rec loop (lhs : Ex) (ts : List Tok) : Except String (Ex × List Tok) :=
-    match ts with
-    | .op o :: rest =>
-      match prec o with
-      | some p =>
-        if p < minPrec then pure (lhs, ts) else do
-        let (rhs, rest) ← parseBin (p + 1) rest
-        loop (.bin o lhs rhs) rest
-      | none => pure (lhs, ts)
-    | _ => pure (lhs, ts)
-  loop lhs ts
-end
-
-/-- Parses a whole string; anything left over fails. -/
-def parse (s : String) : Except String Ex := do
-  let ts ← lex s
-  let (e, rest) ← parseBin 0 ts
-  unless rest.isEmpty do throw s!"trailing tokens in `{s}`"
-  pure e
+/-- Reads one node and its subtrees. A node has exactly its kind's keys; its operator is one of
+    its kind's; anything else fails. -/
+partial def ofJson (j : Json) : Except String Ex := do
+  let ks := (← keysOf j).mergeSort
+  let get (k : String) : Except String Json := (j.getObjVal? k).mapError fun _ => s!"binding tree: no `{k}`"
+  match ks with
+  | ["num"] =>
+    match (← get "num").getNat? with
+    | .ok n => pure (.num n)
+    | .error _ => throw s!"binding tree: num is not a natural number: {j.compress}"
+  | ["ident"] =>
+    let segs ← (← arrOf "ident" (← get "ident")).mapM segment
+    if segs.isEmpty then throw "binding tree: empty ident" else pure (.var (".".intercalate segs))
+  | ["neg"] => pure (.neg (← ofJson (← get "neg")))
+  | ["binop", "l", "r"] =>
+    let op ← strOf "binop" (← get "binop")
+    unless binops.contains op do throw s!"binding tree: binop `{op}`"
+    pure (.binop op (← ofJson (← get "l")) (← ofJson (← get "r")))
+  | ["args", "call"] =>
+    let f ← strOf "call" (← get "call")
+    unless calls.contains f do throw s!"binding tree: call `{f}`"
+    pure (.call f (← (← arrOf "args" (← get "args")).mapM ofJson))
+  | ["cmp", "l", "r"] =>
+    let op ← strOf "cmp" (← get "cmp")
+    unless cmps.contains op do throw s!"binding tree: cmp `{op}`"
+    pure (.cmp op (← ofJson (← get "l")) (← ofJson (← get "r")))
+  | ["and"] => pure (.and (← (← arrOf "and" (← get "and")).mapM ofJson))
+  | ["disjoint"] => pure (.disjoint (← (← arrOf "disjoint" (← get "disjoint")).mapM (strOf "disjoint name")))
+  | _ => throw s!"binding tree: unknown node with keys {ks}: {j.compress}"
 
 /-! ## Values -/
 
@@ -150,15 +124,14 @@ partial def eval (env : Env) (dis : Disjoint) : Ex → Except String V
     match ← eval env dis a with
     | .q x d => pure (.q (-x) d)
     | .b _ => throw "negation of a truth value"
-  | .not a => do
-    match ← eval env dis a with
-    | .b v => pure (.b !v)
-    | .q .. => throw "`!` of a number"
-  | .call "disjoint" args => do
-    let names ← args.mapM fun
-      | .var n => pure n
-      | e => throw s!"disjoint of a non-name {repr e}"
-    pure (.b (← dis names))
+  | .disjoint names => do pure (.b (← dis names))
+  | .and xs => do
+    let mut r := true
+    for x in xs do
+      match ← eval env dis x with
+      | .b v => r := r && v
+      | .q .. => throw "`and` of a number"
+    pure (.b r)
   | .call "ceil" [a] => do
     match ← eval env dis a with
     | .q x d => pure (.int (ceilDiv x d))
@@ -167,14 +140,10 @@ partial def eval (env : Env) (dis : Disjoint) : Ex → Except String V
     match f, ← eval env dis a, ← eval env dis b with
     | "min", .q x dx, .q y dy => pure (if x * dy ≤ y * dx then .q x dx else .q y dy)
     | "max", .q x dx, .q y dy => pure (if x * dy ≥ y * dx then .q x dx else .q y dy)
-    | _, _, _ => throw s!"unsupported call {f}"
-  | .call f _ => throw s!"unsupported call {f}"
-  | .bin op a b => do
-    let x ← eval env dis a
-    let y ← eval env dis b
-    match op, x, y with
-    | "&&", .b u, .b v => pure (.b (u && v))
-    | "||", .b u, .b v => pure (.b (u || v))
+    | _, _, _ => throw s!"call {f} on these arguments"
+  | .call f _ => throw s!"call {f} with this many arguments"
+  | .binop op a b => do
+    match op, ← eval env dis a, ← eval env dis b with
     | "+", .q a da, .q b db => pure (.q (a * db + b * da) (da * db))
     | "-", .q a da, .q b db => pure (.q (a * db - b * da) (da * db))
     | "*", .q a da, .q b db => pure (.q (a * b) (da * db))
@@ -182,12 +151,13 @@ partial def eval (env : Env) (dis : Disjoint) : Ex → Except String V
       if b == 0 then throw "division by zero"
       else if b > 0 then pure (.q (a * db) (da * b.toNat)) else pure (.q (-(a * db)) (da * (-b).toNat))
     | "%", .q a 1, .q b 1 => if b == 0 then throw "% by zero" else pure (.int (a % b))
+    | o, _, _ => throw s!"binop {o} on these operands"
+  | .cmp op a b => do
+    match op, ← eval env dis a, ← eval env dis b with
     | "==", .b u, .b v => pure (.b (u == v))
     | "!=", .b u, .b v => pure (.b (u != v))
-    | o, .q a da, .q b db =>
-      if ["<", "<=", ">", ">=", "==", "!="].contains o then pure (.b (cmpQ o a da b db))
-      else throw s!"operator {o} on these operands"
-    | o, _, _ => throw s!"operator {o} on these operands"
+    | o, .q a da, .q b db => pure (.b (cmpQ o a da b db))
+    | o, _, _ => throw s!"cmp {o} on these operands"
 
 /-- A truth value, or a failure. -/
 def evalBool (env : Env) (dis : Disjoint) (e : Ex) : Except String Bool := do
@@ -202,45 +172,54 @@ def evalNat (env : Env) (dis : Disjoint) (e : Ex) : Except String Nat := do
   | .q x d => if x ≥ 0 && x % d == 0 then pure (x / d).toNat else throw "non-integer value"
   | .b _ => throw "expected a number"
 
-/-- An expression as text (fully parenthesized). -/
+/-- A tree as text for messages (fully parenthesized). -/
 partial def Ex.text : Ex → String
   | .num n => toString n
   | .var n => n
   | .neg a => "-" ++ a.text
-  | .not a => "!" ++ a.text
-  | .bin op a b => "(" ++ a.text ++ " " ++ op ++ " " ++ b.text ++ ")"
+  | .binop op a b | .cmp op a b => "(" ++ a.text ++ " " ++ op ++ " " ++ b.text ++ ")"
   | .call f args => f ++ "(" ++ ", ".intercalate (args.map Ex.text) ++ ")"
+  | .and xs => "(" ++ " && ".intercalate (xs.map Ex.text) ++ ")"
+  | .disjoint ns => "disjoint(" ++ ", ".intercalate ns ++ ")"
 
-/-- The names an expression reads. -/
+/-- The names a tree reads. -/
 partial def names : Ex → List String
   | .num _ => []
   | .var n => [n]
-  | .neg a | .not a => names a
-  | .bin _ a b => names a ++ names b
-  | .call _ args => args.flatMap names
+  | .neg a => names a
+  | .binop _ a b | .cmp _ a b => names a ++ names b
+  | .call _ args | .and args => args.flatMap names
+  | .disjoint ns => ns
 
-/-- Integer literals an expression contains. -/
+/-- Integer literals a tree contains. -/
 partial def literals : Ex → List Nat
   | .num n => [n]
-  | .var _ => []
-  | .neg a | .not a => literals a
-  | .bin _ a b => literals a ++ literals b
-  | .call _ args => args.flatMap literals
+  | .var _ | .disjoint _ => []
+  | .neg a => literals a
+  | .binop _ a b | .cmp _ a b => literals a ++ literals b
+  | .call _ args | .and args => args.flatMap literals
 
-/-- Lean text of a Bool-valued (`bool = true`) or Nat-valued expression over shape fields, for a
+/-- Lean text of a Bool-valued (`bool = true`) or Nat-valued tree over shape fields, for a
     generated definition. `field` maps a name to its Lean text; `-` and `/` (whose Nat meaning
-    differs from the rational one), calls and names it refuses fail. -/
+    differs from the rational one), `neg`, calls, `disjoint` and names it refuses fail. -/
 partial def toLean (field : String → Except String String) : Ex → Except String String
   | .num n => pure s!"{n}"
   | .var n => field n
-  | .not a => do pure s!"(!{← toLean field a})"
-  | .bin op a b => do
+  | .and xs => do
+    let parts ← xs.mapM (toLean field)
+    pure (if parts.isEmpty then "true" else "(" ++ " && ".intercalate parts ++ ")")
+  | .binop op a b => do
     let x ← toLean field a
     let y ← toLean field b
     match op with
-    | "&&" | "||" | "+" | "*" | "%" | "==" | "!=" => pure s!"({x} {op} {y})"
-    | "<" | "<=" | ">" | ">=" => pure s!"(decide ({x} {op} {y}))"
-    | _ => throw s!"operator {op} has no Lean rendering"
-  | e => throw s!"no Lean rendering of {repr e}"
+    | "+" | "*" | "%" => pure s!"({x} {op} {y})"
+    | _ => throw s!"binop {op} has no Lean rendering"
+  | .cmp op a b => do
+    let x ← toLean field a
+    let y ← toLean field b
+    match op with
+    | "==" | "!=" => pure s!"({x} {op} {y})"
+    | _ => pure s!"(decide ({x} {op} {y}))"
+  | e => throw s!"no Lean rendering of {e.text}"
 
 end Llvmlean.Expr

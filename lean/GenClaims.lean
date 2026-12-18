@@ -142,7 +142,7 @@ def main (args : List String) : IO UInt32 := do
         qsFunc := Gen.Pairs.qsFunc gp, mlxFunc := Gen.Pairs.mlxFunc gp,
         qsLaunch := Gen.Pairs.qsLaunch gp, mlxLaunch := Gen.Pairs.mlxLaunch gp, check := Equiv.check }
       let (lsizeMax, boundSource) := Cases.lsizeBound dev.maxThreads runner.qsFunc runner.mlxFunc
-      let k : Cases.Consts := { lsizeMax, scopeLimit := plan.scopeLimit }
+      let k : Cases.Consts := { scopeLimit := plan.scopeLimit }
       let si := spreadInput plan p lsizeMax mCap
       let bases := basePoints p si k
       let shapes := Cases.dedupShapes
@@ -203,6 +203,10 @@ def main (args : List String) : IO UInt32 := do
       ("device_id", dev.deviceId), ("chip", dev.chip), ("gpu_family", dev.gpuFamily),
       ("driver_version", dev.driverVersion), ("max_threads_per_group", (dev.maxThreads : Json)),
       ("max_threads_per_group_provenance", "metal")]),
+    ("bindings", Json.arr (plans.map fun pl =>
+      let file := pl.family ++ Binding.exportSuffix
+      Json.mkObj [("family", pl.family), ("file", file), ("sha256", (files.lookup file).getD ""),
+        ("source", pl.source), ("source_sha256", pl.sourceSha)]).toArray),
     ("pairs", Json.arr pairsJson.toArray),
     ("skipped_entries", Json.arr (plans.flatMap fun pl => pl.skipped.map fun (k, w) =>
       Json.mkObj [("entry", k), ("why", w)]).toArray),

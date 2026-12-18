@@ -114,16 +114,13 @@ def dedupShapes (ss : List Shape) : List Shape :=
 
 /-! ## Evaluating binding expressions at a shape -/
 
-/-- What binding expressions read besides the shape: the pair's `lsize` bound (the MLX
-    pipeline's thread limit) and the scope constant. -/
+/-- What binding trees read besides the shape: the scope constant. -/
 structure Consts where
-  lsizeMax : Nat
   scopeLimit : Nat
   deriving Repr
 
-/-- Names an expression may read at a shape: `p.<shape field>`, `tgid`, `scope_limit`, the MLX
-    thread limit (the pair's `lsize` bound) and the threadgroup's other dimensions (the
-    interpreter's threadgroup is one-dimensional). -/
+/-- Names a tree may read at a shape: `p.<shape field>`, `tgid` and `scope_limit`. Any other
+    name is refused. -/
 def env (k : Consts) (s : Shape) : Expr.Env := fun n =>
   match n.splitOn "." with
   | [_, f] => match s.get? f with
@@ -132,9 +129,7 @@ def env (k : Consts) (s : Shape) : Expr.Env := fun n =>
   | _ => match n with
     | "tgid" => pure (.int s.tgid)
     | "scope_limit" => pure (.int k.scopeLimit)
-    | "mlx_max_total_threads_per_threadgroup" => pure (.int k.lsizeMax)
-    | "threadgroup_dim_y" | "threadgroup_dim_z" => pure (.int 1)
-    | _ => throw s!"UNSUPPORTED: name `{n}` in a binding expression"
+    | _ => throw s!"UNSUPPORTED: name `{n}` in a binding tree"
 
 /-- `disjoint` where no launch is at hand (domains, `lsize_expr`). -/
 def noDisjoint : Expr.Disjoint := fun _ => throw "UNSUPPORTED: disjoint outside a precondition"
