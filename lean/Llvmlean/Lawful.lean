@@ -34,6 +34,22 @@ Each field is a named `Prop` with a `Decidable` instance; the RefModel different
   other than `+0` (`OnlyLane`) is that lane's value, for `IsRes a` and `NonNeg a`. It holds for
   every order of the additions.
 - `broadcast` (L5): `LawBroadcast`: `simd_broadcast` from an active lane `k` is lane `k`'s value.
+
+## The check
+
+`check_law` runs both kernels on the free model, as `check` does, and compares the writable
+buffers after `norm` has rewritten every term in them. `norm` works bottom up: it normalises the
+arguments of a node, then tries these rules once at the node. A side condition is decided on the
+term by the lattice `isResT` / `nnT` (the term forms of `IsRes` / `NonNeg`), never on a value.
+- R1 (L1): `x * 1.0 → x` when `isResT x`.
+- R2 (L2): `fmuladd(+0, +0, a) → a` when `isResT a` and `nnT a`.
+- R3 (L4 with L3): `simd_sum` → `a` when `a` is the only argument that is not the literal `+0`,
+  every argument is an active lane, and `isResT a` and `nnT a`.
+- R4 (L5): `simd_broadcast` from lane `k` → lane `k`'s term, when lane `k` is active.
+
+`norm_sound` proves `eval V ι (norm t) = eval V ι t` in every lawful model, one lemma per rule
+(`rewrite_sound`). `check_sound_lawful` follows from it, `run_eval` and `writableBuffers_map`.
+`check_law_of_check`: every pair `check` proves, `check_law` proves too.
 -/
 
 namespace Llvmlean.Lawful
@@ -128,18 +144,469 @@ def LawfulPairEquivClaim (f g : Func) (lf lg : Launch FT) : Prop :=
       writableBuffers m₁ (lf.map (eval V.toValueModel ι)) =
         writableBuffers m₂ (lg.map (eval V.toValueModel ι))
 
-/-- The all-models claim implies the lawful one: the lawful claim is the weaker. -/
+/-- The all-models claim implies the lawful one: the lawful claim is the weaker. (Not used by
+    `check_sound_lawful`, which goes through `norm_sound`.) -/
 theorem all_models_implies_lawful {f g : Func} {lf lg : Launch FT}
     (h : PairEquivClaim f g lf lg) : LawfulPairEquivClaim f g lf lg :=
   fun F V ι => h F V.toValueModel ι
 
-/-- The lawful check. For now it is `check`; the normalisation pass with the four rewrite rules
-    comes next. -/
+/-! ## Induction over terms
+
+`FT` nests its arguments in a `List`, so the plain recursor has two motives. `ft_ind` gives the
+one-motive form: prove the property of a term from the property of its arguments. -/
+
+/-- The arguments of a term. -/
+def kids : FT → List FT
+  | .node _ args => args
+
+mutual
+theorem ft_ind {P : FT → Prop} (step : ∀ x, (∀ a ∈ kids x, P a) → P x) : ∀ x, P x
+  | .node hd args => step (.node hd args) (ft_indList step args)
+
+theorem ft_indList {P : FT → Prop} (step : ∀ x, (∀ a ∈ kids x, P a) → P x) :
+    ∀ xs : List FT, ∀ a ∈ xs, P a
+  | [], a, ha => by simp at ha
+  | x :: xs, a, ha => by
+    cases ha with
+    | head => exact ft_ind step x
+    | tail _ ha => exact ft_indList step xs a ha
+end
+
+theorem eval_lit (V : ValueModel F) (ι : Nat → Nat → F) (t : FTy) (b : Nat) :
+    eval V ι (.node (.lit t b) []) = V.lit t b := by
+  rw [eval_node]; rfl
+
+/-! ## The term lattice
+
+Two facts about a term, decided on the term alone (never on a value): `isResT t x` says `x` is an
+arithmetic op of type `t` or a regular literal, so its value satisfies `IsRes` in every value
+model; `nnT t x` says `x` is built the way `NonNeg` is, so its value is never `-0`. Neither needs
+a law. -/
+
+/-- `x` is an arithmetic op of type `t` (`fadd`, `fsub`, `fmul`, `fdiv`, `rsqrt`, `fmuladd`,
+    `simd_sum`) or a regular literal of `t`. A raw input is not. -/
+def isResT (t : FTy) : FT → Bool
+  | .node (.bin _ t') [_, _] => t' == t
+  | .node (.call (.rsqrt t')) [_] => t' == t
+  | .node (.call (.fmuladd t')) [_, _, _] => t' == t
+  | .node (.simdSum t' _) _ => t' == t
+  | .node (.lit t' bits) [] => t' == t && litRegular t bits
+  | _ => false
+
+mutual
+/-- `x` is `+0` or positive (or NaN), never `-0`: a non-negative literal, `fmuladd x x a`,
+    `a + b` or `a * b` with `a`, `b` non-negative, or a `simd_sum` of non-negative lanes. -/
+def nnT (t : FTy) : FT → Bool
+  | .node (.lit t' bits) [] => t' == t && litNonNeg t bits
+  | .node (.call (.fmuladd t')) [x, x', a] => t' == t && x == x' && nnT t a
+  | .node (.bin .fadd t') [a, b] => t' == t && nnT t a && nnT t b
+  | .node (.bin .fmul t') [a, b] => t' == t && nnT t a && nnT t b
+  | .node (.simdSum t' _) xs => t' == t && nnTList t xs
+  | _ => false
+
+/-- Every term of the list is `nnT t`. -/
+def nnTList (t : FTy) : List FT → Bool
+  | [] => true
+  | x :: xs => nnT t x && nnTList t xs
+end
+
+theorem isResT_sound (V : ValueModel F) (ι : Nat → Nat → F) {t : FTy} {x : FT}
+    (h : isResT t x = true) : IsRes V t (eval V ι x) := by
+  unfold isResT at h
+  split at h
+  next op t' a b =>
+    rw [beq_iff_eq] at h; subst h
+    rw [eval_node]; exact IsRes.bin op _ (eval V ι a) (eval V ι b)
+  next t' a =>
+    rw [beq_iff_eq] at h; subst h
+    rw [eval_node]; exact IsRes.rsqrt _ (eval V ι a)
+  next t' a b c =>
+    rw [beq_iff_eq] at h; subst h
+    rw [eval_node]; exact IsRes.fmuladd _ (eval V ι a) (eval V ι b) (eval V ι c)
+  next t' act xs =>
+    rw [beq_iff_eq] at h; subst h
+    rw [eval_node]; exact IsRes.simdSum _ _
+  next t' bits =>
+    simp only [Bool.and_eq_true, beq_iff_eq] at h
+    obtain ⟨rfl, hb⟩ := h
+    rw [eval_lit]; exact IsRes.lit _ bits hb
+  next => simp at h
+
+theorem nnTList_all {t : FTy} : ∀ {xs : List FT}, nnTList t xs = true → ∀ y ∈ xs, nnT t y = true
+  | [], _, y, hy => by simp at hy
+  | x :: xs, h, y, hy => by
+    simp only [nnTList, Bool.and_eq_true] at h
+    cases hy with
+    | head => exact h.1
+    | tail _ hy => exact nnTList_all h.2 y hy
+
+/-- Every lane value of a rebuilt collective is one of the active arguments. -/
+theorem mem_of_rebuild {α : Type} {v : α} :
+    ∀ {act : List Bool} {ys : List α}, some v ∈ rebuild act ys → v ∈ ys
+  | [], _, h => by simp [rebuild] at h
+  | true :: bs, y :: ys, h => by
+    simp only [rebuild] at h
+    cases h with
+    | head => simp
+    | tail _ h => exact List.mem_cons_of_mem _ (mem_of_rebuild h)
+  | true :: bs, [], h => by
+    simp only [rebuild] at h
+    cases h with
+    | tail _ h => exact mem_of_rebuild h
+  | false :: bs, ys, h => by
+    simp only [rebuild] at h
+    cases h with
+    | tail _ h => exact mem_of_rebuild h
+
+theorem nnT_sound (V : ValueModel F) (ι : Nat → Nat → F) (t : FTy) :
+    ∀ x, nnT t x = true → NonNeg V t (eval V ι x) := by
+  refine ft_ind (fun x ih h => ?_)
+  unfold nnT at h
+  split at h
+  next t' bits =>
+    simp only [Bool.and_eq_true, beq_iff_eq] at h
+    obtain ⟨rfl, hb⟩ := h
+    rw [eval_lit]; exact NonNeg.lit _ bits hb
+  next t' y y' a =>
+    simp only [Bool.and_eq_true, beq_iff_eq] at h
+    obtain ⟨⟨rfl, rfl⟩, ha⟩ := h
+    rw [eval_node]
+    exact NonNeg.fmaSq _ (eval V ι y) (eval V ι a) (ih a (by simp [kids]) ha)
+  next t' a b =>
+    simp only [Bool.and_eq_true, beq_iff_eq] at h
+    obtain ⟨⟨rfl, ha⟩, hb⟩ := h
+    rw [eval_node]
+    exact NonNeg.add _ _ _ (ih a (by simp [kids]) ha) (ih b (by simp [kids]) hb)
+  next t' a b =>
+    simp only [Bool.and_eq_true, beq_iff_eq] at h
+    obtain ⟨⟨rfl, ha⟩, hb⟩ := h
+    rw [eval_node]
+    exact NonNeg.mul _ _ _ (ih a (by simp [kids]) ha) (ih b (by simp [kids]) hb)
+  next t' act xs =>
+    simp only [Bool.and_eq_true, beq_iff_eq] at h
+    obtain ⟨rfl, hxs⟩ := h
+    rw [eval_node]
+    refine NonNeg.simdSum _ _ (fun v hv => ?_)
+    obtain ⟨y, hy, rfl⟩ := List.mem_map.mp (mem_of_rebuild hv)
+    exact ih y hy (nnTList_all hxs y hy)
+  next => simp at h
+
+/-! ## The rewrite rules
+
+`norm` normalises the arguments first, then tries the rules once at the node, on the normalised
+arguments. Each rule's side condition is one `Bool`, decided on terms by the lattice above. -/
+
+/-- The literal `+0` of `t`. -/
+def zeroT (t : FTy) : FT := .node (.lit t 0) []
+
+/-- The literal `1.0` of `t`. -/
+def oneT (t : FTy) : FT := .node (.lit t (oneBits t)) []
+
+/-- R1 (L1), `x * 1.0 → x`: `x` is an op result or a regular literal. -/
+def r1Cond (t : FTy) (x : FT) : Bool :=
+  isResT t x
+
+/-- R2 (L2), `fmuladd(+0, +0, a) → a`: `a` is an op result or a regular literal, and never `-0`. -/
+def r2Cond (t : FTy) (a : FT) : Bool :=
+  isResT t a &&
+  nnT t a
+
+/-- R3 (L4 with L3), `simd_sum [.., +0, a, +0, ..] → a`. `a` is the first argument that is not
+    the literal `+0` and `rest` the other such arguments. -/
+def r3Cond (t : FTy) (act : List Bool) (xs : List FT) (a : FT) (rest : List FT) : Bool :=
+  rest.isEmpty &&                  -- exactly one argument is not `+0`
+  xs.length == act.count true &&   -- every argument is an active lane
+  isResT t a &&                    -- `a` is an op result or a regular literal
+  nnT t a                          -- `a` is never `-0`
+
+/-- R3: the lane value `simd_sum` reduces to, when its side condition holds. -/
+def r3Pick (t : FTy) (act : List Bool) (xs : List FT) : Option FT :=
+  match xs.filter (· != zeroT t) with
+  | a :: rest => if r3Cond t act xs a rest then some a else none
+  | [] => none
+
+/-- R4 (L5), `simd_broadcast_k → lane k`: the term of lane `k`, when lane `k` is active. -/
+def r4Lane (act : List Bool) (xs : List FT) (k : Nat) : Option FT :=
+  match (rebuild act xs)[k]? with
+  | some (some u) => some u
+  | _ => none
+
+/-- The rules at one node: the term the node rewrites to, if a rule fires. -/
+def rewrite : Head → List FT → Option FT
+  | .bin .fmul t, [x, one] => if one == oneT t && r1Cond t x then some x else none
+  | .call (.fmuladd t), [z, z', a] =>
+    if z == zeroT t && z' == zeroT t && r2Cond t a then some a else none
+  | .simdSum t act, xs => r3Pick t act xs
+  | .simdBroadcast _ k act, xs => r4Lane act xs k
+  | _, _ => none
+
+/-- A node after the rules: the rewritten term, or the node itself. -/
+def step (hd : Head) (args : List FT) : FT :=
+  match rewrite hd args with
+  | some u => u
+  | none => .node hd args
+
+mutual
+/-- Bottom-up normalisation: the arguments first, then the rules at the node once. -/
+def norm : FT → FT
+  | .node hd args => step hd (normList args)
+
+def normList : List FT → List FT
+  | [] => []
+  | x :: xs => norm x :: normList xs
+end
+
+theorem normList_eq : ∀ xs, normList xs = xs.map norm
+  | [] => by simp [normList]
+  | x :: xs => by simp [normList, normList_eq xs]
+
+theorem norm_node (hd : Head) (args : List FT) : norm (.node hd args) = step hd (args.map norm) := by
+  rw [norm, normList_eq]
+
+/-! ## Soundness of the rules -/
+
+theorem filter_eq_cons {α : Type} (p : α → Bool) : ∀ (xs : List α) {a : α} {rest : List α},
+    xs.filter p = a :: rest →
+      ∃ pre post, xs = pre ++ a :: post ∧ (∀ y ∈ pre, p y = false) ∧ post.filter p = rest
+  | [], _, _, h => by simp at h
+  | x :: xs, a, rest, h => by
+    cases hx : p x
+    · rw [List.filter_cons_of_neg (by simp [hx])] at h
+      obtain ⟨pre, post, e, hpre, hpost⟩ := filter_eq_cons p xs h
+      refine ⟨x :: pre, post, by simp [e], ?_, hpost⟩
+      intro y hy
+      cases hy with
+      | head => exact hx
+      | tail _ hy => exact hpre y hy
+    · rw [List.filter_cons_of_pos hx] at h
+      cases h
+      exact ⟨[], xs, rfl, by simp, rfl⟩
+
+theorem filter_eq_nil {α : Type} (p : α → Bool) :
+    ∀ (xs : List α), xs.filter p = [] → ∀ y ∈ xs, p y = false
+  | [], _, y, hy => by simp at hy
+  | x :: xs, h, y, hy => by
+    cases hx : p x
+    · rw [List.filter_cons_of_neg (by simp [hx])] at h
+      cases hy with
+      | head => exact hx
+      | tail _ hy => exact filter_eq_nil p xs h y hy
+    · rw [List.filter_cons_of_pos hx] at h
+      cases h
+
+theorem rebuild_map_args {α β : Type} (g : α → β) :
+    ∀ (act : List Bool) (xs : List α), rebuild act (xs.map g) = (rebuild act xs).map (Option.map g)
+  | [], _ => rfl
+  | true :: bs, x :: xs => by simp [rebuild, rebuild_map_args g bs xs]
+  | true :: bs, [] => by simpa [rebuild] using rebuild_map_args g bs []
+  | false :: bs, xs => by simp [rebuild, rebuild_map_args g bs xs]
+
+/-- Rebuilt lanes from arguments that all equal `z` are inactive or hold `z`. -/
+theorem rebuild_all {α : Type} (z : α) : ∀ (act : List Bool) (xs : List α), (∀ y ∈ xs, y = z) →
+    ∀ j, j < (rebuild act xs).length →
+      (rebuild act xs)[j]? = some none ∨ (rebuild act xs)[j]? = some (some z)
+  | [], _, _, j, hj => by simp [rebuild] at hj
+  | true :: bs, x :: xs, h, 0, _ => by simp [rebuild, h x (by simp)]
+  | true :: bs, x :: xs, h, j + 1, hj => by
+    simp only [rebuild, List.length_cons, List.getElem?_cons_succ] at hj ⊢
+    exact rebuild_all z bs xs (fun y hy => h y (by simp [hy])) j (by omega)
+  | true :: bs, [], _, 0, _ => by simp [rebuild]
+  | true :: bs, [], h, j + 1, hj => by
+    simp only [rebuild, List.length_cons, List.getElem?_cons_succ] at hj ⊢
+    exact rebuild_all z bs [] h j (by omega)
+  | false :: bs, _, _, 0, _ => by simp [rebuild]
+  | false :: bs, xs, h, j + 1, hj => by
+    simp only [rebuild, List.length_cons, List.getElem?_cons_succ] at hj ⊢
+    exact rebuild_all z bs xs h j (by omega)
+
+/-- Arguments `pre ++ a :: post`, with every other argument `z` and every argument an active lane:
+    the rebuilt lanes hold `a` at one lane `i` and are inactive or `z` everywhere else. -/
+theorem rebuild_only {α : Type} (z a : α) : ∀ (act : List Bool) (pre post : List α),
+    (∀ y ∈ pre, y = z) → (∀ y ∈ post, y = z) → (pre ++ a :: post).length ≤ act.count true →
+    ∃ i, (rebuild act (pre ++ a :: post))[i]? = some (some a) ∧
+      ∀ j, j < (rebuild act (pre ++ a :: post)).length → j ≠ i →
+        (rebuild act (pre ++ a :: post))[j]? = some none ∨
+          (rebuild act (pre ++ a :: post))[j]? = some (some z)
+  | [], pre, post, _, _, hl => by simp at hl <;> omega
+  | false :: bs, pre, post, hpre, hpost, hl => by
+    obtain ⟨i, hi, hj⟩ := rebuild_only z a bs pre post hpre hpost (by simpa using hl)
+    refine ⟨i + 1, by simpa [rebuild] using hi, ?_⟩
+    intro j hjl hji
+    cases j with
+    | zero => simp [rebuild]
+    | succ j =>
+      simp only [rebuild, List.length_cons, List.getElem?_cons_succ] at hjl ⊢
+      exact hj j (by omega) (by omega)
+  | true :: bs, [], post, _, hpost, _ => by
+    refine ⟨0, by simp [rebuild], ?_⟩
+    intro j hjl hji
+    cases j with
+    | zero => exact absurd rfl hji
+    | succ j =>
+      simp only [List.nil_append, rebuild, List.length_cons, List.getElem?_cons_succ] at hjl ⊢
+      exact rebuild_all z bs post hpost j (by omega)
+  | true :: bs, p :: pre, post, hpre, hpost, hl => by
+    obtain ⟨i, hi, hj⟩ := rebuild_only z a bs pre post (fun y hy => hpre y (by simp [hy])) hpost
+      (by simp at hl ⊢ <;> omega)
+    refine ⟨i + 1, by simpa [rebuild] using hi, ?_⟩
+    intro j hjl hji
+    cases j with
+    | zero => simp [rebuild, hpre p (by simp)]
+    | succ j =>
+      simp only [List.cons_append, rebuild, List.length_cons, List.getElem?_cons_succ] at hjl ⊢
+      exact hj j (by omega) (by omega)
+
+/-- Each rule's result evaluates like the redex, in every lawful model. -/
+theorem rewrite_sound (V : LawfulModel F) (ι : Nat → Nat → F) {hd : Head} {args : List FT}
+    {u : FT} (h : rewrite hd args = some u) :
+    eval V.toValueModel ι u = eval V.toValueModel ι (.node hd args) := by
+  unfold rewrite at h
+  split at h
+  next t x one =>
+    -- R1 by L1
+    split at h
+    next hc =>
+      simp only [r1Cond, Bool.and_eq_true, beq_iff_eq] at hc
+      obtain ⟨rfl, hx⟩ := hc
+      cases h
+      have law := V.mul_one t _ (isResT_sound V.toValueModel ι hx)
+      unfold LawMulOne at law
+      rw [eval_node]; simp only [List.map_cons, List.map_nil, oneT, eval_lit]
+      exact law.symm
+    next => cases h
+  next t z z' a =>
+    -- R2 by L2
+    split at h
+    next hc =>
+      simp only [r2Cond, Bool.and_eq_true, beq_iff_eq] at hc
+      obtain ⟨⟨rfl, rfl⟩, hr, hn⟩ := hc
+      have e := Option.some.inj h; subst e
+      have law := V.fma_zero t _ (isResT_sound V.toValueModel ι hr) (nnT_sound V.toValueModel ι t a hn)
+      unfold LawFmaZero at law
+      rw [eval_node]; simp only [List.map_cons, List.map_nil, zeroT, eval_lit]
+      exact law.symm
+    next => cases h
+  next _ t act =>
+    -- R3 by L4 (with L3)
+    unfold r3Pick at h
+    split at h
+    next a rest hf =>
+      split at h
+      next hc =>
+        simp only [r3Cond, Bool.and_eq_true, beq_iff_eq, List.isEmpty_iff] at hc
+        obtain ⟨⟨⟨rfl, hlen⟩, hr⟩, hn⟩ := hc
+        have e := Option.some.inj h; subst e
+        obtain ⟨pre, post, rfl, hpre, hpost⟩ := filter_eq_cons _ args hf
+        have hz : ∀ y, (y != zeroT t) = false → eval V.toValueModel ι y = V.toValueModel.lit t 0 := by
+          intro y hy
+          simp only [bne_eq_false_iff_eq] at hy
+          rw [hy, zeroT, eval_lit]
+        obtain ⟨i, hi, hj⟩ := rebuild_only (V.toValueModel.lit t 0) (eval V.toValueModel ι a) act
+          (pre.map (eval V.toValueModel ι)) (post.map (eval V.toValueModel ι))
+          (fun v hv => by
+            obtain ⟨y, hy, rfl⟩ := List.mem_map.mp hv
+            exact hz y (hpre y hy))
+          (fun v hv => by
+            obtain ⟨y, hy, rfl⟩ := List.mem_map.mp hv
+            exact hz y (filter_eq_nil _ post hpost y hy))
+          (by simp only [List.length_append, List.length_map, List.length_cons] at hlen ⊢; omega)
+        have law := V.simd_sum_one t _ i _ ⟨hi, hj⟩ (isResT_sound V.toValueModel ι hr)
+          (nnT_sound V.toValueModel ι t a hn)
+        unfold LawSimdSumOne at law
+        rw [eval_node, List.map_append, List.map_cons]
+        exact law.symm
+      next => cases h
+    next => cases h
+  next _ t k act =>
+    -- R4 by L5
+    unfold r4Lane at h
+    split at h
+    next u' hu =>
+      have e := Option.some.inj h; subst e
+      have law := V.broadcast t (rebuild act (args.map (eval V.toValueModel ι))) k
+        (eval V.toValueModel ι u') (by simp [rebuild_map_args, hu])
+      unfold LawBroadcast at law
+      rw [eval_node]
+      exact law.symm
+    next => cases h
+  next => cases h
+
+theorem step_sound (V : LawfulModel F) (ι : Nat → Nat → F) (hd : Head) (args : List FT) :
+    eval V.toValueModel ι (step hd args) = eval V.toValueModel ι (.node hd args) := by
+  unfold step
+  split
+  next u hu => exact rewrite_sound V ι hu
+  next => rfl
+
+/-- Normalising preserves the value in every lawful model. -/
+theorem norm_sound (V : LawfulModel F) (ι : Nat → Nat → F) (t : FT) :
+    eval V.toValueModel ι (norm t) = eval V.toValueModel ι t := by
+  refine ft_ind (P := fun t => eval V.toValueModel ι (norm t) = eval V.toValueModel ι t)
+    (fun x ih => ?_) t
+  cases x with
+  | node hd args =>
+    rw [norm_node, step_sound, eval_node, eval_node, List.map_map]
+    congr 1
+    apply List.map_congr_left
+    intro a ha
+    exact ih a ha
+
+/-! ## The lawful check -/
+
+/-- The buffers with `norm` applied to every term in them. -/
+def normBuffers (bs : List (List (Cell FT))) : List (List (Cell FT)) :=
+  bs.map (List.map (Cell.map norm))
+
+theorem normBuffers_eval (V : LawfulModel F) (ι : Nat → Nat → F) (bs : List (List (Cell FT))) :
+    (normBuffers bs).map (List.map (Cell.map (eval V.toValueModel ι))) =
+      bs.map (List.map (Cell.map (eval V.toValueModel ι))) := by
+  have hf : (eval V.toValueModel ι ∘ norm) = eval V.toValueModel ι := funext (norm_sound V ι)
+  unfold normBuffers
+  rw [List.map_map]
+  apply List.map_congr_left
+  intro b _
+  rw [Function.comp_apply, List.map_map]
+  apply List.map_congr_left
+  intro c _
+  rw [Function.comp_apply, Cell.map_comp', hf]
+
+/-- Both free runs succeed and leave every writable buffer with equal cells after `norm` (the
+    rewrite rules R1-R4) is applied to every term in them. -/
 def check_law (f g : Func) (lf lg : Launch FT) : Bool :=
-  check f g lf lg
+  match runFree f lf, runFree g lg with
+  | .ok m₁, .ok m₂ => decide (normBuffers (writableBuffers m₁ lf) = normBuffers (writableBuffers m₂ lg))
+  | _, _ => false
+
+/-- Every pair `check` proves, `check_law` proves: `norm` maps equal buffers to equal buffers. -/
+theorem check_law_of_check (f g : Func) (lf lg : Launch FT) (hc : check f g lf lg = true) :
+    check_law f g lf lg = true := by
+  unfold check at hc
+  unfold check_law
+  cases h1 : runFree f lf with
+  | error e => simp [h1] at hc
+  | ok m₁ =>
+    cases h2 : runFree g lg with
+    | error e => simp [h1, h2] at hc
+    | ok m₂ =>
+      simp only [h1, h2, decide_eq_true_eq] at hc
+      simp only [decide_eq_true_eq]
+      rw [hc]
 
 theorem check_sound_lawful (f g : Func) (lf lg : Launch FT) (hc : check_law f g lf lg = true) :
-    LawfulPairEquivClaim f g lf lg :=
-  all_models_implies_lawful (check_sound f g lf lg hc)
+    LawfulPairEquivClaim f g lf lg := by
+  intro F V ι
+  unfold check_law at hc
+  cases h1 : runFree f lf with
+  | error e => simp [h1] at hc
+  | ok m₁ =>
+    cases h2 : runFree g lg with
+    | error e => simp [h1, h2] at hc
+    | ok m₂ =>
+      simp only [h1, h2, decide_eq_true_eq] at hc
+      refine ⟨Mem.map (eval V.toValueModel ι) m₁, Mem.map (eval V.toValueModel ι) m₂,
+        run_eval _ ι f _ h1, run_eval _ ι g _ h2, ?_⟩
+      rw [writableBuffers_map, writableBuffers_map,
+        ← normBuffers_eval V ι (writableBuffers m₁ lf), ← normBuffers_eval V ι (writableBuffers m₂ lg),
+        hc]
 
 end Llvmlean.Lawful
