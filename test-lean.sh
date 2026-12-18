@@ -71,8 +71,10 @@ watch() {
     "$@" > "$log" 2>&1 &
     local pid=$! waited=0
     while kill -0 "$pid" 2> /dev/null; do
-        if ((waited >= 120)); then
+        if ((waited >= 60)); then
+            pkill -P "$pid" 2> /dev/null || true
             kill "$pid" 2> /dev/null || true
+            wait "$pid" 2> /dev/null || true
             echo "hung: $*" >> "$log"
             return 124
         fi
@@ -81,6 +83,7 @@ watch() {
     done
     wait "$pid"
 }
+fails=()
 for kind in copy symlink fifo dir; do
     for f in rms_norm.parsed.json quickdevice-probe.json SHA256SUMS; do
         bad=$work/pairs-$kind-${f//./-}
@@ -93,16 +96,19 @@ for kind in copy symlink fifo dir; do
             dir) rm "$bad/$f" && mkdir "$bad/$f" ;;
         esac
         rc=0
-        watch "$work/regular.log" lake exe l5-pairs "$bad" "$work/Pairs.lean" || rc=$?
+        log=$work/regular-$kind-${f//./-}.log
+        watch "$log" lake exe l5-pairs "$bad" "$work/Pairs.lean" || rc=$?
         if [[ $kind == copy ]]; then
-            [[ $rc -eq 0 ]] || { echo "l5-pairs refused a plain copy of pairs/" >&2; cat "$work/regular.log" >&2; exit 1; }
-        elif [[ $rc -eq 0 || $rc -eq 124 ]] || ! grep -q "not a regular file" "$work/regular.log"; then
-            echo "l5-pairs with $f as a $kind exited $rc without refusing it as not a regular file" >&2
-            cat "$work/regular.log" >&2
-            exit 1
+            [[ $rc -eq 0 ]] || fails+=("l5-pairs refused a plain copy of pairs/ ($f): $(tail -n 3 "$log")")
+        elif [[ $rc -eq 0 || $rc -eq 124 ]] || ! grep -q "not a regular file" "$log"; then
+            fails+=("l5-pairs with $f as a $kind exited $rc without refusing it as not a regular file: $(tail -n 3 "$log")")
         fi
     done
 done
+if ((${#fails[@]} > 0)); then
+    printf '%s\n' "${fails[@]}" >&2
+    exit 1
+fi
 echo "regular-file rule: a symlink, a FIFO and a directory are refused for each vendored input"
 # L5Test reads pairs/, theorems.json and l5-report.json, which lake does not track as inputs:
 # drop its build outputs and Gen's so every run checks the files on disk.
