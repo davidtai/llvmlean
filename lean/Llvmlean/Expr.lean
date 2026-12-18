@@ -87,6 +87,16 @@ partial def ofJson (j : Json) : Except String Ex := do
   | ["disjoint"] => pure (.disjoint (← (← arrOf "disjoint" (← get "disjoint")).mapM (strOf "disjoint name")))
   | _ => throw s!"binding tree: unknown node with keys {ks}: {j.compress}"
 
+/-- A tree as text for messages (fully parenthesized). -/
+partial def Ex.text : Ex → String
+  | .num n => toString n
+  | .var n => n
+  | .neg a => "-" ++ a.text
+  | .binop op a b | .cmp op a b => "(" ++ a.text ++ " " ++ op ++ " " ++ b.text ++ ")"
+  | .call f args => f ++ "(" ++ ", ".intercalate (args.map Ex.text) ++ ")"
+  | .and xs => "(" ++ " && ".intercalate (xs.map Ex.text) ++ ")"
+  | .disjoint ns => "disjoint(" ++ ", ".intercalate ns ++ ")"
+
 /-! ## Values -/
 
 /-- An exact rational `num / den` (`den > 0`), or a truth value. -/
@@ -142,15 +152,20 @@ partial def eval (env : Env) (dis : Disjoint) : Ex → Except String V
     | "max", .q x dx, .q y dy => pure (if x * dy ≥ y * dx then .q x dx else .q y dy)
     | _, _, _ => throw s!"call {f} on these arguments"
   | .call f _ => throw s!"call {f} with this many arguments"
-  | .binop op a b => do
-    match op, ← eval env dis a, ← eval env dis b with
+  | .binop op l r => do
+    match op, ← eval env dis l, ← eval env dis r with
     | "+", .q a da, .q b db => pure (.q (a * db + b * da) (da * db))
     | "-", .q a da, .q b db => pure (.q (a * db - b * da) (da * db))
     | "*", .q a da, .q b db => pure (.q (a * b) (da * db))
     | "/", .q a da, .q b db =>
       if b == 0 then throw "division by zero"
       else if b > 0 then pure (.q (a * db) (da * b.toNat)) else pure (.q (-(a * db)) (da * (-b).toNat))
-    | "%", .q a 1, .q b 1 => if b == 0 then throw "% by zero" else pure (.int (a % b))
+    -- A negative divisor is refused: Lean's `%` and the exporter's (Python's floor mod) agree
+    -- for positive divisors only.
+    | "%", .q a 1, .q b 1 =>
+      if b == 0 then throw s!"% by zero in {(Ex.binop op l r).text}"
+      else if b < 0 then throw s!"% by a negative divisor in {(Ex.binop op l r).text}"
+      else pure (.int (a % b))
     | o, _, _ => throw s!"binop {o} on these operands"
   | .cmp op a b => do
     match op, ← eval env dis a, ← eval env dis b with
@@ -171,16 +186,6 @@ def evalNat (env : Env) (dis : Disjoint) (e : Ex) : Except String Nat := do
   | .q x 1 => if x ≥ 0 then pure x.toNat else throw "negative value"
   | .q x d => if x ≥ 0 && x % d == 0 then pure (x / d).toNat else throw "non-integer value"
   | .b _ => throw "expected a number"
-
-/-- A tree as text for messages (fully parenthesized). -/
-partial def Ex.text : Ex → String
-  | .num n => toString n
-  | .var n => n
-  | .neg a => "-" ++ a.text
-  | .binop op a b | .cmp op a b => "(" ++ a.text ++ " " ++ op ++ " " ++ b.text ++ ")"
-  | .call f args => f ++ "(" ++ ", ".intercalate (args.map Ex.text) ++ ")"
-  | .and xs => "(" ++ " && ".intercalate (xs.map Ex.text) ++ ")"
-  | .disjoint ns => "disjoint(" ++ ", ".intercalate ns ++ ")"
 
 /-- The names a tree reads. -/
 partial def names : Ex → List String

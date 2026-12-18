@@ -807,6 +807,9 @@ pub const Translator = struct {
 
     /// The body of a kernel with the store-only attribute set (`module.KERNEL_ATTRS_STORE_ONLY`)
     /// has no `load`, `call`, `alloca` or global operand, so each attribute is true by form.
+    /// Every call the translator accepts names a global callee (indirect calls are refused), so
+    /// the global-operand condition already covers calls; the `call` condition is defense in
+    /// depth.
     fn checkStoreOnly(self: *Translator) Error!void {
         for (self.func.blocks) |b| for (b.insts) |inst| for (inst.toks) |t| {
             if (t.kind == .global or t.is(.word, "load") or t.is(.word, "call") or t.is(.word, "alloca"))

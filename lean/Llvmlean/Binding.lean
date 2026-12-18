@@ -77,12 +77,25 @@ def closed (what : String) (j : Json) (required : List String) (optional : List 
   for k in required do
     unless ks.contains k do throw s!"binding export: {what} has no `{k}`"
 
+/-- The binding an export of `family` (`<family>.parsed.json`) must be made from. -/
+def sourceOf (family : String) : String := s!"targets/bindings/{family}.json"
+
 /-- The whole export has the schema's form: closed objects at every level and a closed tree at
-    every expression. Any other form refuses the run. -/
-def checkSchema (j : Json) : Except String Unit := do
+    every expression; its `family` (the homology family) is a non-empty string, its
+    `source_sha256` a sha256, and its `source` the binding of the file's family (`family`, from
+    the file name). Any other form refuses the run. -/
+def checkSchema (family : String) (j : Json) : Except String Unit := do
   closed "the export" j ["schema", "source", "source_sha256", "family", "bindings"]
   let schema ← str j "schema"
   unless schema == exportSchema do throw s!"binding export: schema `{schema}`, not `{exportSchema}`"
+  let some hf := (j.getObjValAs? String "family").toOption | throw "binding export: `family` is not a string"
+  if hf.isEmpty then throw "binding export: `family` is empty"
+  let src ← str j "source"
+  unless src == sourceOf family do
+    throw s!"binding export: source `{src}` is not `{sourceOf family}`, the binding of the file's family `{family}`"
+  let sha ← str j "source_sha256"
+  unless sha.length == 64 && sha.all (fun c => c.isDigit || ('a' ≤ c && c ≤ 'f')) do
+    throw s!"binding export: source_sha256 `{sha}` is not a sha256"
   for (key, e) in ← entries (← field j "bindings") do
     let w := s!"entry `{key}`"
     closed w e ["qs_kernel", "mlx_kernel", "mlx_host_name", "domain", "launch_grid", "builtins", "variants"]
@@ -201,6 +214,8 @@ structure Plan where
   /-- The binding the export was made from, and its sha256, as the export records them. -/
   source : String
   sourceSha : String
+  /-- The export's homology family (`family`). -/
+  homologyFamily : String
   qs : Kernel
   /-- Alignment of the launch's base addresses: the largest alignment any access or parameter
       of the family's kernels requires. -/
@@ -576,7 +591,7 @@ def resolveVariant (entry vname : String) (e v : Json) (qs : Func) (mlx : Kernel
     must name one QS kernel. The scope constant is measured by the probe kernel (`scopeLimit`);
     the literal the domains state must equal it, else every variant is refused naming both. -/
 def resolve (family : String) (binding : Json) (kernels : List Kernel) : Except String Plan := do
-  checkSchema binding
+  checkSchema family binding
   let byName (n : String) := kernels.find? (·.func.name == n)
   let all ← entries (← field binding "bindings")
   let domains ← all.mapM fun (_, e) => do pure (tree "domain" (← field e "domain"))
@@ -610,7 +625,8 @@ def resolve (family : String) (binding : Json) (kernels : List Kernel) : Except 
   let some qs := qsK | unsupported s!"no entry of family {family} has both kernels extracted"
   let mlxFuncs := variants.filterMap fun v => (mlxOf v).map (·.func)
   let align := (qs.func :: mlxFuncs).foldl (fun a f => max a (Func.maxAlign f)) 1
-  pure { family, source := ← str binding "source", sourceSha := ← str binding "source_sha256", qs, align,
+  pure { family, source := ← str binding "source", sourceSha := ← str binding "source_sha256",
+         homologyFamily := ← str binding "family", qs, align,
          scopeLimit := limit, variants, skipped }
 
 /-! ## The device profile -/

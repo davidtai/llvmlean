@@ -59,6 +59,15 @@ def evalAt (e : Expr.Ex) (h : Nat) : Option Nat :=
 #guard evalAt (.binop "+" (.var "scope_limit") (.num 1)) 0 == some 4097
 #guard evalAt (.neg (.num 3)) 0 == none
 #guard evalAt (.binop "+" (.neg (.num 3)) (.num 4)) 0 == some 1
+-- `%` by a positive divisor is floor mod (Python's), also for a negative dividend; a negative
+-- divisor is refused, naming the expression, and so is a zero one.
+#guard evalAt (.binop "%" H (.num 4)) 6 == some 2
+#guard evalAt (.binop "%" (.neg (.num 3)) (.num 4)) 0 == some 1
+#guard evalAt (.binop "%" H (.neg (.num 4))) 6 == none
+#guard evalAt (.binop "%" H (.num 0)) 6 == none
+#guard match Expr.eval (Cases.env k0 { s0 with H := 6 }) Cases.noDisjoint (.binop "%" H (.neg (.num 4))) with
+  | .error m => m == "% by a negative divisor in (p.H % -4)"
+  | .ok _ => false
 #guard (Expr.toLean (Generate.fieldLean 4096)
     (.and [.cmp "<=" H (.var "scope_limit"), .cmp "==" (.binop "%" H (.num 4)) (.num 0)])).toOption
   == some "((decide (s.H <= 4096)) && ((s.H % 4) == 0))"
@@ -385,8 +394,19 @@ open Lean (Json) in
   unless (base.pairs.map (·.id)) == [ctorId looped, ctorId single] do
     throw (IO.userError s!"pairs: {base.pairs.map (·.id)}")
   unless (← pairPlan base single).variants.length == 4 do throw (IO.userError "single_row pair: 4 variants")
-  unless base.source == "targets/bindings/rms_norm.json" && base.sourceSha.length == 64 do
-    throw (IO.userError s!"source: {base.source} {base.sourceSha}")
+  unless base.source == "targets/bindings/rms_norm.json" && base.sourceSha.length == 64
+      && base.homologyFamily == "norm_rope_softmax" do
+    throw (IO.userError s!"source: {base.source} {base.sourceSha} {base.homologyFamily}")
+  -- The export's family is a non-empty string; its source is the binding of the file's family;
+  -- its source_sha256 is a sha256.
+  expectRunFails j ["family"] (fun _ => (3 : Nat)) "`family` is not a string"
+  expectRunFails j ["family"] (fun _ => Json.null) "`family` is not a string"
+  expectRunFails j ["family"] (fun _ => "") "`family` is empty"
+  expectRunFails j ["source"] (fun _ => "targets/bindings/layer_norm.json") "is not `targets/bindings/rms_norm.json`"
+  expectRunFails j ["source_sha256"] (fun _ => "3afe") "is not a sha256"
+  match Binding.resolve "layer_norm" j Gen.kernels with
+  | .ok _ => throw (IO.userError "an export resolved under another file family")
+  | .error e => unless contains e "the binding of the file's family `layer_norm`" do throw (IO.userError e)
   -- The export's trees are read as they are: the looped lsize_expr is the tree above.
   unless (getAt j ["bindings", loopedE, "launch_grid", "lsize_expr"] >>= (Expr.ofJson · |>.toOption)) == some lsizeTree do
     throw (IO.userError "the looped lsize_expr is not min(max(32 * ceil(p.H / 128), 32), 1024)")

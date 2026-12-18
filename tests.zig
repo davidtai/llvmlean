@@ -695,6 +695,11 @@ test "meaning table: the kernel's header, named metadata, globals and data layou
         .{ "  ret void\n}\nattributes #9", "  call void @air.wg.barrier(i32 2, i32 5, i32 1) #3\n  ret void\n}\nattributes #9" },
         .{ "  store i32 4096", "  %q = alloca i32, align 4\n  store i32 4096" },
     }) |r| try testing.expectError(error.Unsupported, termOf(a, try replace(a, store_only, &.{r}), "k"));
+    // A body that names a global (a threadgroup global the module defines), with no load, call or
+    // alloca, is refused; the same global, unnamed by the body, is accepted.
+    const with_global = try replace(a, store_only, &.{.{ "define void @k(", "@g = internal unnamed_addr addrspace(3) global i32 undef, align 4\ndefine void @k(" }});
+    _ = try termOf(a, with_global, "k");
+    try testing.expectError(error.Unsupported, termOf(a, try replace(a, with_global, &.{.{ "i32 addrspace(1)* %p, align 4", "i32 addrspace(3)* @g, align 4" }}), "k"));
     for ([_][2]S{
         .{ "local_unnamed_addr #0 {", "#0 {" },
         .{ "define void", "define internal void" },

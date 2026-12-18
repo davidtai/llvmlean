@@ -18,9 +18,13 @@ the files against `SHA256SUMS` before it runs the generator.
   closed type (`Llvmlean.Expr`) and evaluates them. It parses no binding text. The node set is
   closed: `num`, `ident`, `neg`, `binop` (`+ - * / %`), `call` (`min`, `max`, `ceil`), `cmp`
   (`== != < <= > >=`), `and`, `disjoint`. An unknown node, key or operator, at any level of the
-  export, refuses the run (`Binding.checkSchema`). A name a tree reads must be `p.<shape
-  field>`, `tgid` or `scope_limit` where it is evaluated; any other name makes the case
-  UNSUPPORTED.
+  export, refuses the run (`Binding.checkSchema`). The export's `family` (the homology family,
+  `norm_rope_softmax` here) must be a non-empty string, and its `source` must be the binding of
+  the file's family (`targets/bindings/rms_norm.json` for `rms_norm.parsed.json`). A name a
+  tree reads must be `p.<shape field>`, `tgid` or `scope_limit` where it is evaluated; any
+  other name makes the case UNSUPPORTED. `%` takes a positive divisor only, where Lean's `%`
+  and the exporter's floor mod agree; a negative one is an evaluation failure, which never
+  holds.
 - The generator uses the entries whose QS kernel (`qs_kernel`) and MLX kernel (`mlx_host_name`)
   are both extracted. Each (QS kernel, MLX kernel) is one pair, with id `<qs kernel>__<mlx AIR
   function name>`. Today these are `qs_rms_norm_mlx_bf16__rms_loopedbfloat16` (entry `looped`)

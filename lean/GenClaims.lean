@@ -206,7 +206,7 @@ def main (args : List String) : IO UInt32 := do
     ("bindings", Json.arr (plans.map fun pl =>
       let file := pl.family ++ Binding.exportSuffix
       Json.mkObj [("family", pl.family), ("file", file), ("sha256", (files.lookup file).getD ""),
-        ("source", pl.source), ("source_sha256", pl.sourceSha)]).toArray),
+        ("homology_family", pl.homologyFamily), ("source", pl.source), ("source_sha256", pl.sourceSha)]).toArray),
     ("pairs", Json.arr pairsJson.toArray),
     ("skipped_entries", Json.arr (plans.flatMap fun pl => pl.skipped.map fun (k, w) =>
       Json.mkObj [("entry", k), ("why", w)]).toArray),
