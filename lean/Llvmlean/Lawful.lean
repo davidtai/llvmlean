@@ -291,6 +291,13 @@ theorem nnT_sound (V : ValueModel F) (ι : Nat → Nat → F) (t : FTy) :
     exact ih y hy (nnTList_all hxs y hy)
   next => simp at h
 
+/-- Every `nnT` term is `isResT` (each `NonNeg` form is an op or a regular literal). So the
+    `isResT` conjunct of R2 and R3 never decides alone; it is kept because the law fields take
+    `IsRes` and `NonNeg` as separate hypotheses, each from its own lemma. -/
+theorem nnT_isResT {t : FTy} {x : FT} (h : nnT t x = true) : isResT t x = true := by
+  unfold nnT at h
+  split at h <;> simp_all [isResT, litNonNeg]
+
 /-! ## The rewrite rules
 
 `norm` normalises the arguments first, then tries the rules once at the node, on the normalised
