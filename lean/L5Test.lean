@@ -789,10 +789,14 @@ def manifestProblems (rows : List Json) (report : Json) : MetaM (List String) :=
     let some (_, sound, verdict) := claimKinds.find? fun (c, _, _) => ty.getAppFn.constName? == some c
       | out := out ++ [s!"{name}: type is not Gen.Pairs.PairClaim or Gen.Pairs.LawfulPairClaim"]; continue
     unless args.size == 2 do out := out ++ [s!"{name}: the claim does not have two arguments"]; continue
-    -- The proof applies the soundness theorem of the statement's kind.
-    let proofHead := (ci.value?.map (·.getAppFn.constName?)).join
-    unless proofHead == some sound do
-      out := out ++ [s!"{name}: proof head {proofHead} is not {sound}"]
+    -- The proof uses the soundness theorem of the statement's kind, and not the other kind's.
+    let other := (claimKinds.map (·.2.1)).filter (· != sound)
+    match ci.value? (allowOpaque := true) with
+    | some v =>
+      let used := v.getUsedConstants
+      unless used.contains sound && !other.any used.contains do
+        out := out ++ [s!"{name}: the proof does not use {sound} alone"]
+    | none => out := out ++ [s!"{name}: no proof term"]
     let pair := match args[0]!.constName? with
       | some n => n.getString!
       | none => ""
