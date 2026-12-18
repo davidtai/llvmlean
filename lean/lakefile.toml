@@ -1,5 +1,5 @@
 name = "llvmlean"
-defaultTargets = ["Llvmlean", "SemTest", "Gen", "RmsEval"]
+defaultTargets = ["Llvmlean", "SemTest", "Gen", "RmsEval", "EquivTest", "RefModelTest", "DiffTest"]
 
 [[lean_lib]]
 name = "Llvmlean"
@@ -14,3 +14,12 @@ name = "SemTest"
 
 [[lean_lib]]
 name = "RmsEval"
+
+[[lean_lib]]
+name = "EquivTest"
+
+[[lean_lib]]
+name = "RefModelTest"
+
+[[lean_lib]]
+name = "DiffTest"

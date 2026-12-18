@@ -121,4 +121,11 @@ def differs (a b : Except Err (List (Option FT))) : Bool :=
 #guard !written 256 (output qsRmsNormBf16 { qsLaunch 256 0x1000 with
   regions := (qsLaunch 256 0x1000).regions.set! 0 (buffer 252 0 0x1000) })
 
+open Llvmlean.Equiv in
+/-- The QS looped path and MLX `rms_looped` (H = 256) agree in every value model: `check` runs
+    compiled (`native_decide`), and `check_sound` turns it into the claim. Test only: the
+    library itself uses no `native_decide`. -/
+theorem rmsLoopedEquiv : PairEquivClaim qsRmsNormBf16 mlxRmsLoopedBf16 (qsLaunch 256 0x1002) (mlxLaunch 256) :=
+  check_sound _ _ _ _ (by native_decide)
+
 end RmsEval
