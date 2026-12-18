@@ -720,8 +720,11 @@ pub const AIR_BUILTIN_KEYS = [_]struct { S, u8 }{ .{ "air.arg_type_name", 1 }, .
 pub const AIR_KERNEL_FIELDS = [_]S{"air.max_work_group_size"};
 
 /// The keys of an `air.buffer` argument and how many values each takes. `location_index`,
-/// `address_space` and the access mode go into the binding; the sizes and names are checked
-/// for form only: the IR's own types give the layout.
+/// `address_space` and the access mode go into the binding. `arg_name`, `arg_type_name` and
+/// `struct_type_info` go into the argument description (`Func.argNames`, `argTypes`,
+/// `argFields`), which names the arguments for a launch generator; no term reads them. The
+/// sizes are checked for form only (`arg_type_size` also bounds the struct members): the IR's
+/// own types give the layout.
 pub const AIR_BUFFER_KEYS = [_]struct { S, u8 }{
     .{ "air.location_index", 2 },     .{ "air.address_space", 1 }, .{ "air.read", 0 },             .{ "air.write", 0 },
     .{ "air.read_write", 0 },         .{ "air.buffer_size", 1 },   .{ "air.arg_type_size", 1 },    .{ "air.arg_type_align_size", 1 },

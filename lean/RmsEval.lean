@@ -79,9 +79,6 @@ def report (a b : Except Err (List (Option FT))) : String :=
       | none => s!"first difference at out[{i}]"
     | some (i, _, _) => s!"first difference at out[{i}]: an element is missing"
 
-def buffers (f : Func) (l : Launch FT) : Except Err (List (List (Cell FT))) :=
-  (runFree f l).map (writableBuffers · l)
-
 def same (a b : Except Err (List (Option FT))) : Bool :=
   match a, b with
   | .ok x, .ok y => x == y

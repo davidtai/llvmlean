@@ -1,0 +1,458 @@
+/-
+  Reads a launch binding (`pairs/<family>.json`, schema `quicksilver/homology-binding/v1`) with
+  `Lean.Json`, and resolves each entry against the extracted kernels' `!air.kernel` metadata
+  (`Func.binds`, `argNames`, `argTypes`, `argFields`) into a launch plan for both kernels. Every
+  launch value comes from the binding, the metadata or the shape. Nothing here names a kernel,
+  an argument or a constant of RMSNorm.
+
+  Launch values use a small vocabulary. A buffer is bound to a QS argument (`qs_param`) or to a
+  `const_buffer`; a scalar is `p.<member>` (a member of a QS struct argument) or an integer
+  literal. Anything else makes the entry UNSUPPORTED, naming the expression. `domain`,
+  `preconditions`, `lsize_expr`, `tgid_bound` and `row_slice` are expressions (`Expr`).
+-/
+import Lean.Data.Json
+import Std.Data.TreeMap.Raw
+import Llvmlean.Claim
+import Llvmlean.Expr
+
+namespace Llvmlean.Binding
+
+open Lean (Json JsonNumber)
+open Llvmlean.Expr (Ex)
+
+/-- A kernel the extract step emitted: its Lean definition name and its `Func`. -/
+structure Kernel where
+  leanName : String
+  func : Func
+
+/-- A failure of the input that makes a pair UNSUPPORTED (the message names the construct). -/
+def unsupported {α} (msg : String) : Except String α := throw s!"UNSUPPORTED: {msg}"
+
+/-! ## JSON access -/
+
+def field (j : Json) (k : String) : Except String Json :=
+  match j.getObjVal? k with
+  | .ok v => pure v
+  | .error _ => unsupported s!"missing field `{k}`"
+
+def str (j : Json) (k : String) : Except String String := do
+  match (← field j k).getStr? with
+  | .ok s => pure s
+  | .error _ => unsupported s!"field `{k}` is not a string"
+
+def optStr (j : Json) (k : String) : Except String (Option String) :=
+  match j.getObjVal? k with
+  | .ok .null => pure none
+  | .ok (.str s) => pure (some s)
+  | .ok _ => unsupported s!"field `{k}` is not a string or null"
+  | .error _ => pure none
+
+/-- The entries of a JSON object, in key order. -/
+def entries (j : Json) : Except String (List (String × Json)) :=
+  match j with
+  | .obj kvs => pure kvs.toList
+  | _ => unsupported "expected a JSON object"
+
+def arr (j : Json) : Except String (List Json) :=
+  match j with
+  | .arr xs => pure xs.toList
+  | _ => unsupported "expected a JSON array"
+
+def parseEx (what s : String) : Except String Ex :=
+  match Expr.parse s with
+  | .ok e => pure e
+  | .error m => unsupported s!"{what} `{s}` ({m})"
+
+/-! ## Types and literals -/
+
+/-- A float element type by its AIR or binding name. -/
+def floatTy : String → Option FTy
+  | "bfloat" | "bfloat16_t" => some .bf16
+  | "float" => some .f32
+  | _ => none
+
+/-- A scalar type by its AIR name: the type a load of it uses. -/
+def scalarTy : String → Option Ty
+  | "uint" | "int" => some (.int 32)
+  | "float" => some .f32
+  | "bfloat" => some .bf16
+  | _ => none
+
+/-- The bit pattern of a decimal JSON number in format `t`, if it is exactly representable as a
+    normal number or zero. -/
+def floatBits (t : FTy) (n : JsonNumber) : Option Nat :=
+  let (p, bias, ebits) : Nat × Nat × Nat := match t with
+    | .bf16 => (7, 127, 8)
+    | .f32 => (23, 127, 8)
+  let sign := if n.mantissa < 0 then 1 else 0
+  let num := n.mantissa.natAbs
+  let den := 10 ^ n.exponent
+  if num == 0 then some 0 else
+  -- v = num / den = q / 2^p * 2^k with 2^p ≤ q < 2^(p+1).
+  let k : Int := if num ≥ den then (((List.range 1100).find? fun i => den * 2 ^ (i + 1) > num).getD 0 : Nat)
+    else -((((List.range 1100).find? fun i => num * 2 ^ (i + 1) ≥ den).map (· + 1)).getD 0 : Nat)
+  let (x, y) := if k ≥ 0 then (num * 2 ^ p, den * 2 ^ k.toNat) else (num * 2 ^ p * 2 ^ (-k).toNat, den)
+  if x % y != 0 then none else
+  let q := x / y
+  let e := k + bias
+  if q < 2 ^ p || q ≥ 2 ^ (p + 1) || e < 1 || e ≥ 2 ^ ebits - 1 then none else
+  some ((sign * 2 ^ (p + ebits)) + e.toNat * 2 ^ p + (q - 2 ^ p))
+
+/-! ## Plans -/
+
+/-- A scalar value of a launch, symbolic in the shape. -/
+inductive SVal where
+  /-- A shape field, as a `uint`. -/
+  | shape (field : String)
+  /-- An integer literal, as a `uint`. -/
+  | lit (n : Nat)
+  /-- Symbolic float input `id` (index 0). -/
+  | input (t : FTy) (id : Nat)
+  deriving Repr, BEq, Inhabited
+
+/-- How one launch slot is filled. -/
+inductive Fill where
+  /-- `rows * rowLen` float elements (shape fields), symbolic input `id`; the base is congruent to
+      shape field `mis` (if any) modulo the launch alignment. -/
+  | floats (space : Nat) (t : FTy) (count : List String) (id : Nat) (mis : Option String)
+  /-- A constant buffer of `len` elements holding the literal `bits`. -/
+  | lit (space : Nat) (t : FTy) (len bits : Nat)
+  /-- A scalar or struct buffer of `size` bytes: (offset, type, value). -/
+  | scalars (space size : Nat) (vals : List (Nat × Ty × SVal))
+  deriving Repr, Inhabited
+
+/-- The fills of one kernel's launch, by slot, and the binding name of each buffer slot. -/
+structure LaunchPlan where
+  fills : Array Fill
+  /-- Binding buffer name (the MLX argument name) to slot. -/
+  named : List (String × Nat)
+  deriving Repr, Inhabited
+
+/-- One binding entry and variant, resolved. -/
+structure Variant where
+  entry : String
+  variant : String
+  mlx : Kernel
+  domain : Ex
+  /-- Preconditions over shape fields only: they choose the variant in the generated launch. -/
+  select : List Ex
+  /-- Every precondition, checked at every case. -/
+  checks : List Ex
+  lsizeExpr : Ex
+  tgidBound : Ex
+  qsPlan : LaunchPlan
+  mlxPlan : LaunchPlan
+
+/-- A binding entry that could not be resolved, with the reason. -/
+structure Refused where
+  entry : String
+  variant : String
+  mlx : Option Kernel
+  domain : Option Ex
+  reason : String
+
+/-- One family's resolved binding. -/
+structure Plan where
+  fam : OpFamily
+  qs : Kernel
+  /-- Alignment of the launch's base addresses: the largest alignment any access or parameter
+      of the pair's kernels requires. -/
+  align : Nat
+  /-- Entries in the order the generated definitions test their domains. -/
+  variants : List (Except Refused Variant)
+  /-- Entries whose kernels were not extracted (not part of this family's pair). -/
+  skipped : List (String × String)
+
+/-! ## Kernel facts -/
+
+def Func.argIdx? (f : Func) (n : String) : Option Nat :=
+  (List.range f.argNames.size).find? (f.argNames[·]? == some n)
+
+def Func.slotOf? (f : Func) (i : Nat) : Option (Nat × Nat) :=
+  match f.binds[i]? with
+  | some (.buffer slot space _) => some (slot, space)
+  | _ => none
+
+/-- The largest alignment a load, store or parameter attribute of `f` requires. -/
+def Func.maxAlign (f : Func) : Nat :=
+  let insts := f.blocks.toList.flatMap (·.insts.toList)
+  let a := insts.foldl (fun m (_, i) => match i with
+    | .load _ _ al | .store _ _ _ al => max m al
+    | _ => m) 1
+  f.params.foldl (fun m p => max m (p.align.getD 1)) a
+
+/-- The binding role of a builtin and the `Bind` the AIR front end gives it. -/
+def roleBind : String → Option Bind
+  | "threadgroup_position_in_grid" => some .tgid
+  | "thread_in_threadgroup" => some .tid
+  | "threads_per_threadgroup" => some .lsize
+  | "thread_index_in_simdgroup" => some .lane
+  | "simdgroup_index_in_threadgroup" => some .sgi
+  | _ => none
+
+def isBuiltin : Bind → Bool
+  | .buffer .. => false
+  | _ => true
+
+/-- The binding's builtin rows agree with both kernels' metadata: each named argument has the
+    row's builtin, a null MLX argument means MLX has none, and every builtin argument of either
+    kernel has a row. -/
+def checkBuiltins (rows : List Json) (qs mlx : Func) : Except String Unit := do
+  let mut seenQs : List Nat := []
+  let mut seenMlx : List Nat := []
+  for r in rows do
+    let role ← str r "role"
+    let some b := roleBind role | unsupported s!"builtin role `{role}`"
+    let qp ← str r "qs_param"
+    let some qi := Func.argIdx? qs qp | unsupported s!"builtin `{role}`: QS argument `{qp}` is not in the metadata"
+    unless qs.binds[qi]? == some b do unsupported s!"builtin `{role}`: QS argument `{qp}` is not that builtin"
+    seenQs := qi :: seenQs
+    match ← optStr r "mlx_param" with
+    | some mp =>
+      let some mi := Func.argIdx? mlx mp | unsupported s!"builtin `{role}`: MLX argument `{mp}` is not in the metadata"
+      unless mlx.binds[mi]? == some b do unsupported s!"builtin `{role}`: MLX argument `{mp}` is not that builtin"
+      seenMlx := mi :: seenMlx
+    | none =>
+      if mlx.binds.contains b then unsupported s!"builtin `{role}`: the binding says MLX has none, the metadata has one"
+  for (f, seen, side) in [(qs, seenQs, "QS"), (mlx, seenMlx, "MLX")] do
+    for i in List.range f.binds.size do
+      if (f.binds[i]?.map isBuiltin).getD false && !seen.contains i then
+        unsupported s!"{side} builtin argument `{(f.argNames[i]?).getD "?"}` has no binding row"
+
+/-! ## Resolution -/
+
+/-- `tgid < p.F` gives the row count `F`; `tgid * p.F` gives the row length `F`. -/
+def shapeFieldOf (what : String) (e : Ex) : Except String String :=
+  match e with
+  | .var n =>
+    match n.splitOn "." with
+    | [_, f] => if Shape.fieldNames.contains f then pure f else unsupported s!"{what}: `{n}` is not a shape field"
+    | _ => unsupported s!"{what}: `{n}` is not `p.<field>`"
+  | _ => unsupported s!"{what}: `{e.text}` is not `p.<field>`"
+
+def rowsOf (e : Ex) : Except String String :=
+  match e with
+  | .bin "<" (.var "tgid") r => shapeFieldOf "tgid_bound" r
+  | _ => unsupported s!"tgid_bound `{e.text}` is not `tgid < p.<field>`"
+
+def rowLenOf (e : Ex) : Except String String :=
+  match e with
+  | .bin "*" (.var "tgid") r => shapeFieldOf "row_slice" r
+  | _ => unsupported s!"row_slice `{e.text}` is not `tgid * p.<field>`"
+
+/-- Lean-renderable selection preconditions: those that read only `p.<shape field>`. -/
+def isShapeOnly (e : Ex) : Bool :=
+  (Expr.names e).all fun n => match n.splitOn "." with
+    | [_, f] => Shape.fieldNames.contains f
+    | _ => false
+
+/-- The QS side's fills, given the variant's buffer bindings. Float buffers and float struct
+    members get symbolic inputs in argument order, so both kernels share them. Returns the
+    plan and the value of every struct member, by `<arg>.<member>`. -/
+def qsFills (qs : Func) (bufs : List (String × Json)) (count : List String) :
+    Except String (LaunchPlan × List (String × (Ty × SVal))) := do
+  let mut fills : Array (Option Fill) := #[]
+  let mut members : List (String × (Ty × SVal)) := []
+  let mut named : List (String × Nat) := []
+  let mut nextId := 0
+  -- Symbolic inputs: float buffers first, in argument order, then float struct members.
+  let mut ids : List (Nat × Nat) := []
+  for i in List.range qs.binds.size do
+    if let some _ := Func.slotOf? qs i then
+      if (qs.argFields[i]?.getD []).isEmpty then
+        ids := ids ++ [(i, nextId)]
+        nextId := nextId + 1
+  for i in List.range qs.binds.size do
+    let some (slot, space) := Func.slotOf? qs i | continue
+    let name := (qs.argNames[i]?).getD ""
+    let tyName := (qs.argTypes[i]?).getD ""
+    let fs := qs.argFields[i]?.getD []
+    let mut fill : Fill := default
+    if !fs.isEmpty then
+      let mut vals : List (Nat × Ty × SVal) := []
+      for m in fs do
+        if m.count != 0 then unsupported s!"struct member `{name}.{m.name}` is an array"
+        let some t := scalarTy m.ty | unsupported s!"struct member `{name}.{m.name}` has type `{m.ty}`"
+        unless t.size == some m.size do unsupported s!"struct member `{name}.{m.name}`: size {m.size} is not the size of `{m.ty}`"
+        let mut v : SVal := .lit 0
+        match t, t.fty with
+        | .int 32, _ =>
+          if Shape.fieldNames.contains m.name then v := .shape m.name
+          else unsupported s!"struct member `{name}.{m.name}` has no shape field"
+        | _, some ft =>
+          v := .input ft nextId
+          nextId := nextId + 1
+        | _, none => unsupported s!"struct member `{name}.{m.name}` has type `{m.ty}`"
+        vals := vals ++ [(m.offset, t, v)]
+        members := members ++ [(s!"{name}.{m.name}", (t, v))]
+      let size := fs.foldl (fun e m => max e (m.offset + m.size)) 0
+      fill := .scalars space size vals
+    else
+      -- A float buffer bound by `qs_param`, or a QS argument the variant leaves unused and
+      -- binds to the MLX constant buffer.
+      match bufs.find? fun (_, b) => (str b "qs_param").toOption == some name with
+      | some (key, b) =>
+        let some t := floatTy tyName | unsupported s!"QS buffer `{name}` has element type `{tyName}`"
+        named := named ++ [(key, slot)]
+        let mis := if Shape.fieldNames.contains s!"{key}_align" then some s!"{key}_align" else none
+        let mut cnt := count
+        if let .ok (.str rs) := b.getObjVal? "row_slice" then
+          cnt := [count.head!, ← rowLenOf (← parseEx "row_slice" rs)]
+        fill := .floats space t cnt ((ids.lookup i).getD 0) mis
+      | none =>
+        match bufs.find? fun (_, b) => (str b "qs_unused_param").toOption == some name with
+        | some (key, b) =>
+          named := named ++ [(key, slot)]
+          fill ← constFill space (← field b "const_buffer")
+        | none => unsupported s!"QS argument `{name}` has no binding"
+    while fills.size ≤ slot do fills := fills.push none
+    if (fills[slot]!).isSome then unsupported s!"two QS arguments at slot {slot}"
+    fills := fills.set! slot (some fill)
+  let some dense := fills.mapM id | unsupported "QS buffer slots are not dense"
+  pure ({ fills := dense, named }, members)
+where
+  constFill (space : Nat) (cb : Json) : Except String Fill := do
+    let dt ← str cb "dtype"
+    let some t := floatTy dt | unsupported s!"const_buffer dtype `{dt}`"
+    let len ← match (← field cb "len").getNat? with
+      | .ok n => pure n
+      | .error _ => unsupported "const_buffer len is not a natural number"
+    let bits ← match ← field cb "value" with
+      | .num n => match floatBits t n with
+        | some b => pure b
+        | none => unsupported s!"const_buffer value {n} is not exact in {dt}"
+      | _ => unsupported "const_buffer value is not a number"
+    pure (Fill.lit space t len bits)
+
+/-- A scalar expression of the launch-value vocabulary: `<qs struct arg>.<member>` or an integer
+    literal. -/
+def scalarVal (members : List (String × (Ty × SVal))) (e : String) : Except String (Ty × SVal) :=
+  if !e.isEmpty && e.all Char.isDigit then pure (.int 32, .lit e.toNat!)
+  else match members.lookup e with
+    | some v => pure v
+    | none => unsupported s!"scalar expression `{e}` (outside the vocabulary: p.<member>, integer literal)"
+
+/-- The MLX side's fills: each buffer argument by its name in the binding's `buffers` (the QS
+    argument's fill, or the constant buffer) or `scalars` (one value at offset 0). -/
+def mlxFills (qs mlx : Func) (qsPlan : LaunchPlan) (bufs : List (String × Json))
+    (scalars : List (String × Json)) (members : List (String × (Ty × SVal))) : Except String LaunchPlan := do
+  let mut fills : Array (Option Fill) := #[]
+  let mut named : List (String × Nat) := []
+  for (k, _) in bufs ++ scalars do
+    if (Func.argIdx? mlx k).isNone then unsupported s!"binding argument `{k}` is not an MLX argument"
+  for i in List.range mlx.binds.size do
+    let some (slot, space) := Func.slotOf? mlx i | continue
+    let name := (mlx.argNames[i]?).getD ""
+    let tyName := (mlx.argTypes[i]?).getD ""
+    if (bufs.lookup name).isSome then named := named ++ [(name, slot)]
+    let fill ← match bufs.lookup name, scalars.lookup name with
+      | some b, _ => do
+        match (str b "qs_param").toOption with
+        | some qp =>
+          let some qi := Func.argIdx? qs qp | unsupported s!"buffer `{name}`: QS argument `{qp}` is not in the metadata"
+          let some (qslot, _) := Func.slotOf? qs qi | unsupported s!"buffer `{name}`: QS argument `{qp}` is not a buffer"
+          unless floatTy tyName == floatTy ((qs.argTypes[qi]?).getD "") && (floatTy tyName).isSome do
+            unsupported s!"buffer `{name}`: MLX element type `{tyName}` differs from QS `{qp}`"
+          match qsPlan.fills[qslot]? with
+          | some (.floats _ t cnt id mis) => pure (Fill.floats space t cnt id mis)
+          | _ => unsupported s!"buffer `{name}`: QS argument `{qp}` is not a float buffer"
+        | none =>
+          match qsPlan.named.lookup name >>= (qsPlan.fills[·]?) with
+          | some (.lit _ t len bits) =>
+            if floatTy tyName != some t then unsupported s!"buffer `{name}`: const_buffer type differs from `{tyName}`"
+            pure (Fill.lit space t len bits)
+          | _ => unsupported s!"buffer `{name}`: neither qs_param nor const_buffer"
+      | none, some sc => do
+        let e ← str sc "expr"
+        let (t, v) ← scalarVal members e
+        let some aty := scalarTy tyName | unsupported s!"scalar `{name}` has type `{tyName}`"
+        if aty != t then unsupported s!"scalar `{name}`: `{e}` is not a `{tyName}`"
+        let some size := t.size | unsupported s!"scalar `{name}` has no size"
+        pure (Fill.scalars space size [(0, t, v)])
+      | none, none => unsupported s!"MLX argument `{name}` has no binding"
+    while fills.size ≤ slot do fills := fills.push none
+    if (fills[slot]!).isSome then unsupported s!"two MLX arguments at slot {slot}"
+    fills := fills.set! slot (some fill)
+  let some dense := fills.mapM id | unsupported "MLX buffer slots are not dense"
+  pure { fills := dense, named }
+
+/-- Resolves one variant of one entry. -/
+def resolveVariant (entry vname : String) (e v : Json) (qs : Func) (mlx : Kernel) (domain : Ex) :
+    Except String Variant := do
+  let grid ← field e "launch_grid"
+  let tgidBound ← parseEx "tgid_bound" (← str grid "tgid_bound")
+  let lsizeExpr ← parseEx "lsize_expr" (← str grid "lsize_expr")
+  let dims ← str grid "threadgroup_dims"
+  unless dims == "1D" do unsupported s!"threadgroup_dims `{dims}`"
+  checkBuiltins (← arr (← field e "builtins")) qs mlx.func
+  let bufs ← entries (← field v "buffers")
+  let scalars ← entries (← field v "scalars")
+  let rows ← rowsOf tgidBound
+  -- A buffer without `row_slice` gets the same element count as the row-sliced ones.
+  let rowLens ← bufs.filterMapM fun (_, b) => match b.getObjVal? "row_slice" with
+    | .ok (.str rs) => do pure (some (← rowLenOf (← parseEx "row_slice" rs)))
+    | _ => pure none
+  let some rl := rowLens.head? | unsupported "no buffer has a row_slice"
+  unless rowLens.all (· == rl) do unsupported "buffers have different row lengths"
+  let (qsPlan, members) ← qsFills qs bufs [rows, rl]
+  let mlxPlan ← mlxFills qs mlx.func qsPlan bufs scalars members
+  let checks ← (← arr (← field v "preconditions")).mapM fun p => do
+    match p.getStr? with
+    | .ok s => parseEx "precondition" s
+    | .error _ => unsupported "precondition is not a string"
+  pure { entry, variant := vname, mlx, domain, select := checks.filter isShapeOnly, checks,
+         lsizeExpr, tgidBound, qsPlan, mlxPlan }
+
+/-- Resolves a family's binding file against the extracted kernels. An entry takes part when
+    both its QS kernel and its MLX kernel (`mlx_host_name`) were extracted; all such entries
+    must name one QS kernel. -/
+def resolve (fam : OpFamily) (binding : Json) (kernels : List Kernel) : Except String Plan := do
+  let byName (n : String) := kernels.find? (·.func.name == n)
+  let mut variants : List (Except Refused Variant) := []
+  let mut skipped : List (String × String) := []
+  let mut qsK : Option Kernel := none
+  for (key, e) in ← entries (← field binding "bindings") do
+    let qn ← str e "qs_kernel"
+    let mn ← str e "mlx_host_name"
+    match byName qn, byName mn with
+    | some q, some m =>
+      if let some q0 := qsK then
+        if q0.func.name != q.func.name then unsupported s!"entries name two QS kernels: {q0.func.name}, {q.func.name}"
+      qsK := some q
+      let dom := Expr.parse (← str e "domain")
+      for (vname, v) in ← entries (← field e "variants") do
+        let r : Except String Variant := do
+          let d ← match dom with
+            | .ok d => pure d
+            | .error msg => unsupported s!"domain ({msg})"
+          resolveVariant key vname e v q.func m d
+        variants := variants ++ [r.mapError fun reason =>
+          { entry := key, variant := vname, mlx := some m, domain := dom.toOption, reason }]
+    | _, _ => skipped := skipped ++ [(key, s!"kernels {qn} and {mn} are not both extracted")]
+  let some qs := qsK | unsupported s!"no entry of family {fam.name} has both kernels extracted"
+  let mlxFuncs := variants.filterMap fun
+    | .ok v => some v.mlx.func
+    | .error r => r.mlx.map (·.func)
+  let align := (qs.func :: mlxFuncs).foldl (fun a f => max a (Func.maxAlign f)) 1
+  pure { fam, qs, align, variants, skipped }
+
+/-! ## Reading the device limit -/
+
+/-- The device's maximum threads per threadgroup, from the vendored quickdevice catalog excerpt:
+    every `.max_threads_per_group = N,` line, which must all agree. Any other line that names the
+    field, or no such line, fails. -/
+def deviceMaxThreads (catalog : String) : Except String Nat := do
+  let key := ".max_threads_per_group = ".toList
+  let lines := (catalog.splitOn "\n").filter fun l => (l.splitOn "max_threads_per_group").length > 1
+  let vals ← lines.mapM fun l =>
+    let t := ((l.toList.dropWhile Char.isWhitespace).reverse.dropWhile Char.isWhitespace).reverse
+    let bad : Except String Nat := throw s!"device catalog: `{String.ofList t}` is not `.max_threads_per_group = <n>,`"
+    if key.isPrefixOf t && t.getLast? == some ',' then
+      let digits := (t.drop key.length).dropLast
+      if !digits.isEmpty && digits.all Char.isDigit then pure (String.ofList digits).toNat! else bad
+    else bad
+  match vals with
+  | [] => throw "device catalog: no max_threads_per_group"
+  | v :: vs => if vs.all (· == v) then pure v else throw "device catalog: entries disagree on max_threads_per_group"
+
+end Llvmlean.Binding

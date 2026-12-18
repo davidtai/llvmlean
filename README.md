@@ -33,6 +33,11 @@ The translation is exact or it fails. Validity and meaning have separate owners:
   - `--audit [--fn NAME] <ir.ll>...` (admitted inputs only): passes only if every defined function (or the named one) translates;
   - `--inventory <ir.ll>...`.
 - **`category.rb`**: the instruction classifier of the inventory.
+- **The claim generator** (`lean/`): writes the claims and their theorems from the IR and declared input files only.
+  - Inputs: the extracted kernels, whose `Func` carries each argument's `air.arg_name`, `air.arg_type_name` and `air.struct_type_info` members; and the vendored files in `lean/pairs/` (a launch binding per op family and the quickdevice catalog excerpt), each checked against `lean/pairs/SHA256SUMS`.
+  - `Llvmlean/Claim.lean` is the pinned vocabulary: `OpFamily`, `Shape` and its one renderer `Shape.render`.
+  - Stage 1, `lake exe l5-pairs`, writes `Gen/Pairs.lean`: per family the QS kernel, the MLX kernel chosen by the binding's domains, both launches as functions of the shape, and `PairClaim`.
+  - Stage 2, `lake exe l5-claims`, computes the spread of shapes, evaluates every case with the compiled evaluator and writes one theorem per PROVED case (`Gen/Proofs/`), the proof-gate manifest `theorems.json` from the same records, and `l5-report.json` with every case's verdict (PROVED, DIFFERENT, EXCLUDED or UNSUPPORTED), detail and time.
 
 ## Not modelled
 
@@ -48,6 +53,6 @@ zig test tests.zig                    # rules, meaning table, names, admission, 
 ruby coverage.rb                      # line coverage of every Zig source (>= 95%)
 bash test-cli.sh                      # the CLI and its admission gate
 ruby test-category.rb
-bash test-lean.sh                     # translate the admitted RMSNorm kernels and evaluate them in Lean 4.32.2
+bash test-lean.sh                     # translate the admitted RMSNorm kernels, generate the claims, build them in Lean 4.32.2
 bash admission/admission.sh check     # LLVM 16.0.4 re-checks every manifest row
 ```

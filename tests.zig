@@ -1064,11 +1064,19 @@ const AIR_MODULE = AIR_HEAD ++
     \\!10 = !{void (float addrspace(1)*, %struct.P addrspace(2)*, i32)* @k, !11, !12}
     \\!11 = !{}
     \\!12 = !{!13, !14, !15}
-    \\!13 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"float"}
-    \\!14 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_name", !"P"}
-    \\!15 = !{i32 2, !"air.thread_position_in_threadgroup", !"air.arg_type_name", !"uint"}
+    \\!13 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_name", !"out", !"air.arg_type_name", !"float"}
+    \\!14 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_type_size", i32 8, !"air.struct_type_info", !16, !"air.arg_name", !"p", !"air.arg_type_name", !"P"}
+    \\!15 = !{i32 2, !"air.thread_position_in_threadgroup", !"air.arg_name", !"tid", !"air.arg_type_name", !"uint"}
+    \\!16 = !{i32 0, i32 4, i32 0, !"int", !"a", i32 4, i32 4, i32 0, !"float", !"b"}
     \\
 ++ AIR_TAIL;
+
+/// The argument description `translate` carries from `!air.kernel` for `AIR_MODULE`.
+const AIR_ARGS = [_]S{
+    "argNames := #[\"out\", \"p\", \"tid\"]",
+    "argTypes := #[\"float\", \"P\", \"uint\"]",
+    "argFields := #[[], [{ offset := 0, size := 4, count := 0, ty := \"int\", name := \"a\" }, { offset := 4, size := 4, count := 0, ty := \"float\", name := \"b\" }], []]",
+};
 
 test "AIR: typed pointers, named types, the !air.kernel binding" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -1131,6 +1139,24 @@ test "AIR: typed pointers, named types, the !air.kernel binding" {
         .{ .from = "!\"air.arg_type_name\", !\"P\"}", .to = "!\"air.buffer_size\", !\"P\"}", .err = error.Malformed },
         .{ .from = "!\"air.arg_type_name\", !\"P\"}", .to = "!\"air.struct_type_info\", i32 1}", .err = error.Malformed },
         .{ .from = "(float addrspace(1)* noundef", .to = "(token noundef", .err = error.Unsupported },
+        // Argument names, type names and struct members: each once, in the listed forms.
+        .{ .from = "!\"air.arg_name\", !\"out\", ", .to = "", .err = error.Malformed },
+        .{ .from = "!\"air.arg_name\", !\"tid\", ", .to = "", .err = error.Malformed },
+        .{ .from = "!\"air.arg_name\", !\"out\"", .to = "!\"air.arg_name\", !\"out\", !\"air.arg_name\", !\"y\"", .err = error.Malformed },
+        .{ .from = "!\"air.arg_name\", !\"tid\"", .to = "!\"air.arg_name\", !\"tid\", !\"air.arg_name\", !\"t\"", .err = error.Malformed },
+        .{ .from = ", !\"air.arg_type_name\", !\"float\"}", .to = "}", .err = error.Malformed },
+        .{ .from = "!\"air.arg_type_name\", !\"P\"}", .to = "!\"air.arg_type_name\", !\"P\", !\"air.arg_type_name\", !\"Q\"}", .err = error.Malformed },
+        .{ .from = "!\"air.arg_type_size\", i32 8", .to = "!\"air.arg_type_size\", i32 8, !\"air.arg_type_size\", i32 8", .err = error.Malformed },
+        .{ .from = "!\"air.arg_type_size\", i32 8", .to = "!\"air.arg_type_size\", i32 6", .err = error.Malformed },
+        .{ .from = "i32 4, i32 4, i32 0, !\"float\"", .to = "i32 2, i32 4, i32 0, !\"float\"", .err = error.Malformed },
+        .{ .from = "i32 4, i32 4, i32 0, !\"float\"", .to = "i32 4, i32 0, i32 0, !\"float\"", .err = error.Malformed },
+        .{ .from = "i32 4, i32 4, i32 0, !\"float\"", .to = "i32 4, i32 4, i32 2, !\"float\"", .err = error.Malformed },
+        .{ .from = ", !\"float\", !\"b\"}", .to = ", !\"float\"}", .err = error.Malformed },
+        .{ .from = "!\"float\", !\"b\"}", .to = "i32 0, !\"b\"}", .err = error.Malformed },
+        .{ .from = "!\"float\", !\"b\"}", .to = "!\"float\", i32 0}", .err = error.Malformed },
+        .{ .from = "!16 = !{i32 0, i32 4, i32 0, !\"int\", !\"a\", ", .to = "!16 = !{i32 0, i32 4, !\"int\", !\"a\", ", .err = error.Malformed },
+        .{ .from = "!16 = !{i32 0, i32 4, i32 0, !\"int\", !\"a\", i32 4, i32 4, i32 0, !\"float\", !\"b\"}", .to = "!16 = !{}", .err = error.Malformed },
+        .{ .from = "!\"air.struct_type_info\", !16", .to = "!\"air.struct_type_info\", !16, !\"air.struct_type_info\", !16", .err = error.Malformed },
     };
     var bad: usize = 0;
     for (cases, 0..) |c, i| {
@@ -1151,10 +1177,39 @@ test "AIR: typed pointers, named types, the !air.kernel binding" {
     // Metadata that names, sizes or describes an argument does not change its binding.
     const binds = "binds := #[(.buffer 0 1 .readWrite), (.buffer 1 2 .read), .tid]";
     for ([_][2]S{
-        .{ "!\"air.arg_type_name\", !\"uint\"}", "!\"air.arg_type_name\", !\"uint\", !\"air.arg_name\", !\"tid\", !\"air.arg_unused\"}" },
-        .{ "!\"air.arg_type_name\", !\"float\"}", "!\"air.buffer_size\", i32 4, !\"air.arg_type_size\", i32 4, !\"air.arg_type_align_size\", i32 4, !\"air.arg_type_name\", !\"float\", !\"air.arg_name\", !\"out\"}" },
-        .{ "!\"air.arg_type_name\", !\"P\"}", "!\"air.struct_type_info\", !16}\n!16 = !{i32 0, i32 4, i32 0, !\"int\", !\"a\"}" },
+        .{ "!\"air.arg_type_name\", !\"uint\"}", "!\"air.arg_type_name\", !\"uint\", !\"air.arg_unused\"}" },
+        .{ "!\"air.arg_type_name\", !\"float\"}", "!\"air.buffer_size\", i32 4, !\"air.arg_type_size\", i32 4, !\"air.arg_type_align_size\", i32 4, !\"air.arg_type_name\", !\"float\"}" },
+        .{ "!\"air.arg_name\", !\"out\"", "!\"air.arg_name\", !\"y\"" },
+        .{ "!\"float\", !\"b\"}", "!\"float\", !\"c\"}" },
     }) |r| try expectContains(try termOf(a, try replace(a, AIR_MODULE, &.{r}), "k"), binds);
+
+    // The argument description is carried whole; each change to a name, a type name, or a
+    // struct member's offset, size, count, type or name changes it.
+    for (AIR_ARGS) |e| try expectContains(got, e);
+    for ([_][2]S{
+        .{ "!\"air.arg_name\", !\"out\"", "!\"air.arg_name\", !\"y\"" },
+        .{ "!\"air.arg_name\", !\"tid\"", "!\"air.arg_name\", !\"t\"" },
+        .{ "!\"air.arg_type_name\", !\"P\"", "!\"air.arg_type_name\", !\"Q\"" },
+        .{ "!\"air.arg_type_name\", !\"float\"}", "!\"air.arg_type_name\", !\"half\"}" },
+        .{ "i32 4, i32 4, i32 0, !\"float\"", "i32 5, i32 3, i32 0, !\"float\"" },
+        .{ "i32 4, i32 4, i32 0, !\"float\"", "i32 4, i32 2, i32 0, !\"float\"" },
+        .{ "i32 4, i32 4, i32 0, !\"float\"", "i32 4, i32 2, i32 2, !\"float\"" },
+        .{ "!\"float\", !\"b\"}", "!\"uint\", !\"b\"}" },
+        .{ "!\"float\", !\"b\"}", "!\"float\", !\"c\"}" },
+        .{ "!\"int\", !\"a\"", "!\"int\", !\"z\"" },
+    }) |r| {
+        const mutated = try termOf(a, try replace(a, AIR_MODULE, &.{r}), "k");
+        var changed = false;
+        for (AIR_ARGS) |e| if (std.mem.indexOf(u8, mutated, e) == null) {
+            changed = true;
+        };
+        if (!changed) {
+            std.debug.print("`{s}` -> `{s}` did not change the argument description\n", .{ r[0], r[1] });
+            return error.TestExpectedEqual;
+        }
+    }
+    // Without an entry there is no description either.
+    try expectContains(try termOf(a, try replace(a, AIR_MODULE, &.{.{ "!air.kernel = !{!10}", "!air.kernel = !{}" }}), "k"), "argNames := #[]\n  argTypes := #[]\n  argFields := #[]");
 
     // `alloca` gives a typed pointer in address space 0, and the lifetime markers take `i8*`.
     const stack =
@@ -1353,6 +1408,9 @@ test "full modules: the binding, and source changes that must change the term" {
     const qs = try readFile(a, "admission/air/qs_ops.qsflags.ll");
     const base = try termOf(a, qs, "qs_rms_norm_mlx_bf16");
     try expectContains(base, "binds := #[(.buffer 0 1 .read), (.buffer 1 1 .read), (.buffer 2 1 .readWrite), (.buffer 3 2 .read), .tgid, .tid, .lsize, .lane, .sgi]");
+    try expectContains(base, "argNames := #[\"x\", \"w\", \"out\", \"p\", \"tgid\", \"tid\", \"lsize\", \"lane\", \"sgi\"]");
+    try expectContains(base, "argTypes := #[\"bfloat\", \"bfloat\", \"bfloat\", \"QsRmsNormParams\", \"uint\", \"uint\", \"uint\", \"uint\", \"uint\"]");
+    try expectContains(base, "argFields := #[[], [], [], [{ offset := 0, size := 4, count := 0, ty := \"uint\", name := \"M\" }, { offset := 4, size := 4, count := 0, ty := \"uint\", name := \"H\" }, { offset := 8, size := 4, count := 0, ty := \"float\", name := \"eps\" }, { offset := 12, size := 4, count := 0, ty := \"uint\", name := \"has_weight\" }], [], [], [], [], []]");
     // Both flag sets give the same kernel.
     try testing.expectEqualStrings(base, try termOf(a, try readFile(a, "admission/air/qs_ops.mlxflags.ll"), "qs_rms_norm_mlx_bf16"));
     // Each change to the kernel's source changes the term.
