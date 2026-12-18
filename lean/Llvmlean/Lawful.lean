@@ -671,11 +671,161 @@ theorem normBuffers_eval (V : LawfulModel F) (ι : Nat → Nat → F) (bs : List
   intro c _
   rw [Function.comp_apply, Cell.map_comp', hf]
 
+/-! ## `normBuffers` with a memo table
+
+The cells of a buffer share large subterms (every output element of a norm kernel holds the
+same `rsqrt` of the same reduction), and `norm` on each cell would normalise them again for
+every cell. `normBuffersM` threads a table of pairs `(t, norm t)` through all cells and looks up
+the roots of the shared subterms (collectives and `rsqrt`) by term equality before normalising
+them. `normBuffersM_eq` proves it equal to `normBuffers`, so it is the same check, faster. -/
+
+/-- A memo table of `norm`. -/
+abbrev Memo := List (FT × FT)
+
+/-- Every entry of the table is a term and its `norm`. -/
+def Memo.Ok (c : Memo) : Prop := ∀ e ∈ c, e.2 = norm e.1
+
+/-- The nodes `normM` looks up and records: the roots of the subterms many cells share. -/
+def memoHead : Head → Bool
+  | .simdSum .. | .simdBroadcast .. | .call (.rsqrt _) => true
+  | _ => false
+
+mutual
+/-- `norm` with the memo table `c`: the normal form and the table after. -/
+def normM (c : Memo) : FT → FT × Memo
+  | .node hd args =>
+    if memoHead hd then
+      match c.find? (fun e => decide (e.1 = .node hd args)) with
+      | some e => (e.2, c)
+      | none =>
+        let r := normListM c args
+        let v := step hd r.1
+        (v, (.node hd args, v) :: r.2)
+    else
+      let r := normListM c args
+      (step hd r.1, r.2)
+
+def normListM (c : Memo) : List FT → List FT × Memo
+  | [] => ([], c)
+  | x :: xs =>
+    let a := normM c x
+    let b := normListM a.2 xs
+    (a.1 :: b.1, b.2)
+end
+
+mutual
+theorem normM_spec : ∀ (t : FT) (c : Memo), c.Ok → (normM c t).1 = norm t ∧ (normM c t).2.Ok
+  | .node hd args, c, hc => by
+    obtain ⟨h1, h2⟩ := normListM_spec args c hc
+    unfold normM
+    split
+    · split
+      · next e he =>
+        have hp := List.find?_some he
+        simp only [decide_eq_true_eq] at hp
+        exact ⟨by rw [hc e (List.mem_of_find?_eq_some he), hp], hc⟩
+      · refine ⟨by simp only [h1, norm], ?_⟩
+        intro e he
+        simp only [List.mem_cons] at he
+        rcases he with rfl | he
+        · simp only [h1, norm]
+        · exact h2 e he
+    · exact ⟨by simp only [h1, norm], h2⟩
+
+theorem normListM_spec : ∀ (xs : List FT) (c : Memo), c.Ok →
+    (normListM c xs).1 = normList xs ∧ (normListM c xs).2.Ok
+  | [], c, hc => ⟨by simp [normListM, normList], hc⟩
+  | x :: xs, c, hc => by
+    obtain ⟨a1, a2⟩ := normM_spec x c hc
+    obtain ⟨b1, b2⟩ := normListM_spec xs _ a2
+    exact ⟨by simp only [normListM, normList, a1, b1], b2⟩
+end
+
+mutual
+/-- `Val.map norm` with the memo table. -/
+def valNormM (c : Memo) : Val FT → Val FT × Memo
+  | .flt t x => let r := normM c x; (.flt t r.1, r.2)
+  | .vec xs => let r := valsNormM c xs; (.vec r.1, r.2)
+  | .int w v => (.int w v, c)
+  | .ptr r o => (.ptr r o, c)
+  | .poison => (.poison, c)
+
+def valsNormM (c : Memo) : List (Val FT) → List (Val FT) × Memo
+  | [] => ([], c)
+  | v :: vs =>
+    let a := valNormM c v
+    let b := valsNormM a.2 vs
+    (a.1 :: b.1, b.2)
+end
+
+mutual
+theorem valNormM_spec : ∀ (v : Val FT) (c : Memo), c.Ok → (valNormM c v).1 = v.map norm ∧ (valNormM c v).2.Ok
+  | .flt t x, c, hc => by
+    obtain ⟨h1, h2⟩ := normM_spec x c hc
+    exact ⟨by simp only [valNormM, h1, Val.map_flt], h2⟩
+  | .vec xs, c, hc => by
+    obtain ⟨h1, h2⟩ := valsNormM_spec xs c hc
+    exact ⟨by simp only [valNormM, h1, Val.map_vec], h2⟩
+  | .int w v, c, hc => ⟨by simp only [valNormM, Val.map_int], hc⟩
+  | .ptr r o, c, hc => ⟨by simp only [valNormM, Val.map_ptr], hc⟩
+  | .poison, c, hc => ⟨by simp only [valNormM, Val.map_poison], hc⟩
+
+theorem valsNormM_spec : ∀ (vs : List (Val FT)) (c : Memo), c.Ok →
+    (valsNormM c vs).1 = vs.map (Val.map norm) ∧ (valsNormM c vs).2.Ok
+  | [], c, hc => ⟨by simp [valsNormM], hc⟩
+  | v :: vs, c, hc => by
+    obtain ⟨a1, a2⟩ := valNormM_spec v c hc
+    obtain ⟨b1, b2⟩ := valsNormM_spec vs _ a2
+    exact ⟨by simp only [valsNormM, List.map_cons, a1, b1], b2⟩
+end
+
+/-- `Cell.map norm` with the memo table. -/
+def cellNormM (c : Memo) : Cell FT → Cell FT × Memo
+  | .val t v => let r := valNormM c v; (.val t r.1, r.2)
+  | .empty => (.empty, c)
+  | .cont => (.cont, c)
+
+theorem cellNormM_spec (x : Cell FT) (c : Memo) (hc : c.Ok) :
+    (cellNormM c x).1 = x.map norm ∧ (cellNormM c x).2.Ok := by
+  cases x with
+  | val t v =>
+    obtain ⟨h1, h2⟩ := valNormM_spec v c hc
+    exact ⟨by simp only [cellNormM, h1, Cell.map_val], h2⟩
+  | empty => exact ⟨by simp only [cellNormM, Cell.map_empty], hc⟩
+  | cont => exact ⟨by simp only [cellNormM, Cell.map_cont], hc⟩
+
+/-- A map that threads the memo table through a list. -/
+def threadM {α β : Type} (f : Memo → α → β × Memo) (c : Memo) : List α → List β × Memo
+  | [] => ([], c)
+  | x :: xs =>
+    let a := f c x
+    let b := threadM f a.2 xs
+    (a.1 :: b.1, b.2)
+
+theorem threadM_spec {α β : Type} (f : Memo → α → β × Memo) (g : α → β)
+    (hf : ∀ x c, c.Ok → (f c x).1 = g x ∧ (f c x).2.Ok) :
+    ∀ (xs : List α) (c : Memo), c.Ok → (threadM f c xs).1 = xs.map g ∧ (threadM f c xs).2.Ok
+  | [], c, hc => ⟨rfl, hc⟩
+  | x :: xs, c, hc => by
+    obtain ⟨a1, a2⟩ := hf x c hc
+    obtain ⟨b1, b2⟩ := threadM_spec f g hf xs _ a2
+    exact ⟨by simp only [threadM, List.map_cons, a1, b1], b2⟩
+
+/-- `normBuffers`, with one memo table threaded through every cell. -/
+def normBuffersM (bs : List (List (Cell FT))) : List (List (Cell FT)) :=
+  (threadM (threadM cellNormM) [] bs).1
+
+theorem normBuffersM_eq (bs : List (List (Cell FT))) : normBuffersM bs = normBuffers bs :=
+  (threadM_spec (threadM cellNormM) (List.map (Cell.map norm))
+    (fun xs c hc => threadM_spec cellNormM (Cell.map norm) (fun x c hc => cellNormM_spec x c hc) xs c hc)
+    bs [] (fun _ h => by simp at h)).1
+
 /-- Both free runs succeed and leave every writable buffer with equal cells after `norm` (the
-    rewrite rules R1-R4) is applied to every term in them. -/
+    rewrite rules R1-R4) is applied to every term in them. The buffers are normalised by
+    `normBuffersM`, which is `normBuffers` (`normBuffersM_eq`). -/
 def check_law (f g : Func) (lf lg : Launch FT) : Bool :=
   match runFree f lf, runFree g lg with
-  | .ok m₁, .ok m₂ => decide (normBuffers (writableBuffers m₁ lf) = normBuffers (writableBuffers m₂ lg))
+  | .ok m₁, .ok m₂ => decide (normBuffersM (writableBuffers m₁ lf) = normBuffersM (writableBuffers m₂ lg))
   | _, _ => false
 
 /-- Every pair `check` proves, `check_law` proves: `norm` maps equal buffers to equal buffers. -/
@@ -690,7 +840,7 @@ theorem check_law_of_check (f g : Func) (lf lg : Launch FT) (hc : check f g lf l
     | error e => simp [h1, h2] at hc
     | ok m₂ =>
       simp only [h1, h2, decide_eq_true_eq] at hc
-      simp only [decide_eq_true_eq]
+      simp only [decide_eq_true_eq, normBuffersM_eq]
       rw [hc]
 
 theorem check_sound_lawful (f g : Func) (lf lg : Launch FT) (hc : check_law f g lf lg = true) :
@@ -703,7 +853,7 @@ theorem check_sound_lawful (f g : Func) (lf lg : Launch FT) (hc : check_law f g 
     cases h2 : runFree g lg with
     | error e => simp [h1, h2] at hc
     | ok m₂ =>
-      simp only [h1, h2, decide_eq_true_eq] at hc
+      simp only [h1, h2, decide_eq_true_eq, normBuffersM_eq] at hc
       refine ⟨Mem.map (eval V.toValueModel ι) m₁, Mem.map (eval V.toValueModel ι) m₂,
         run_eval _ ι f _ h1, run_eval _ ι g _ h2, ?_⟩
       rw [writableBuffers_map, writableBuffers_map,

@@ -829,6 +829,9 @@ open Lean Meta in
   let j ← IO.ofExcept (Input.parseJson "theorems.json" (← Input.readRegularText "theorems.json"))
   let report ← IO.ofExcept (Input.parseJson "l5-report.json" (← Input.readRegularText "l5-report.json"))
   let rows := ((j.getObjValAs? (Array Json) "theorems").toOption.getD #[]).toList
+  -- The manifest is written under the label the proof gate accepts: exactly v2 (it refuses v1).
+  unless (j.getObjValAs? String "schema").toOption == some "quickproof/proof-gate-manifest/v2" do
+    throwError "theorems.json schema label: {(j.getObjVal? "schema").toOption}"
   -- The report's scope-constant source is the probe's pin and admitted module.
   let srcs := ((report.getObjValAs? (Array Json) "pairs").toOption.getD #[]).toList.map fun p =>
     ((p.getObjVal? "scope_constant").bind (·.getObjValAs? String "source")).toOption.getD ""
