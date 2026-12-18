@@ -1,20 +1,21 @@
 /-
-  Reads a launch binding (`pairs/<family>.json`, schema `quicksilver/homology-binding/v1`) with
-  `Lean.Json`, and resolves each entry against the extracted kernels' `!air.kernel` metadata
-  (`Func.binds`, `argNames`, `argTypes`, `argFields`) into a launch plan for both kernels. Every
-  launch value comes from the binding, the metadata or the shape. Nothing here names a kernel,
-  an argument or a constant of RMSNorm.
+  Reads a launch binding export (`pairs/<family>.parsed.json`, schema
+  `quicksilver/homology-binding-parsed/v1`) with `Input.parseJson`, and resolves each entry
+  against the extracted kernels' `!air.kernel` metadata (`Func.binds`, `argNames`, `argTypes`,
+  `argFields`) into a launch plan for both kernels. Every launch value comes from the binding,
+  the metadata or the shape. Nothing here names a kernel, an argument or a constant of RMSNorm.
 
   Launch values use a small vocabulary. A buffer is bound to a QS argument (`qs_param`) or to a
   `const_buffer`; a scalar is `p.<member>` (a member of a QS struct argument) or an integer
   literal. Anything else makes the entry UNSUPPORTED, naming the expression. `domain`,
-  `preconditions`, `lsize_expr`, `tgid_bound` and `row_slice` are expressions (`Expr`).
+  `preconditions`, `lsize_expr`, `tgid_bound` and `row_slice` are exported trees (`Expr`).
 -/
 import Lean.Data.Json
 import Std.Data.TreeMap.Raw
 import Llvmlean.Claim
 import Llvmlean.Expr
 import Llvmlean.Sha256
+import Llvmlean.Input
 
 namespace Llvmlean.Binding
 
@@ -228,12 +229,14 @@ structure Plan where
   /-- Entries whose kernels were not extracted. -/
   skipped : List (String × String)
 
-/-- The switch arm of a homology entry key `<qs kernel>[op=<N>:<name>]`, if the key has one. -/
+/-- The switch arm of a homology entry key `<qs kernel>[op=<N>:<name>]`, if the key has one:
+    `N` in strict decimal (`Input.strictNat?`) followed by `:`. A key that has `[op=` without
+    such an arm has none here; `resolve` refuses it. -/
 def switchArm (entry : String) : Option Nat :=
   match entry.splitOn "[op=" with
-  | [_, rest] =>
-    let ds := rest.toList.takeWhile Char.isDigit
-    if ds.isEmpty then none else some (String.ofList ds).toNat!
+  | [_, rest] => match rest.splitOn ":" with
+    | n :: _ :: _ => Input.strictNat? n
+    | _ => none
   | _ => none
 
 /-- One byte of a pair id: a byte of `[A-Za-z0-9_]` stands for itself; any other byte is `_x`
@@ -562,6 +565,13 @@ def mlxFills (qs mlx : Func) (qsPlan : LaunchPlan) (bufs : List (String × Json)
   let some dense := fills.mapM id | unsupported "MLX buffer slots are not dense"
   pure { fills := dense, named }
 
+/-- The widest integer type, in bits, of the kernels' parameters and of the QS struct members the
+    binding writes: the bound of every integer the binding states. -/
+def intWidth (fs : List Func) (members : List (String × (Ty × SVal))) : Nat :=
+  let width : Ty → Nat := fun | .int w => w | _ => 0
+  let ps := fs.flatMap fun f => f.params.toList.map (width ·.ty)
+  (ps ++ members.map (width ·.2.1)).foldl max 0
+
 /-- Resolves one variant of one entry. -/
 def resolveVariant (entry vname : String) (e v : Json) (qs : Func) (mlx : Kernel) (domain : Ex) :
     Except String Variant := do
@@ -583,6 +593,20 @@ def resolveVariant (entry vname : String) (e v : Json) (qs : Func) (mlx : Kernel
   let (qsPlan, members) ← qsFills qs bufs [rows, rl]
   let mlxPlan ← mlxFills qs mlx.func qsPlan bufs scalars members
   let checks ← (← arr (← field v "preconditions")).mapM (tree "precondition")
+  -- Every integer of the variant fits the widest integer type the two kernels use.
+  let w := intWidth (qs :: [mlx.func]) members
+  let slices ← bufs.filterMapM fun (_, b) => match b.getObjVal? "row_slice" with
+    | .ok rs => do pure (some (← tree "row_slice" rs))
+    | .error _ => pure none
+  let scalarTrees ← scalars.mapM fun (n, sc) => tree s!"scalar `{n}`" sc
+  let trees := [("domain", domain), ("tgid_bound", tgidBound), ("lsize_expr", lsizeExpr)] ++
+    checks.map (("precondition", ·)) ++ slices.map (("row_slice", ·)) ++ scalarTrees.map (("scalar", ·))
+  for (what, t) in trees do
+    for n in Expr.literals t do
+      unless n < 2 ^ w do unsupported s!"literal {n} in {what} {t.text} does not fit i{w}, the widest integer type of the kernels"
+  for f in qsPlan.fills.toList ++ mlxPlan.fills.toList do
+    if let .lit _ _ len _ := f then
+      unless len < 2 ^ w do unsupported s!"const_buffer len {len} does not fit i{w}, the widest integer type of the kernels"
   pure { entry, variant := vname, mlx, domain, select := checks.filter isShapeOnly, checks,
          lsizeExpr, tgidBound, qsPlan, mlxPlan }
 
@@ -604,6 +628,8 @@ def resolve (family : String) (binding : Json) (kernels : List Kernel) : Except 
   let mut skipped : List (String × String) := []
   let mut qsK : Option Kernel := none
   for ((key, e), dom) in all.zip domains do
+    if (key.splitOn "[op=").length > 1 && (switchArm key).isNone then
+      throw s!"entry key `{key}`: `[op=` without a switch arm `[op=<N>:<name>]` (N in strict decimal)"
     let qn ← str e "qs_kernel"
     let mn ← str e "mlx_host_name"
     let dom := dom.map (withScopeLimit stated)
@@ -661,10 +687,11 @@ def device (j : Json) : Except String Device := do
   pure { deviceId := ← need "device_id", chip := ← need "chip", gpuFamily := ← need "gpu_family",
          driverVersion := ← need "driver_version", maxThreads }
 
-/-- Reads the device profile file; an absent or unreadable file fails. -/
+/-- Reads the device profile file: a regular file of JSON without a duplicate key
+    (`Input.readRegularText`, `Input.parseJson`); anything else fails. -/
 def readDevice (path : System.FilePath) : IO Device := do
-  unless ← path.pathExists do throw (IO.userError s!"device profile {path} is absent")
-  IO.ofExcept (device (← IO.ofExcept (Json.parse (← IO.FS.readFile path))))
+  let text ← Input.readRegularText path
+  IO.ofExcept (device (← IO.ofExcept (Input.parseJson "device profile" text)))
 
 /-- The device profile's file name in the bindings folder. -/
 def deviceFile : String := "quickdevice-probe.json"
@@ -675,9 +702,10 @@ def sumsFile : String := "SHA256SUMS"
 /-- The vendored inputs of a folder: exactly the files its `SHA256SUMS` lists (lines
     `<sha256>  <name>`), each present with that digest (computed here). A listed file that is
     missing or differs, a malformed line, or any `*.json` of the folder that is not listed
-    refuses the run. Returns each name with its digest, in list order. -/
+    refuses the run. `SHA256SUMS` and every listed file must be regular files
+    (`Input.readRegular`). Returns each name with its digest, in list order. -/
 def vendored (dir : System.FilePath) : IO (List (String × String)) := do
-  let text ← IO.FS.readFile (dir / sumsFile)
+  let text ← Input.readRegularText (dir / sumsFile)
   let rows ← ((text.splitOn "\n").filter (!·.isEmpty)).mapM fun l =>
     match l.splitOn "  " with
     | [sha, name] =>
@@ -687,7 +715,7 @@ def vendored (dir : System.FilePath) : IO (List (String × String)) := do
   for (name, sha) in rows do
     let p := dir / name
     unless ← p.pathExists do throw (IO.userError s!"vendored file {name} is listed in {sumsFile} but missing")
-    let got := Sha256.hex (← IO.FS.readBinFile p)
+    let got := Sha256.hex (← Input.readRegular p)
     unless got == sha do throw (IO.userError s!"vendored file {name} has sha256 {got}, {sumsFile} lists {sha}")
   for e in ← dir.readDir do
     if e.path.extension == some "json" && !rows.any (·.1 == e.fileName) then
@@ -712,7 +740,7 @@ def bindingFiles (dir : System.FilePath) : IO (List (String × System.FilePath))
 /-- Reads and resolves every binding of a folder against the kernels. -/
 def loadPlans (dir : System.FilePath) (kernels : List Kernel) : IO (List Plan) := do
   let plans ← (← bindingFiles dir).mapM fun (family, path) => do
-    let json ← IO.ofExcept (Json.parse (← IO.FS.readFile path))
+    let json ← IO.ofExcept (Input.parseJson path.toString (← Input.readRegularText path))
     match resolve family json kernels with
     | .ok p => pure p
     | .error e => throw (IO.userError s!"{family}: {e}")

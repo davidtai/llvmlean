@@ -1,0 +1,5 @@
+# Source pins of admitted modules. One row per module: path	source repository	commit	source file
+# in that repository the module was compiled from or with. The claim generator reads the scope
+# probe's row for the report; admission/probe/compile.sh reads its commit. admission/manifest.tsv
+# keeps its own format (the quickproof gate pins its sha256).
+admission/air/mlx_rms_looped_limit.mlxflags.ll	ml-explore/mlx	266a9bd0145351e3c5f95b8341a576ca1d61f1b9	mlx/backend/metal/kernels/defines.h

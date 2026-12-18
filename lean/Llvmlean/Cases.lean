@@ -218,11 +218,25 @@ def domainOf : Except Refused Variant → Option Ex
   | .ok v => some v.domain
   | .error r => r.domain
 
-/-- The shape is in the pair's claimed scope: one of its binding entries' domains holds. -/
+/-- Where the shape lies against the pair's claimed scope (the union of its entries' domains):
+    `true` when a domain holds, `false` when every domain evaluates to false, and a failure,
+    naming the domain, when one does not evaluate (an unknown name, a division by zero). -/
+def scopeOf (p : PairPlan) (k : Consts) (s : Shape) : Except String Bool := do
+  let mut inside := false
+  for v in p.variants do
+    let some d := domainOf v | throw s!"UNSUPPORTED: `{entryOf v}` has no domain"
+    match Expr.evalBool (env k s) noDisjoint d with
+    | .ok b => inside := inside || b
+    | .error m => throw s!"UNSUPPORTED: domain {d.text} of `{entryOf v}` does not evaluate: {m}"
+  pure inside
+
+/-- The shape is a case of the pair: unless every domain evaluates to false. A domain that fails
+    to evaluate makes the shape a case, and the case UNSUPPORTED (`run`); it is never counted
+    outside the claimed scope. -/
 def inScope (p : PairPlan) (k : Consts) (s : Shape) : Bool :=
-  p.variants.any fun v => match domainOf v with
-    | some d => (Expr.evalBool (env k s) noDisjoint d).toOption == some true
-    | none => false
+  match scopeOf p k s with
+  | .ok false => false
+  | _ => true
 
 /-- The `lsize` bound of a pair: the minimum of the device's maximum threads per threadgroup
     and the kernels' declared limits (`air.max_work_group_size`), with its source. -/
@@ -240,7 +254,8 @@ def lsizeBound (deviceMax : Nat) (qs mlx : Func) : Nat × String :=
 /-- The variant that applies at `s`: the pair's entries whose domain holds (exactly one), then
     its resolved variants whose shape preconditions hold (exactly one). -/
 def pick (p : PairPlan) (k : Consts) (s : Shape) : Except String Variant := do
-  let ev (e : Ex) := Expr.evalBool (env k s) noDisjoint e
+  let ev (e : Ex) := (Expr.evalBool (env k s) noDisjoint e).mapError fun m =>
+    s!"UNSUPPORTED: {e.text} does not evaluate: {m}"
   let mut hits : List (String × List (Except Refused Variant)) := []
   for v in p.variants do
     let (key, dom) := match v with
@@ -266,9 +281,30 @@ def pick (p : PairPlan) (k : Consts) (s : Shape) : Except String Variant := do
     | _ => throw s!"UNSUPPORTED: two variants of `{key}` apply"
   | _ => throw s!"UNSUPPORTED: binding domains overlap ({", ".intercalate (hits.map (·.1))})"
 
+/-- The element count of a float buffer at a shape (the product of its count's shape fields). -/
+def floatCount (s : Shape) : Fill → Option Nat
+  | .floats _ _ cnt _ _ => some (cnt.foldl (fun n f => n * (s.get? f).getD 0) 1)
+  | _ => none
+
+/-- The constant buffers of a variant fit its case: each `const_buffer.len` is at most the
+    element count of the case's float buffers (`M * H` for a row-sliced buffer), the region a
+    `const_buffer` stands in for. A larger one fails, naming both. -/
+def constBuffersFit (v : Variant) (s : Shape) : Except String Unit := do
+  let fills := v.qsPlan.fills.toList ++ v.mlxPlan.fills.toList
+  let cap := (fills.filterMap (floatCount s)).foldl max 0
+  for f in fills do
+    if let .lit _ _ len _ := f then
+      unless len ≤ cap do
+        throw s!"UNSUPPORTED: const_buffer len {len} is above {cap}, the element count of the case's float buffers"
+
 /-- The verdict of one case of a pair, at a shape in its claimed scope. -/
 def run (p : PairPlan) (k : Consts) (pair : Runner) (s : Shape) : Outcome :=
-  match pick p k s with
+  let picked : Except String Variant := do
+    unless ← scopeOf p k s do throw "UNSUPPORTED: the shape is outside the claimed scope"
+    let v ← pick p k s
+    constBuffersFit v s
+    pure v
+  match picked with
   | .error m => { verdict := .unsupported, detail := m }
   | .ok v =>
     let entry := s!"{v.entry}/{v.variant}"

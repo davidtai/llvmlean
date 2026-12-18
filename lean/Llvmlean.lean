@@ -6,6 +6,7 @@ import Llvmlean.Diff
 import Llvmlean.Claim
 import Llvmlean.Expr
 import Llvmlean.Sha256
+import Llvmlean.Input
 import Llvmlean.Binding
 import Llvmlean.Generate
 import Llvmlean.Cases

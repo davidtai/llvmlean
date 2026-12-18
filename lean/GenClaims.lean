@@ -1,9 +1,11 @@
 /-
-  `lake exe l5-claims <pairs dir> <lean dir> <scope probe module> <M bound> <sample size> <seed> <chunks>`:
+  `lake exe l5-claims <pairs dir> <lean dir> <repository root> <M bound> <sample size> <seed> <chunks>`:
   stage 2 of the claim generator. It reads exactly the vendored inputs `<pairs dir>/SHA256SUMS`
   lists, checking their digests, and the device profile among them; it records the device
-  profile's and the admitted scope probe module's sha256 in the report. A malformed number
-  argument exits with code 2. For every kernel pair it computes the spread of shapes, runs the cases in
+  profile's sha256 in the report, and the scope constant's source from the admission records
+  (`admission/manifest.tsv`, `admission/pins.tsv` under the repository root) of the extracted
+  probe module. A number argument that is not strict decimal, or out of range, exits with code
+  2. For every kernel pair it computes the spread of shapes, runs the cases in
   the pair's claimed scope with the compiled evaluator (the code `native_decide` runs), counts
   the others, and writes:
   - `Gen/Proofs/<Family><k>.lean`: one theorem per PROVED case;
@@ -102,15 +104,32 @@ def basePoints (p : Binding.PairPlan) (si : Cases.SpreadInput) (k : Cases.Consts
   if out.detail.length == 0 && out.verdict == .unsupported then IO.eprintln s!"{s.fields}: empty detail"
   pure out
 
-/-- A command-line number: decimal digits only, at least `least`. -/
+/-- A command-line number: strict decimal (`Input.strictNat?`), at least `least`. -/
 def number (what s : String) (least : Nat) : Except String Nat :=
-  match s.toNat? with
+  match Input.strictNat? s with
   | some n => if n ≥ least then pure n else throw s!"l5-claims: {what} is {n}, below {least}"
-  | none => throw s!"l5-claims: {what} `{s}` is not a natural number"
+  | none => throw s!"l5-claims: {what} `{s}` is not a natural number in strict decimal"
+
+/-- The scope constant's source, from the admission records of the extracted probe module: the
+    module (`Gen.kernelSources`), its `pass` row in `admission/manifest.tsv` (whose sha256 the
+    module's bytes must have) and its pin in `admission/pins.tsv`. -/
+def probeSource (root : System.FilePath) : IO String := do
+  let some probe := Gen.kernels.find? (·.func.name == Binding.scopeProbeKernel)
+    | throw (IO.userError s!"the scope probe {Binding.scopeProbeKernel} is not extracted")
+  let some path := Gen.kernelSources.lookup probe.leanName
+    | throw (IO.userError s!"no admitted module recorded for {probe.leanName}")
+  let manifest ← Input.readRegularText (root / "admission" / "manifest.tsv")
+  let pins ← Input.readRegularText (root / "admission" / "pins.tsv")
+  let rowSha ← IO.ofExcept (Input.manifestSha manifest path)
+  let sha := Sha256.hex (← Input.readRegular (root / path))
+  unless sha == rowSha do
+    throw (IO.userError s!"{path} has sha256 {sha}, the admission manifest records {rowSha}")
+  let pin ← IO.ofExcept (Input.pinOf pins path)
+  pure s!"{pin.repo} {pin.source} at {pin.commit}, via the admitted probe {path} (sha256 {sha})"
 
 def main (args : List String) : IO UInt32 := do
-  let [pairsDir, leanDir, probePath, mCapS, sampleS, seedS, chunksS] := args | do
-    IO.eprintln "usage: l5-claims <pairs dir> <lean dir> <scope probe module> <M bound> <sample size> <seed> <chunks>"
+  let [pairsDir, leanDir, root, mCapS, sampleS, seedS, chunksS] := args | do
+    IO.eprintln "usage: l5-claims <pairs dir> <lean dir> <repository root> <M bound> <sample size> <seed> <chunks>"
     return 2
   let parsed : Except String (Nat × Nat × Nat × Nat) := do
     pure (← number "M bound" mCapS 1, ← number "sample size" sampleS 0, ← number "seed" seedS 0,
@@ -124,7 +143,7 @@ def main (args : List String) : IO UInt32 := do
   let some deviceSha := files.lookup Binding.deviceFile | do
     IO.eprintln s!"l5-claims: {Binding.deviceFile} is not listed in {Binding.sumsFile}"
     return 1
-  let probeSha := Sha256.hex (← IO.FS.readBinFile probePath)
+  let scopeSource ← probeSource root
   let dev ← Binding.readDevice (System.FilePath.mk pairsDir / Binding.deviceFile)
   IO.println s!"device {dev.deviceId} ({dev.chip}, {dev.gpuFamily}, {dev.driverVersion}): max_threads_per_group {dev.maxThreads} (metal)"
   let plans ← Binding.loadPlans pairsDir Gen.kernels
@@ -167,7 +186,7 @@ def main (args : List String) : IO UInt32 := do
           ("UNSUPPORTED", (counts[3]! : Json))]),
         ("lsize_bound", Json.mkObj [("value", (lsizeMax : Json)), ("source", boundSource)]),
         ("scope_constant", Json.mkObj [("value", (plan.scopeLimit : Json)),
-          ("source", s!"MLX defines.h RMS_LOOPED_LIMIT at 266a9bd01 via admitted probe {probeSha}")]),
+          ("source", scopeSource)]),
         ("constants", natsJson si.consts),
         ("bounds", Json.mkObj [("H", ((max si.hCap si.hPowMax : Nat) : Json)), ("H_base_points", (si.hCap : Json)),
           ("H_powers_of_two_up_to", (si.hPowMax : Json)), ("M", (si.mCap : Json)), ("lsize", (si.lsizeMax : Json))]),

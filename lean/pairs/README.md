@@ -1,8 +1,13 @@
 # Vendored inputs of the claim generator
 
 The claim generator (`lake exe l5-pairs`, `lake exe l5-claims`) reads only the files in this
-folder and the kernels that `test-lean.sh` extracts from `admission/air`. `test-lean.sh` checks
-the files against `SHA256SUMS` before it runs the generator.
+folder, the kernels that `test-lean.sh` extracts from `admission/air`, and the scope probe's
+admission records (`admission/manifest.tsv`, `admission/pins.tsv`). `test-lean.sh` checks the
+files against `SHA256SUMS` before it runs the generator.
+
+Every input is read under the rules of `Llvmlean.Input`: only a regular file is read (a
+symlink, a FIFO or a directory in its place is refused), JSON with a key twice in one object is
+refused, and a number read from text is strict decimal (no `_`, no leading zero).
 
 | File | Source | sha256 |
 |---|---|---|
@@ -24,18 +29,27 @@ the files against `SHA256SUMS` before it runs the generator.
   tree reads must be `p.<shape field>`, `tgid` or `scope_limit` where it is evaluated; any
   other name makes the case UNSUPPORTED. `%` takes a positive divisor only, where Lean's `%`
   and the exporter's floor mod agree; a negative one is an evaluation failure, which never
-  holds.
+  holds. Every integer a variant states (each `num` and each `const_buffer.len`) must fit the
+  widest integer type of the two kernels' parameters and the QS struct members (i32 here),
+  else the variant is UNSUPPORTED, naming the value; a `const_buffer.len` above the element
+  count of the case's float buffers (`M * H`) makes the case UNSUPPORTED.
 - The generator uses the entries whose QS kernel (`qs_kernel`) and MLX kernel (`mlx_host_name`)
   are both extracted. Each (QS kernel, MLX kernel) is one pair, with id `<qs kernel>__<mlx AIR
   function name>`. Today these are `qs_rms_norm_mlx_bf16__rms_loopedbfloat16` (entry `looped`)
   and `qs_rms_norm_mlx_bf16__rmsbfloat16` (entries `single_row_aligned` and `single_row_tail`),
   weighted and unweighted. The `f32` entries and `qs_rms_norm_bf16` are skipped and listed as
   skipped in the report.
-- A pair's claimed scope is the union of its entries' domains. The scope constant (4096 for
-  RMSNorm) is MLX's `RMS_LOOPED_LIMIT`, measured by running the admitted probe kernel
+- A pair's claimed scope is the union of its entries' domains. A shape is outside it only when
+  every domain evaluates to false; a domain that does not evaluate (an unknown name, a division
+  by zero) makes the shape a case, UNSUPPORTED and naming the domain. The scope constant (4096
+  for RMSNorm) is MLX's `RMS_LOOPED_LIMIT`, measured by running the admitted probe kernel
   (`admission/probe/`, `admission/air/mlx_rms_looped_limit.mlxflags.ll`) in the interpreter
   (`Binding.scopeLimit`). The `num` literal the domain trees compare `p.H` with must equal it;
-  otherwise every variant is UNSUPPORTED, naming both.
+  otherwise every variant is UNSUPPORTED, naming both. The report names the constant's source
+  from the probe module's `pass` row in `admission/manifest.tsv` (its bytes must have that
+  sha256) and its row in `admission/pins.tsv` (repository, commit, source file).
+- A switch-arm entry key must have a strict-decimal arm number: a key with `[op=` and no
+  `[op=<N>:` refuses the run.
 - Pair ids: `<qs kernel>__<mlx AIR function name>`, and `<qs kernel>_op<N>__<mlx AIR function
   name>` for a homology switch-arm entry (`<qs kernel>[op=<N>:<name>]`). Any byte outside
   `[A-Za-z0-9_]` is written `_x` and two lowercase hex digits (`Binding.pairId`). A duplicate
