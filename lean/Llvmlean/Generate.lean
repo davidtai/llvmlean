@@ -157,7 +157,7 @@ def pairsModule (plans : List Plan) (kernelModule : String) : Except String Stri
       for v in p.variants do
         if let .error r := v then
           defs := defs ++ [s!"-- UNSUPPORTED: binding entry `{r.entry}`, variant `{r.variant}`: {r.reason}\n"]
-      let (ds, q, m) ← pairLaunches plan.scopeLimit plan.align p
+      let (ds, q, m) ← pairLaunches plan.scopeLimit p.align p
       defs := defs ++ ds
       qsLArms := qsLArms ++ [s!"  | .{c}, s =>\n    {q}"]
       mlxLArms := mlxLArms ++ [s!"  | .{c}, s =>\n    {m}"]

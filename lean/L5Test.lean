@@ -20,6 +20,8 @@ namespace L5Test
 
 def single : Pair := .qs_rms_norm_mlx_bf16__rmsbfloat16
 def looped : Pair := .qs_rms_norm_mlx_bf16__rms_loopedbfloat16
+def singleF32 : Pair := .qs_rms_norm_mlx_f32__rmsfloat32
+def loopedF32 : Pair := .qs_rms_norm_mlx_f32__rms_loopedfloat32
 
 def s0 : Shape := { H := 256, M := 1, lsize := 64, tgid := 0, has_weight := 1, x_align := 0 }
 
@@ -36,6 +38,18 @@ def exportFile : String := "rms_norm.parsed.json"
 #guard Binding.floatBits .bf16 ⟨5, 1⟩ == some 0x3F00
 #guard Binding.floatBits .bf16 ⟨1, 1⟩ == none
 #guard Binding.floatBits .bf16 ⟨0, 0⟩ == some 0
+
+/-! ## Element types: the export's dtype table and the kernels' argument types -/
+
+#guard Binding.dtypeTy "bfloat16_t" == some .bf16
+#guard Binding.dtypeTy "float" == some .f32
+#guard Binding.dtypeTy "half" == none
+-- The two tables do not mix: an AIR type name is not a dtype, nor a dtype an AIR type name.
+#guard Binding.dtypeTy "bfloat" == none
+#guard Binding.floatTy "bfloat16_t" == none
+#guard Binding.floatTy "bfloat" == some .bf16
+#guard Binding.floatTy "float" == some .f32
+#guard Binding.floatTy "half" == none
 
 /-! ## Binding trees: the closed vocabulary, read from JSON and evaluated -/
 
@@ -207,7 +221,7 @@ open Lean Meta in
   let .inductInfo i ← getConstInfo ``Gen.Pairs.Pair | throwError "Pair is not an inductive type"
   let ctors := i.ctors.map (·.getString!)
   let listed := Gen.Pairs.Pair.family.map (ctorId ·.1)
-  unless ctors.length == 2 && listed.length == ctors.length && ctors.all (fun c => listed.count c == 1) do
+  unless !ctors.isEmpty && listed.length == ctors.length && ctors.all (fun c => listed.count c == 1) do
     throwError "Pair.family does not list every pair once: {ctors} against {listed}"
 
 /-! ## The device profile: `max_threads_per_group` measured on the device, or nothing -/
@@ -391,9 +405,15 @@ def identJ (path : List String) : Json := Json.mkObj [("ident", Json.arr (path.m
 open Lean (Json) in
 def cmpJ (op : String) (l r : Json) : Json := Json.mkObj [("cmp", op), ("l", l), ("r", r)]
 
+def alignedF32E := "qs_rms_norm_mlx_f32[path=single_row_aligned]"
 def loopedE := "qs_rms_norm_mlx_bf16[path=looped]"
 def alignedE := "qs_rms_norm_mlx_bf16[path=single_row_aligned]"
 def tailE := "qs_rms_norm_mlx_bf16[path=single_row_tail]"
+
+/-- What the extractor says of the QS-order kernels, in export order: `qs_rms_norm_bf16` has a
+    `shufflevector`, `qs_rms_norm_f32` calls `@air.fma.f32`; neither is in the meaning table. -/
+def refusedWhy : List String :=
+  ["Unsupported: instruction in @qs_rms_norm_bf16", "UnknownCallee: @air.fma.f32 in @qs_rms_norm_f32"]
 
 open Lean (Json) in
 def resolveJson (j : Json) : IO Binding.Plan := IO.ofExcept (Binding.resolve "rms_norm" j Gen.kernels)
@@ -426,13 +446,67 @@ def pairPlan (plan : Binding.Plan) (p : Pair) : IO Binding.PairPlan :=
 open Lean (Json) in
 #eval show IO Unit from do
   let j ← exportJson
-  let base ← resolveJson j
+  let base ← IO.ofExcept (Binding.resolve "rms_norm" j Gen.kernels Gen.refusedKernels)
   unless (refusals base).isEmpty do throw (IO.userError s!"the vendored export has refusals: {refusals base}")
-  unless base.variants.length == 6 && base.skipped.length == 4 && base.scopeLimit == 4096 do
-    throw (IO.userError s!"expected 6 variants, 4 skipped entries, scope 4096")
-  unless (base.pairs.map (·.id)) == [ctorId looped, ctorId single] do
+  -- Every entry of the export is a pair: the bf16 and f32 MLX-order entries resolve (10
+  -- variants), the QS-order entries' kernels the extractor refused, and none is skipped.
+  unless base.variants.length == 10 && base.skipped.isEmpty && base.scopeLimit == 4096 do
+    throw (IO.userError s!"expected 10 variants, no skipped entry, scope 4096: {base.variants.length}, {base.skipped}")
+  unless (base.pairs.map (·.id)) == [ctorId looped, ctorId single, ctorId loopedF32, ctorId singleF32] do
     throw (IO.userError s!"pairs: {base.pairs.map (·.id)}")
-  unless (← pairPlan base single).variants.length == 4 do throw (IO.userError "single_row pair: 4 variants")
+  unless (← pairPlan base single).variants.length == 4 && (← pairPlan base singleF32).variants.length == 2 do
+    throw (IO.userError "single_row pairs: 4 (bf16) and 2 (f32) variants")
+  -- Each pair's launch alignment is the largest its two kernels require (`Func.maxAlign`): 8 for
+  -- the bf16 pairs, 4 for the f32 pairs.
+  for (p, a) in [(looped, 8), (single, 8), (loopedF32, 4), (singleF32, 4)] do
+    let pp ← pairPlan base p
+    unless pp.align == a && pp.align == max (Binding.Func.maxAlign pp.qs.func) (Binding.Func.maxAlign pp.mlx.func) do
+      throw (IO.userError s!"{ctorId p}: launch alignment {pp.align}, expected {a}")
+  -- The generated pairs are exactly the resolved ones (Pair.family lists each once, above).
+  unless (Gen.Pairs.Pair.family.map (ctorId ·.1)) == base.pairs.map (·.id) do
+    throw (IO.userError s!"Gen.Pairs: {Gen.Pairs.Pair.family.map (ctorId ·.1)}")
+  -- A pair whose kernel the extractor refused is UNSUPPORTED with the extractor's message, not
+  -- skipped; without the refusal list the entry is only skipped.
+  unless (Gen.refusedKernels.map (·.1)) == ["qs_rms_norm_bf16", "qs_rms_norm_f32"] do
+    throw (IO.userError s!"refused kernels: {Gen.refusedKernels.map (·.1)}")
+  let refusedIds := base.refusedPairs.map (·.1)
+  unless refusedIds == ["qs_rms_norm_bf16__rmsbfloat16", "qs_rms_norm_f32__rmsfloat32"] do
+    throw (IO.userError s!"refused pairs: {refusedIds}")
+  unless base.refusedPairs.length == refusedWhy.length
+      && (base.refusedPairs.zip refusedWhy).all fun ((_, _, why), want) =>
+        contains why "UNSUPPORTED: extraction refused" && contains why want do
+    throw (IO.userError s!"refusal messages: {base.refusedPairs}")
+  let noList ← resolveJson j
+  unless noList.refusedPairs.isEmpty && noList.skipped.length == 2 do
+    throw (IO.userError s!"without the refusal list: {noList.refusedPairs}, {noList.skipped}")
+  -- Element types come from the kernels' argument types (`air.arg_type_name`) and the export's
+  -- dtype: every float buffer and constant buffer of the f32 pairs is f32, of the bf16 pairs bf16.
+  let ftys (p : Binding.PairPlan) : List FTy := (p.variants.filterMap (·.toOption)).flatMap fun v =>
+    (v.qsPlan.fills.toList ++ v.mlxPlan.fills.toList).filterMap fun
+      | .floats _ t .. => some t
+      | .lit _ t .. => some t
+      | _ => none
+  for (p, t) in [(single, FTy.bf16), (looped, .bf16), (singleF32, .f32), (loopedF32, .f32)] do
+    let ts := ftys (← pairPlan base p)
+    unless !ts.isEmpty && ts.all (· == t) do throw (IO.userError s!"{ctorId p}: element types {repr ts}")
+  -- Another argument type in the QS f32 kernel's metadata changes the plan: `float` read as
+  -- `bfloat` no longer matches MLX's `float` (weighted) or the export's dtype (unweighted).
+  let retyped := Gen.kernels.map fun k =>
+    if k.func.name == "qs_rms_norm_mlx_f32" then
+      { k with func := { k.func with argTypes := k.func.argTypes.map fun t => if t == "float" then "bfloat" else t } }
+    else k
+  let rt ← IO.ofExcept (Binding.resolve "rms_norm" j retyped Gen.refusedKernels)
+  let rrs := refusals rt
+  unless rrs.length == 4 && rrs.all (contains · "element type") do
+    throw (IO.userError s!"QS f32 kernel read as bfloat: {rrs}")
+  -- The const_buffer dtype comes from the export through the dtype table: an unknown dtype is
+  -- UNSUPPORTED, and a known dtype that is not the QS argument's element type is too.
+  expectRefused j ["bindings", alignedF32E, "variants", "unweighted", "buffers", "w", "const_buffer", "dtype"]
+    (fun _ => "half") "const_buffer dtype `half` is not in the dtype table"
+  expectRefused j ["bindings", alignedE, "variants", "unweighted", "buffers", "w", "const_buffer", "dtype"]
+    (fun _ => "float") "the const_buffer dtype is not the element type `bfloat` of QS `w`"
+  expectRefused j ["bindings", alignedF32E, "variants", "unweighted", "buffers", "w", "const_buffer", "dtype"]
+    (fun _ => "bfloat16_t") "the const_buffer dtype is not the element type `float` of QS `w`"
   unless base.source == "targets/bindings/rms_norm.json" && base.sourceSha.length == 64
       && base.homologyFamily == "norm_rope_softmax" do
     throw (IO.userError s!"source: {base.source} {base.sourceSha} {base.homologyFamily}")
@@ -531,7 +605,7 @@ open Lean (Json) in
     if k.func.name == Binding.scopeProbeKernel then { k with func := probeStoring 4000 } else k
   let other ← IO.ofExcept (Binding.resolve "rms_norm" j kernels)
   let ms := refusals other
-  unless ms.length == 6 && ms.all (fun m => contains m "4096" && contains m "4000") && other.scopeLimit == 4000 do
+  unless ms.length == 10 && ms.all (fun m => contains m "4096" && contains m "4000") && other.scopeLimit == 4000 do
     throw (IO.userError s!"probe mismatch: {ms}")
   -- Without the probe kernel there is no scope constant.
   match Binding.resolve "rms_norm" j (Gen.kernels.filter (·.func.name != Binding.scopeProbeKernel)) with
@@ -698,6 +772,11 @@ open Lean (Json) in
   let wrong := Cases.run sp k0 { runnerOf single (qsFunc single) with mlxFunc := mlxFunc looped } s0
   unless wrong.verdict == .unsupported && contains wrong.detail "generated mlxFunc gives" do
     throw (IO.userError s!"MLX kernel mismatch: {wrong.verdict.name} {wrong.detail}")
+  -- A runner whose QS kernel is not the binding variant's is UNSUPPORTED.
+  let wrongQs := Cases.run sp k0 (runnerOf single (qsFunc singleF32)) s0
+  unless wrongQs.verdict == .unsupported
+      && contains wrongQs.detail "generated qsFunc gives qs_rms_norm_mlx_f32, the binding qs_rms_norm_mlx_bf16" do
+    throw (IO.userError s!"QS kernel mismatch: {wrongQs.verdict.name} {wrongQs.detail}")
 
 -- has_weight takes 0 and 1 only.
 #guard Cases.candidates (siH 16384) "has_weight" == [0, 1]
@@ -789,10 +868,26 @@ open Lean Meta in
   let report ← IO.ofExcept (Input.parseJson "l5-report.json" (← Input.readRegularText "l5-report.json"))
   let rows := ((j.getObjValAs? (Array Json) "theorems").toOption.getD #[]).toList
   -- The report's scope-constant source is the probe's pin and admitted module.
-  let srcs := ((report.getObjValAs? (Array Json) "pairs").toOption.getD #[]).toList.map fun p =>
+  let reportPairs := ((report.getObjValAs? (Array Json) "pairs").toOption.getD #[]).toList
+  let run := reportPairs.filter fun p => (p.getObjVal? "counts").toOption.isSome
+  let srcs := run.map fun p =>
     ((p.getObjVal? "scope_constant").bind (·.getObjValAs? String "source")).toOption.getD ""
   unless !srcs.isEmpty && srcs.all (fun s => contains s mlxPin && contains s probePath && contains s "ml-explore/mlx") do
     throwError "scope-constant sources: {srcs}"
+  -- Every generated pair has counts in the report, and every pair whose kernel the extractor
+  -- refused is there as UNSUPPORTED with the extractor's message.
+  let str (p : Json) (k : String) : String := (p.getObjValAs? String k).toOption.getD ""
+  unless (run.map (str · "pair")) == Gen.Pairs.Pair.family.map (ctorId ·.1) do
+    throwError "report pairs with counts: {run.map (str · "pair")}"
+  -- The spread used each pair's own launch alignment: 8 for the bf16 pairs, 4 for the f32 pairs.
+  let aligns := run.map fun p => (p.getObjValAs? Nat "launch_alignment").toOption
+  unless aligns == [some 8, some 8, some 4, some 4] do throwError "report launch alignments: {aligns}"
+  let unsup := reportPairs.filter fun p => str p "verdict" == "UNSUPPORTED"
+  unless (unsup.map (str · "pair")) == ["qs_rms_norm_bf16__rmsbfloat16", "qs_rms_norm_f32__rmsfloat32"]
+      && unsup.length == refusedWhy.length
+      && (unsup.zip refusedWhy).all (fun (p, want) => contains (str p "reason") want)
+      && unsup.all (fun p => contains (str p "reason") "extraction refused" && !contains (str p "reason") "//") do
+    throwError "UNSUPPORTED pairs in the report: {unsup.map (·.compress)}"
   let ps ← manifestProblems rows report
   unless ps.isEmpty do throwError "theorems.json: {ps}"
   unless (← generatedTheorems).length == rows.length do throwError "the generated theorems are not the rows"

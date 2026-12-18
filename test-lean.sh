@@ -11,38 +11,69 @@ zig build-exe "$dir/extract.zig" -O Debug -femit-bin="$work/llvmlean-extract"
 gen=$dir/lean/Gen
 rm -rf "$gen" "$dir/lean/theorems.json" "$dir/lean/l5-report.json"
 mkdir -p "$gen"
+# Extracts one kernel into Gen/<module>.lean. On a refusal it returns 1 and leaves the
+# extractor's message in $work/emit.err.
 emit() {
     local ir=$1 fn=$2 def=$3 module=$4
-    "$work/llvmlean-extract" --lean "$dir/admission/air/$ir" "$fn" "$def" > "$work/$module.lean"
+    "$work/llvmlean-extract" --lean "$dir/admission/air/$ir" "$fn" "$def" > "$work/$module.lean" 2> "$work/emit.err" || return 1
     printf 'import Llvmlean\n\n' | cat - "$work/$module.lean" > "$gen/$module.lean"
 }
+# A Lean string literal of the first line of the extractor's message, the repository path
+# removed.
+leanMsg() {
+    local m
+    m=$(head -n 1 "$work/emit.err" | sed "s|$dir/||g")
+    m=${m//\\/\\\\}
+    m=${m//\"/\\\"}
+    printf '"%s"' "$m"
+}
 # mlxflags is the working pair; qsflags (same bodies, other language version) is the check.
-# The working kernels are listed in Gen/Kernels.lean, the claim generator's kernel index.
+# The working kernels are listed in Gen/Kernels.lean, the claim generator's kernel index. A
+# kernel the extractor refuses (mlxflags) is listed in Gen.refusedKernels with the extractor's
+# message, and the generator reports its pairs UNSUPPORTED with it; the same kernel's qsflags
+# check may be refused too. Any other refusal fails the run.
 imports=""
 index=""
 sources=""
+refused=""
+refusedFns=" "
 for flags in mlxflags qsflags; do
     sfx=$([[ $flags == qsflags ]] && echo Q || true)
+    # Every RMSNorm kernel the binding export names: the MLX-order QS kernels, the QS-order QS
+    # kernels, and MLX's single-row and looped kernels, in bf16 and f32.
     for k in "qs_ops qs_rms_norm_mlx_bf16 qsRmsNormBf16 QsRms" \
              "mlx_rms_norm rmsbfloat16 mlxRmsSingleRowBf16 MlxRmsSingleRow" \
-             "mlx_rms_norm rms_loopedbfloat16 mlxRmsLoopedBf16 MlxRmsLooped"; do
+             "mlx_rms_norm rms_loopedbfloat16 mlxRmsLoopedBf16 MlxRmsLooped" \
+             "qs_ops qs_rms_norm_mlx_f32 qsRmsNormF32 QsRmsF32" \
+             "mlx_rms_norm rmsfloat32 mlxRmsSingleRowF32 MlxRmsSingleRowF32" \
+             "mlx_rms_norm rms_loopedfloat32 mlxRmsLoopedF32 MlxRmsLoopedF32" \
+             "qs_ops qs_rms_norm_bf16 qsRmsNormQsOrderBf16 QsRmsQsOrderBf16" \
+             "qs_ops qs_rms_norm_f32 qsRmsNormQsOrderF32 QsRmsQsOrderF32"; do
         read -r ir fn def module <<< "$k"
-        emit "$ir.$flags.ll" "$fn" "$def$sfx" "$module$sfx"
-        if [[ $flags == mlxflags ]]; then
-            imports+="import Gen.$module"$'\n'
-            index+="${index:+, }⟨\"${def}\", ${def}⟩"
-            sources+="${sources:+, }(\"${def}\", \"admission/air/$ir.$flags.ll\")"
+        if emit "$ir.$flags.ll" "$fn" "$def$sfx" "$module$sfx"; then
+            if [[ $flags == mlxflags ]]; then
+                imports+="import Gen.$module"$'\n'
+                index+="${index:+, }⟨\"${def}\", ${def}⟩"
+                sources+="${sources:+, }(\"${def}\", \"admission/air/$ir.$flags.ll\")"
+            fi
+        elif [[ $flags == mlxflags ]]; then
+            echo "extraction refused: $fn: $(head -n 1 "$work/emit.err" | sed "s|$dir/||g")"
+            refused+="${refused:+, }(\"$fn\", $(leanMsg))"
+            refusedFns+="$fn "
+        elif [[ $refusedFns != *" $fn "* ]]; then
+            cat "$work/emit.err" >&2
+            exit 1
         fi
     done
 done
 # The scope-constant probe: MLX's RMS_LOOPED_LIMIT, admitted and run by the interpreter.
 probe=mlx_rms_looped_limit.mlxflags.ll
-emit "$probe" rms_looped_limit_probe mlxRmsLoopedLimitProbe MlxRmsLoopedLimit
+emit "$probe" rms_looped_limit_probe mlxRmsLoopedLimitProbe MlxRmsLoopedLimit || { cat "$work/emit.err" >&2; exit 1; }
 imports+="import Gen.MlxRmsLoopedLimit"$'\n'
 index+=", ⟨\"mlxRmsLoopedLimitProbe\", mlxRmsLoopedLimitProbe⟩"
 sources+=", (\"mlxRmsLoopedLimitProbe\", \"admission/air/$probe\")"
-printf 'import Llvmlean\n%s\n/-- The kernels test-lean.sh extracted (mlxflags), by Lean name. -/\ndef Gen.kernels : List Llvmlean.Binding.Kernel := [%s]\n\n/-- The admitted module each kernel was extracted from, by Lean name. -/\ndef Gen.kernelSources : List (String × String) := [%s]\n' \
-    "$imports" "$index" "$sources" > "$gen/Kernels.lean"
+printf 'import Llvmlean\n%s\n/-- The kernels test-lean.sh extracted (mlxflags), by Lean name. -/\ndef Gen.kernels : List Llvmlean.Binding.Kernel := [%s]\n\n/-- The admitted module each kernel was extracted from, by Lean name. -/\ndef Gen.kernelSources : List (String × String) := [%s]\n\n/-- The kernels the extractor refused (mlxflags), by AIR function name, with its message. -/\ndef Gen.refusedKernels : List (String × String) := [%s]\n' \
+    "$imports" "$index" "$sources" "$refused" > "$gen/Kernels.lean"
 
 cd "$dir/lean"
 # The vendored generator inputs are the bytes their README names.
@@ -52,8 +83,24 @@ start=$SECONDS
 lake exe l5-pairs pairs Gen/Pairs.lean
 echo "l5-pairs: $((SECONDS - start)) s (build and run)"
 start=$SECONDS
-lake exe l5-claims pairs . "$dir" "${L5_M_BOUND:-3}" "${L5_SAMPLE:-16}" "${L5_SEED:-1}" "${L5_CHUNKS:-4}"
+lake exe l5-claims pairs . "$dir" "${L5_M_BOUND:-3}" "${L5_SAMPLE:-16}" "${L5_SEED:-1}" "${L5_CHUNKS:-4}" |
+    tee "$work/claims.log"
 echo "l5-claims: $((SECONDS - start)) s (build and run)"
+# With the default case count, every pair's counts and the case and theorem totals are pinned: a
+# change to the spread, a launch alignment or a verdict changes one of them.
+if [[ -z ${L5_M_BOUND:-}${L5_SAMPLE:-}${L5_SEED:-}${L5_CHUNKS:-} ]]; then
+    want='qs_rms_norm_mlx_bf16__rms_loopedbfloat16: PROVED 15, DIFFERENT 13, EXCLUDED 0, outside claimed scope 34, UNSUPPORTED 0
+qs_rms_norm_mlx_bf16__rmsbfloat16: PROVED 5, DIFFERENT 81, EXCLUDED 0, outside claimed scope 5, UNSUPPORTED 0
+qs_rms_norm_mlx_f32__rms_loopedfloat32: PROVED 19, DIFFERENT 1, EXCLUDED 0, outside claimed scope 30, UNSUPPORTED 0
+qs_rms_norm_mlx_f32__rmsfloat32: PROVED 7, DIFFERENT 45, EXCLUDED 0, outside claimed scope 5, UNSUPPORTED 0
+cases run: 186; 46 theorems in 4 modules'
+    got=$(grep -E '^[a-z0-9_]+: PROVED |^cases run: ' "$work/claims.log" | sed -e 's/ ([0-9]* ms)$//' -e 's/; eval [0-9]* ms//')
+    if [[ $got != "$want" ]]; then
+        printf 'l5-claims counts differ from the pinned counts.\nexpected:\n%s\ngot:\n%s\n' "$want" "$got" >&2
+        exit 1
+    fi
+    echo "pinned counts: every pair, 186 cases, 46 theorems"
+fi
 # A number argument that is not strict decimal, or out of range, exits 2 with a message, before
 # any work: each number must be below 2^31, and M at most its cap (GenClaims.mBoundCap, 12).
 for bad in "x 16 1 4" "3 -1 1 4" "0 16 1 4" "3 16 1 0" "3 16 1e3 4" "1_0 16 1 4" "003 16 1 4" "3 16 01 4" \
@@ -163,4 +210,4 @@ for name in Llvmlean.Equiv.check_sound EquivTest.addXY_reordered; do
         esac
     done
 done
-echo "llvmlean Lean tests passed"
+echo "llvmlean Lean tests passed in $SECONDS s"
