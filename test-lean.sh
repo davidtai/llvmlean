@@ -58,6 +58,9 @@ for bad in "x 16 1 4" "3 -1 1 4" "0 16 1 4" "3 16 1 0" "3 16 1e3 4"; do
     lake exe l5-claims pairs . "$dir/admission/air/$probe" $bad > "$work/bad.log" 2>&1 || rc=$?
     [[ $rc -eq 2 ]] || { echo "l5-claims with numbers '$bad' exited $rc, not 2" >&2; cat "$work/bad.log" >&2; exit 1; }
 done
+# L5Test reads pairs/, theorems.json and l5-report.json, which lake does not track as inputs:
+# drop its build outputs and Gen's so every run checks the files on disk.
+rm -rf .lake/build/lib/lean/L5Test.* .lake/build/ir/L5Test.* .lake/build/lib/lean/Gen .lake/build/ir/Gen
 start=$SECONDS
 lake build
 echo "lake build: $((SECONDS - start)) s"
