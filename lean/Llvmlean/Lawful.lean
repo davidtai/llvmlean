@@ -27,7 +27,8 @@ subnormal. Each law therefore applies only to values that the model's own operat
 
 Each field is a named `Prop` with a `Decidable` instance; the RefModel differential test
 (`LawfulTest`) decides exactly these `Prop`s.
-- `mul_one` (L1): `LawMulOne`: `x * 1.0 = x` for `IsRes x`.
+- `mul_one` (L1): `LawMulOne`: `x * 1.0 = x` and `1.0 * x = x` (both operand orders, one field)
+  for `IsRes x`. It does not state that `fmul` is commutative in general.
 - `fma_zero` (L2): `LawFmaZero`: `fmuladd(+0, +0, a) = a` for `IsRes a` and `NonNeg a`.
 - `add_zero` (L3): `LawAddZero`: `a + (+0) = a` for `IsRes a` and `NonNeg a`.
 - `simd_sum_one` (L4): `LawSimdSumOne`: `simd_sum` over lanes where only lane `i` may hold a value
@@ -41,10 +42,10 @@ Each field is a named `Prop` with a `Decidable` instance; the RefModel different
 buffers after `norm` has rewritten every term in them. `norm` works bottom up: it normalises the
 arguments of a node, then tries these rules once at the node. A side condition is decided on the
 term by the lattice `isResT` / `nnT` (the term forms of `IsRes` / `NonNeg`), never on a value.
-- R1 (L1): `x * 1.0 → x` when `isResT x`.
-- R2 (L2): `fmuladd(+0, +0, a) → a` when `isResT a` and `nnT a`.
+- R1 (L1): `x * 1.0 → x` and `1.0 * x → x` when `isResT x`.
+- R2 (L2): `fmuladd(+0, +0, a) → a` when `nnT a` (which implies `isResT a`, `nnT_isResT`).
 - R3 (L4 with L3): `simd_sum` → `a` when `a` is the only argument that is not the literal `+0`,
-  every argument is an active lane, and `isResT a` and `nnT a`.
+  every argument is an active lane, and `nnT a`.
 - R4 (L5): `simd_broadcast` from lane `k` → lane `k`'s term, when lane `k` is active.
 
 `norm_sound` proves `eval V ι (norm t) = eval V ι t` in every lawful model, one lemma per rule
@@ -96,8 +97,10 @@ def OnlyLane (V : ValueModel F) (t : FTy) (lanes : List (Option F)) (i : Nat) (a
   lanes[i]? = some (some a) ∧
     ∀ j, j < lanes.length → j ≠ i → lanes[j]? = some none ∨ lanes[j]? = some (some (V.lit t 0))
 
+/-- L1 in both operand orders: `x * 1.0 = x` and `1.0 * x = x`. (Only these two products; no
+    general commutativity of `fmul`.) -/
 def LawMulOne (V : ValueModel F) (t : FTy) (x : F) : Prop :=
-  V.bin .fmul t x (V.lit t (oneBits t)) = x
+  V.bin .fmul t x (V.lit t (oneBits t)) = x ∧ V.bin .fmul t (V.lit t (oneBits t)) x = x
 
 def LawFmaZero (V : ValueModel F) (t : FTy) (a : F) : Prop :=
   V.call (.fmuladd t) [V.lit t 0, V.lit t 0, a] = a
@@ -291,9 +294,9 @@ theorem nnT_sound (V : ValueModel F) (ι : Nat → Nat → F) (t : FTy) :
     exact ih y hy (nnTList_all hxs y hy)
   next => simp at h
 
-/-- Every `nnT` term is `isResT` (each `NonNeg` form is an op or a regular literal). So the
-    `isResT` conjunct of R2 and R3 never decides alone; it is kept because the law fields take
-    `IsRes` and `NonNeg` as separate hypotheses, each from its own lemma. -/
+/-- Every `nnT` term is `isResT` (each `NonNeg` form is an op or a regular literal). So R2 and R3
+    check `nnT` alone, and `rewrite_sound` gets the `IsRes` hypothesis of their law fields from
+    this lemma. -/
 theorem nnT_isResT {t : FTy} {x : FT} (h : nnT t x = true) : isResT t x = true := by
   unfold nnT at h
   split at h <;> simp_all [isResT, litNonNeg]
@@ -309,13 +312,19 @@ def zeroT (t : FTy) : FT := .node (.lit t 0) []
 /-- The literal `1.0` of `t`. -/
 def oneT (t : FTy) : FT := .node (.lit t (oneBits t)) []
 
-/-- R1 (L1), `x * 1.0 → x`: `x` is an op result or a regular literal. -/
+/-- R1 (L1), `x * 1.0 → x` and `1.0 * x → x`: `x` is an op result or a regular literal. -/
 def r1Cond (t : FTy) (x : FT) : Bool :=
   isResT t x
 
-/-- R2 (L2), `fmuladd(+0, +0, a) → a`: `a` is an op result or a regular literal, and never `-0`. -/
+/-- R1: the other operand of `fmul`, when one operand is `1.0` and the other meets `r1Cond`. -/
+def r1Pick (t : FTy) (x y : FT) : Option FT :=
+  if y == oneT t && r1Cond t x then some x        -- x * 1.0
+  else if x == oneT t && r1Cond t y then some y   -- 1.0 * y (the mirrored order)
+  else none
+
+/-- R2 (L2), `fmuladd(+0, +0, a) → a`: `a` is never `-0` (and so, by `nnT_isResT`, an op result
+    or a regular literal). -/
 def r2Cond (t : FTy) (a : FT) : Bool :=
-  isResT t a &&
   nnT t a
 
 /-- R3 (L4 with L3), `simd_sum [.., +0, a, +0, ..] → a`. `a` is the first argument that is not
@@ -323,8 +332,7 @@ def r2Cond (t : FTy) (a : FT) : Bool :=
 def r3Cond (t : FTy) (act : List Bool) (xs : List FT) (a : FT) (rest : List FT) : Bool :=
   rest.isEmpty &&                  -- exactly one argument is not `+0`
   xs.length == act.count true &&   -- every argument is an active lane
-  isResT t a &&                    -- `a` is an op result or a regular literal
-  nnT t a                          -- `a` is never `-0`
+  nnT t a                          -- `a` is never `-0` (and an op result, `nnT_isResT`)
 
 /-- R3: the lane value `simd_sum` reduces to, when its side condition holds. -/
 def r3Pick (t : FTy) (act : List Bool) (xs : List FT) : Option FT :=
@@ -340,7 +348,7 @@ def r4Lane (act : List Bool) (xs : List FT) (k : Nat) : Option FT :=
 
 /-- The rules at one node: the term the node rewrites to, if a rule fires. -/
 def rewrite : Head → List FT → Option FT
-  | .bin .fmul t, [x, one] => if one == oneT t && r1Cond t x then some x else none
+  | .bin .fmul t, [x, y] => r1Pick t x y
   | .call (.fmuladd t), [z, z', a] =>
     if z == zeroT t && z' == zeroT t && r2Cond t a then some a else none
   | .simdSum t act, xs => r3Pick t act xs
@@ -469,26 +477,41 @@ theorem rewrite_sound (V : LawfulModel F) (ι : Nat → Nat → F) {hd : Head} {
     eval V.toValueModel ι u = eval V.toValueModel ι (.node hd args) := by
   unfold rewrite at h
   split at h
-  next t x one =>
-    -- R1 by L1
+  next t x y =>
+    -- R1 by L1, in either operand order
+    unfold r1Pick at h
     split at h
     next hc =>
+      -- x * 1.0
       simp only [r1Cond, Bool.and_eq_true, beq_iff_eq] at hc
       obtain ⟨rfl, hx⟩ := hc
-      cases h
+      have e := Option.some.inj h; subst e
       have law := V.mul_one t _ (isResT_sound V.toValueModel ι hx)
       unfold LawMulOne at law
       rw [eval_node]; simp only [List.map_cons, List.map_nil, oneT, eval_lit]
-      exact law.symm
-    next => cases h
+      exact law.1.symm
+    next =>
+      split at h
+      next hc =>
+        -- 1.0 * y
+        simp only [r1Cond, Bool.and_eq_true, beq_iff_eq] at hc
+        obtain ⟨rfl, hy⟩ := hc
+        have e := Option.some.inj h; subst e
+        have law := V.mul_one t _ (isResT_sound V.toValueModel ι hy)
+        unfold LawMulOne at law
+        rw [eval_node]; simp only [List.map_cons, List.map_nil, oneT, eval_lit]
+        exact law.2.symm
+      next => cases h
   next t z z' a =>
     -- R2 by L2
     split at h
     next hc =>
       simp only [r2Cond, Bool.and_eq_true, beq_iff_eq] at hc
-      obtain ⟨⟨rfl, rfl⟩, hr, hn⟩ := hc
+      obtain ⟨⟨rfl, rfl⟩, hn⟩ := hc
       have e := Option.some.inj h; subst e
-      have law := V.fma_zero t _ (isResT_sound V.toValueModel ι hr) (nnT_sound V.toValueModel ι t a hn)
+      -- L2 needs `IsRes a`: from `nnT a` by `nnT_isResT`.
+      have law := V.fma_zero t _ (isResT_sound V.toValueModel ι (nnT_isResT hn))
+        (nnT_sound V.toValueModel ι t a hn)
       unfold LawFmaZero at law
       rw [eval_node]; simp only [List.map_cons, List.map_nil, zeroT, eval_lit]
       exact law.symm
@@ -501,7 +524,7 @@ theorem rewrite_sound (V : LawfulModel F) (ι : Nat → Nat → F) {hd : Head} {
       split at h
       next hc =>
         simp only [r3Cond, Bool.and_eq_true, beq_iff_eq, List.isEmpty_iff] at hc
-        obtain ⟨⟨⟨rfl, hlen⟩, hr⟩, hn⟩ := hc
+        obtain ⟨⟨rfl, hlen⟩, hn⟩ := hc
         have e := Option.some.inj h; subst e
         obtain ⟨pre, post, rfl, hpre, hpost⟩ := filter_eq_cons _ args hf
         have hz : ∀ y, (y != zeroT t) = false → eval V.toValueModel ι y = V.toValueModel.lit t 0 := by
@@ -517,7 +540,8 @@ theorem rewrite_sound (V : LawfulModel F) (ι : Nat → Nat → F) {hd : Head} {
             obtain ⟨y, hy, rfl⟩ := List.mem_map.mp hv
             exact hz y (filter_eq_nil _ post hpost y hy))
           (by simp only [List.length_append, List.length_map, List.length_cons] at hlen ⊢; omega)
-        have law := V.simd_sum_one t _ i _ ⟨hi, hj⟩ (isResT_sound V.toValueModel ι hr)
+        -- L4 needs `IsRes a`: from `nnT a` by `nnT_isResT`.
+        have law := V.simd_sum_one t _ i _ ⟨hi, hj⟩ (isResT_sound V.toValueModel ι (nnT_isResT hn))
           (nnT_sound V.toValueModel ι t a hn)
         unfold LawSimdSumOne at law
         rw [eval_node, List.map_append, List.map_cons]

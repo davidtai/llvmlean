@@ -36,8 +36,9 @@ def stays (t : FT) : Bool := norm t == t
 
 /-! ## Where each rule fires -/
 
--- R1: an op result times 1.0.
+-- R1: an op result times 1.0, in both operand orders.
 #guard norm (mul res one) = res
+#guard norm (mul one res) = res
 -- R2: fmuladd(+0, +0, a) with a non-negative op result.
 #guard norm (fma zero zero (sq 0)) = sq 0
 -- R3: one lane holds a non-negative op result, the other active lanes +0.
@@ -53,11 +54,15 @@ def nested : FT := bcast 0 [true, true] [lane 0, lane 1]
 #guard norm nested = rsqrt (sq 0)
 -- R1 over the rewritten broadcast: rsqrt is an op result.
 #guard norm (mul nested one) = rsqrt (sq 0)
+#guard norm (mul one nested) = rsqrt (sq 0)
 
 /-! ## Where a side condition is false -/
 
--- R1: x is a raw input (it may be subnormal, and FTZ flushes x * 1.0).
+-- R1: x is a raw input (it may be subnormal, and FTZ flushes x * 1.0), in each operand order.
 #guard stays (mul (inp 0) one)
+#guard stays (mul one (inp 0))
+-- R1 is only about 1.0: no other product is reordered.
+#guard stays (mul res (sq 0))
 -- R2: a is the -0 literal (+0 + -0 = +0).
 #guard stays (fma zero zero negZero)
 -- R2: a is a raw input.
@@ -88,11 +93,11 @@ def nested : FT := bcast 0 [true, true] [lane 0, lane 1]
 /-! ## `norm_sound` in the reference model -/
 
 def fires : List FT :=
-  [mul res one, fma zero zero (sq 0), ssum act4 [zero, sq 0, zero], bcast 2 act4 [inp 0, inp 1, inp 2],
-    lane 0, nested, mul nested one]
+  [mul res one, mul one res, fma zero zero (sq 0), ssum act4 [zero, sq 0, zero],
+    bcast 2 act4 [inp 0, inp 1, inp 2], lane 0, nested, mul nested one, mul one nested]
 
 def staysTerms : List FT :=
-  [mul (inp 0) one, fma zero zero negZero, fma zero zero (inp 0), fma zero zero res,
+  [mul (inp 0) one, mul one (inp 0), mul res (sq 0), fma zero zero negZero, fma zero zero (inp 0), fma zero zero res,
     fma zero zero (sub (sq 0) (sq 1)),
     ssum act4 [sq 1, sq 0, zero], ssum act4 [negZero, sq 0, zero], ssum act4 [zero, inp 0, zero],
     ssum act4 [zero, res, zero], ssum act4 [zero, sub (sq 0) (sq 1), zero],

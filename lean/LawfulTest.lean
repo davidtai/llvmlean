@@ -67,6 +67,7 @@ def fail (law : String) (t : FTy) (detail : String) : String := s!"{law} fails o
 
 def failures (t : FTy) : List String := Id.run do
   let mut out := []
+  -- L1 in both operand orders (`LawMulOne` is the conjunction of x * 1.0 and 1.0 * x).
   for x in resValues t do
     unless decide (LawMulOne RV t x) do out := out ++ [fail "L1 mul_one" t s!"x = {x}"]
   for a in nonNegValues t do
@@ -97,6 +98,9 @@ def failures (t : FTy) : List String := Id.run do
 def controls : List String :=
   [ -- L1 on a raw subnormal input (not an op result): FTZ gives +0.
     (decide (LawMulOne RV .f32 1), "L1 holds for a raw subnormal"),
+    -- each order alone, so the conjunction does not hide an order that would hold.
+    (decide (RV.bin .fmul .f32 1 (RV.lit .f32 0x3F800000) = 1), "L1 (x * 1.0) holds for a raw subnormal"),
+    (decide (RV.bin .fmul .f32 (RV.lit .f32 0x3F800000) 1 = 1), "L1 (1.0 * x) holds for a raw subnormal"),
     -- L3 and L2 on -0 (not NonNeg): -0 + +0 = +0.
     (decide (LawAddZero RV .f32 0x80000000), "L3 holds for -0"),
     (decide (LawFmaZero RV .f32 0x80000000), "L2 holds for -0"),
