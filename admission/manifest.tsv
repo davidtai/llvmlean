@@ -24,3 +24,4 @@ e5c1e17105972b0f4e2a74be16dd24d40576692d82296c8a73faf3b06e39fe81	fail	admission/
 b823ce725c75f10b1d863755aee3403f50d041a9cb18d7971f9a9aa43509f225	fail	admission/reject/T1-zero-vector.ll	zero element vector is illegal
 94acb0abb2c1c077fa248b6988df9bf6bc859445964502a8f838852fa7920783	fail	admission/reject/T2-void-value.ll	void type only allowed for function results
 a01fcc8ef2bd32d81e60c9cd9962a87251f9f338e33bc00af15a718db36b09a8	fail	admission/reject/V1-linkage-visibility.ll	symbol with local linkage must have default visibility
+530a9158feb01b2f33aaac53443363732ba328beca81a4965e0620290ea77bd8	pass	admission/air/mlx_rms_looped_limit.mlxflags.ll	-

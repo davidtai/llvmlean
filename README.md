@@ -33,6 +33,11 @@ The translation is exact or it fails. Validity and meaning have separate owners:
   - `--audit [--fn NAME] <ir.ll>...` (admitted inputs only): passes only if every defined function (or the named one) translates;
   - `--inventory <ir.ll>...`.
 - **`category.rb`**: the instruction classifier of the inventory.
+- **The claim generator** (`lean/`): writes the claims and their theorems from the IR and declared input files only.
+  - Inputs: the extracted kernels, whose `Func` carries each argument's `air.arg_name`, `air.arg_type_name` and `air.struct_type_info` members and the kernel's declared `air.max_work_group_size`; and the launch bindings in `lean/pairs/` (one per op family), each checked against `lean/pairs/SHA256SUMS`.
+  - `Llvmlean/Claim.lean` holds `Shape`, the integer launch of a claim. Claim labels are rendered by the proof gate only.
+  - Stage 1, `lake exe l5-pairs`, writes `Gen/Pairs.lean` (namespace `Gen.Pairs`): `Pair`, one constructor per kernel pair named `<qs kernel>__<mlx AIR function name>`; `Pair.family`, a literal list; and per pair the QS kernel, its one MLX kernel, both launches as functions of the shape, and `PairClaim`.
+  - Stage 2, `lake exe l5-claims`, computes each pair's spread of shapes, runs the cases inside the pair's claimed scope (its binding entries' domains) with the compiled evaluator and counts the others, and writes one theorem per PROVED case (`Gen/Proofs/`), the proof-gate manifest `theorems.json` (name and module of each theorem), and `l5-report.json` with every pair's bounds and counts and every case's verdict (PROVED, DIFFERENT, EXCLUDED or UNSUPPORTED), detail and time.
 
 ## Not modelled
 
@@ -48,6 +53,6 @@ zig test tests.zig                    # rules, meaning table, names, admission, 
 ruby coverage.rb                      # line coverage of every Zig source (>= 95%)
 bash test-cli.sh                      # the CLI and its admission gate
 ruby test-category.rb
-bash test-lean.sh                     # translate the admitted RMSNorm kernels and evaluate them in Lean 4.32.2
+bash test-lean.sh                     # translate the admitted RMSNorm kernels, generate the claims, build them in Lean 4.32.2
 bash admission/admission.sh check     # LLVM 16.0.4 re-checks every manifest row
 ```

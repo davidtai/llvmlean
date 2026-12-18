@@ -204,12 +204,32 @@ structure Layout where
   ptrs : List (Nat × Nat × Nat)
   deriving Repr, Inhabited
 
+/-- A member of a struct argument, from `air.struct_type_info`: byte offset, size in bytes,
+    element count (0 for a scalar member, else an array of `count` elements of `size` bytes),
+    type name and member name. -/
+structure Field where
+  offset : Nat
+  size : Nat
+  count : Nat
+  ty : String
+  name : String
+  deriving DecidableEq, Repr
+
 structure Func where
   name : String
   layout : Layout
   params : Array Param
   /-- One per parameter, read from `!air.kernel`. -/
   binds : Array Bind
+  /-- One per parameter, from `!air.kernel`: `air.arg_name`. -/
+  argNames : Array String := #[]
+  /-- One per parameter: `air.arg_type_name` (the pointee's name for a buffer). -/
+  argTypes : Array String := #[]
+  /-- One per parameter: the `air.struct_type_info` members, `[]` for a non-struct argument. -/
+  argFields : Array (List Field) := #[]
+  /-- The kernel's declared maximum threads per threadgroup (`air.max_work_group_size`), if
+      its `!air.kernel` entry declares one. -/
+  maxThreads : Option Nat := none
   globals : Array Global
   /-- Source names of the registers, for reports. -/
   regNames : Array String

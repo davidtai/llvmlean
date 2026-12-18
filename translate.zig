@@ -752,8 +752,9 @@ pub const Translator = struct {
         return out;
     }
 
-    /// The kernel header: no linkage, `void`, one attribute of each row of `module.KERNEL_ATTRS`,
-    /// and the table's parameter attributes, each once.
+    /// The kernel header: no linkage, `void`, one attribute of each row of `module.KERNEL_ATTRS`
+    /// (or of `module.KERNEL_ATTRS_STORE_ONLY`, see `checkStoreOnly`), and the table's parameter
+    /// attributes, each once.
     fn translateParams(self: *Translator, out: *std.ArrayList(u8)) Error!void {
         const f = self.func;
         if (f.prefix.len != 0) return self.reject(error.Unsupported, f.prefix[0], "linkage or visibility");
@@ -795,9 +796,26 @@ pub const Translator = struct {
             try out.appendSlice(self.a, try self.print("{{ ty := {s}{s} }}", .{ ty.lean, attrs.items }));
         }
         const set = try self.attrSet(f.post, f.name);
-        if (set.words.len != 1 or !eq(set.words[0], module.KERNEL_UNNAMED_ADDR) or !try module.matchesRows(self.a, set.attrs, &module.KERNEL_ATTRS))
+        if (set.words.len != 1 or !eq(set.words[0], module.KERNEL_UNNAMED_ADDR))
             return self.reject(error.Unsupported, f.name, "kernel attributes are not the table's");
+        if (!try module.matchesRows(self.a, set.attrs, &module.KERNEL_ATTRS)) {
+            if (!try module.matchesRows(self.a, set.attrs, &module.KERNEL_ATTRS_STORE_ONLY))
+                return self.reject(error.Unsupported, f.name, "kernel attributes are not the table's");
+            try self.checkStoreOnly();
+        }
         try self.checkAttachments(f.attach);
+    }
+
+    /// The body of a kernel with the store-only attribute set (`module.KERNEL_ATTRS_STORE_ONLY`)
+    /// has no `load`, `call`, `alloca` or global operand, so each attribute is true by form.
+    /// Every call the translator accepts names a global callee (indirect calls are refused), so
+    /// the global-operand condition already covers calls; the `call` condition is defense in
+    /// depth.
+    fn checkStoreOnly(self: *Translator) Error!void {
+        for (self.func.blocks) |b| for (b.insts) |inst| for (inst.toks) |t| {
+            if (t.kind == .global or t.is(.word, "load") or t.is(.word, "call") or t.is(.word, "alloca"))
+                return self.reject(error.Unsupported, t, "store-only kernel attributes on a body that loads, calls, allocates or names a global");
+        };
     }
 
     /// Every named metadata of the module is one the table lists (`module.NAMED_METADATA`), and
@@ -819,13 +837,21 @@ pub const Translator = struct {
         if (!try module.sameSet(self.a, opts.items, &module.AIR_COMPILE_OPTIONS)) return self.reject(error.Unsupported, self.func.name, "air.compile_options other than the table's");
     }
 
+    /// The Lean lists of the kernel binding: `binds`, `argNames`, `argTypes`, `argFields`, and
+    /// `maxThreads` (`air.max_work_group_size`, `none` when the entry declares none).
+    const Binds = struct { binds: S = "", names: S = "", types: S = "", fields: S = "", max_threads: S = "none" };
+
+    /// One argument's binding and description: its `Bind`, `air.arg_name`, `air.arg_type_name`,
+    /// and its `air.struct_type_info` members (`[]` for a non-struct argument).
+    const ArgOut = struct { bind: S = "", name: S = "", ty: S = "", fields: S = "[]" };
+
     /// The kernel binding of the translated function, from `!air.kernel` (all its lines merged
-    /// by the front end): one `Bind` per parameter. Field 0 of an entry names its function
-    /// through the symbol table. A function without an entry has no binding (`#[]`), and a
-    /// launch of it fails. Two entries, a missing or repeated parameter, or a form the table
-    /// does not list fails.
-    fn translateBinds(self: *Translator) Error!S {
-        const refs = self.mod.named_md.get("air.kernel") orelse return "";
+    /// by the front end): one `Bind` per parameter, with the argument's name, type name and
+    /// struct members. Field 0 of an entry names its function through the symbol table. A
+    /// function without an entry has no binding (`#[]`), and a launch of it fails. Two entries,
+    /// a missing or repeated parameter, or a form the table does not list fails.
+    fn translateBinds(self: *Translator) Error!Binds {
+        const refs = self.mod.named_md.get("air.kernel") orelse return .{};
         var entry: ?module.MdNode = null;
         for (refs) |r| {
             const node = self.mod.node(r) orelse return self.internal(r);
@@ -842,33 +868,68 @@ pub const Translator = struct {
             if (entry != null) return self.reject(error.Unsupported, r, "two !air.kernel entries for one function");
             entry = node;
         }
-        const node = entry orelse return "";
+        const node = entry orelse return .{};
         const outs = try self.mdNode(node.elems[1]);
         if (outs.elems.len != 0) return self.reject(error.Unsupported, node.elems[1][0], "kernel with outputs or attributes");
+        var max_threads: ?usize = null;
         for (node.elems[3..]) |extra| {
             const e = try self.mdNode(extra);
             const key = if (e.elems.len == 2) mdString(self.a, e.elems[0]) else null;
             if (key == null or !inList(key.?, &module.AIR_KERNEL_FIELDS)) return self.reject(error.Unsupported, extra[0], "kernel metadata field");
+            // The only listed field: `air.max_work_group_size`, once, a positive `i32`.
+            if (max_threads != null) return self.reject(error.Malformed, extra[0], "kernel metadata field repeated");
+            const v = try self.mdInt(e.elems[1]);
+            if (v == 0) return self.reject(error.Malformed, extra[0], "air.max_work_group_size of zero");
+            max_threads = v;
         }
         const args = try self.mdNode(node.elems[2]);
         const n = self.func.params.len;
         if (args.elems.len != n) return self.reject(error.Malformed, node.elems[2][0], "!air.kernel argument count");
-        const out = try self.a.alloc(S, n);
-        @memset(out, "");
+        const out = try self.a.alloc(ArgOut, n);
+        @memset(out, .{});
         for (args.elems) |ref| {
             const f = try self.mdNode(ref);
             if (f.elems.len < 2) return self.reject(error.Malformed, ref[0], "argument node");
             const idx = try self.mdInt(f.elems[0]);
-            if (idx >= n or out[idx].len != 0) return self.reject(error.Malformed, ref[0], "argument index missing or repeated");
+            if (idx >= n or out[idx].bind.len != 0) return self.reject(error.Malformed, ref[0], "argument index missing or repeated");
             var pc: Cur = .{ .toks = self.func.params[idx].ty };
             out[idx] = try self.translateBind(f.elems[1..], try self.parseTy(&pc), ref[0]);
         }
-        var text: std.ArrayList(u8) = .empty;
-        for (out, 0..) |b, i| {
-            if (i > 0) try text.appendSlice(self.a, ", ");
-            try text.appendSlice(self.a, b);
+        var res: [4]std.ArrayList(u8) = .{ .empty, .empty, .empty, .empty };
+        for (out, 0..) |o, i| {
+            const parts = [4]S{ o.bind, try self.print("{f}", .{leanStr(o.name)}), try self.print("{f}", .{leanStr(o.ty)}), o.fields };
+            for (&res, parts) |*r, p| {
+                if (i > 0) try r.appendSlice(self.a, ", ");
+                try r.appendSlice(self.a, p);
+            }
         }
-        return text.items;
+        const mt = if (max_threads) |m| try self.print("(some {d})", .{m}) else "none";
+        return .{ .binds = res[0].items, .names = res[1].items, .types = res[2].items, .fields = res[3].items, .max_threads = mt };
+    }
+
+    /// The members of an `air.struct_type_info` node: groups of `i32 offset, i32 size, i32 count,
+    /// !"type", !"name"` (`count` 0 for a scalar member, else an array of `count` elements of
+    /// `size` bytes), in increasing offset order, not overlapping, and inside `air.arg_type_size`
+    /// when given. Any other form is malformed.
+    fn structFields(self: *Translator, node: module.MdNode, type_size: ?usize, at: Tok) Error!S {
+        const e = node.elems;
+        if (e.len == 0 or e.len % 5 != 0) return self.reject(error.Malformed, at, "air.struct_type_info is not groups of five fields");
+        var text: std.ArrayList(u8) = .empty;
+        var end: usize = 0;
+        var k: usize = 0;
+        while (k < e.len) : (k += 5) {
+            const off = try self.mdInt(e[k]);
+            const size = try self.mdInt(e[k + 1]);
+            const count = try self.mdInt(e[k + 2]);
+            const ty = mdString(self.a, e[k + 3]) orelse return self.reject(error.Malformed, at, "struct member type name is not a string");
+            const name = mdString(self.a, e[k + 4]) orelse return self.reject(error.Malformed, at, "struct member name is not a string");
+            if (size == 0 or off < end) return self.reject(error.Malformed, at, "struct members overlap, are out of order or have no size");
+            end = off + size * @max(count, 1);
+            if (text.items.len > 0) try text.appendSlice(self.a, ", ");
+            try text.appendSlice(self.a, try self.print("{{ offset := {d}, size := {d}, count := {d}, ty := {f}, name := {f} }}", .{ off, size, count, leanStr(ty), leanStr(name) }));
+        }
+        if (type_size) |ts| if (end > ts) return self.reject(error.Malformed, at, "struct members extend past air.arg_type_size");
+        return self.print("[{s}]", .{text.items});
     }
 
     /// Field 0's type: a pointer to the kernel's own function type, `void (P, ...)*`.
@@ -903,15 +964,23 @@ pub const Translator = struct {
         return null;
     }
 
+    /// Sets a name-like value (`air.arg_name`, `air.arg_type_name`) once; a repeat is malformed.
+    fn once(self: *Translator, slot: *?S, v: S, at: Tok) Error!void {
+        if (slot.* != null) return self.reject(error.Malformed, at, "argument metadata key repeated");
+        slot.* = v;
+    }
+
     /// One parameter's binding from its argument node fields (after the index), by the table's
     /// builtin and buffer forms (`module.AIR_BUILTINS`, `AIR_BUILTIN_KEYS`, `AIR_BUFFER_KEYS`).
-    fn translateBind(self: *Translator, f: []const []const Tok, ty: Ty, at: Tok) Error!S {
+    /// Every argument has exactly one `air.arg_name` and one `air.arg_type_name`.
+    fn translateBind(self: *Translator, f: []const []const Tok, ty: Ty, at: Tok) Error!ArgOut {
         const kind = mdString(self.a, f[0]) orelse return self.reject(error.Malformed, at, "argument kind is not a string");
+        var name: ?S = null;
+        var type_name: ?S = null;
         for (module.AIR_BUILTINS) |b| {
             if (!eq(kind, b[0])) continue;
             if (ty.kind != .int or ty.width != 32) return self.reject(error.Unsupported, at, "builtin that is not a scalar uint");
             var i: usize = 1;
-            var typed = false;
             while (i < f.len) {
                 const k = mdString(self.a, f[i]) orelse return self.reject(error.Malformed, at, "argument metadata key is not a string");
                 const arity = keyArity(module.AIR_BUILTIN_KEYS, k) orelse return self.reject(error.Unsupported, at, "argument metadata key");
@@ -919,18 +988,21 @@ pub const Translator = struct {
                 if (arity == 1 and mdString(self.a, f[i + 1]) == null) return self.reject(error.Malformed, at, "argument metadata value is not a string");
                 if (eq(k, "air.arg_type_name")) {
                     if (!eq(mdString(self.a, f[i + 1]).?, "uint")) return self.reject(error.Unsupported, at, "builtin that is not a scalar uint");
-                    typed = true;
-                }
+                    try self.once(&type_name, "uint", at);
+                } else if (eq(k, "air.arg_name")) try self.once(&name, mdString(self.a, f[i + 1]).?, at);
                 i += 1 + arity;
             }
-            if (!typed) return self.reject(error.Malformed, at, "builtin without air.arg_type_name");
-            return b[1];
+            if (type_name == null) return self.reject(error.Malformed, at, "builtin without air.arg_type_name");
+            const n = name orelse return self.reject(error.Malformed, at, "argument without air.arg_name");
+            return .{ .bind = b[1], .name = n, .ty = "uint" };
         }
         if (!eq(kind, "air.buffer")) return self.reject(error.Unsupported, at, "argument kind");
         if (ty.kind != .ptr) return self.reject(error.Malformed, at, "buffer metadata on a non-pointer parameter");
         var slot: ?usize = null;
         var space: ?usize = null;
         var access: ?S = null;
+        var type_size: ?usize = null;
+        var info: ?module.MdNode = null;
         var i: usize = 1;
         while (i < f.len) {
             const k = mdString(self.a, f[i]) orelse return self.reject(error.Malformed, at, "argument metadata key is not a string");
@@ -946,9 +1018,14 @@ pub const Translator = struct {
                 if (access != null) return self.reject(error.Malformed, at, "two buffer access modes");
                 access = if (eq(k, "air.read")) ".read" else if (eq(k, "air.write")) ".write" else ".readWrite";
             } else if (eq(k, "air.arg_type_name") or eq(k, "air.arg_name")) {
-                if (mdString(self.a, vals[0]) == null) return self.reject(error.Malformed, at, "argument name is not a string");
+                const v = mdString(self.a, vals[0]) orelse return self.reject(error.Malformed, at, "argument name is not a string");
+                try self.once(if (eq(k, "air.arg_name")) &name else &type_name, v, at);
             } else if (eq(k, "air.struct_type_info")) {
-                _ = try self.mdNode(vals[0]);
+                if (info != null) return self.reject(error.Malformed, at, "argument metadata key repeated");
+                info = try self.mdNode(vals[0]);
+            } else if (eq(k, "air.arg_type_size")) {
+                if (type_size != null) return self.reject(error.Malformed, at, "argument metadata key repeated");
+                type_size = try self.mdInt(vals[0]);
             } else _ = try self.mdInt(vals[0]);
             i += 1 + arity;
         }
@@ -956,7 +1033,10 @@ pub const Translator = struct {
         const as = space orelse return self.reject(error.Malformed, at, "buffer without air.address_space");
         const acc = access orelse return self.reject(error.Malformed, at, "buffer without an access mode");
         if (as != ty.width) return self.reject(error.Malformed, at, "buffer address space differs from the parameter type");
-        return self.print("(.buffer {d} {d} {s})", .{ s, as, acc });
+        const n = name orelse return self.reject(error.Malformed, at, "argument without air.arg_name");
+        const tn = type_name orelse return self.reject(error.Malformed, at, "buffer without air.arg_type_name");
+        const fields = if (info) |nd| try self.structFields(nd, type_size, at) else "[]";
+        return .{ .bind = try self.print("(.buffer {d} {d} {s})", .{ s, as, acc }), .name = n, .ty = tn, .fields = fields };
     }
 
     /// LLVM's phi rules: the incoming blocks of each phi are its block's predecessor edges, as a
@@ -1059,12 +1139,16 @@ pub const Translator = struct {
             \\  params := #[
             \\    {s}]
             \\  binds := #[{s}]
+            \\  argNames := #[{s}]
+            \\  argTypes := #[{s}]
+            \\  argFields := #[{s}]
+            \\  maxThreads := {s}
             \\  globals := #[{s}]
             \\  regNames := #[{s}]
             \\  blocks := #[
             \\    {s}]
             \\
-        , .{ def_name, leanStr(f.ident.bytes), layout, params.items, binds, globals.items, names.items, blocks.items }) catch return error.OutOfMemory;
+        , .{ def_name, leanStr(f.ident.bytes), layout, params.items, binds.binds, binds.names, binds.types, binds.fields, binds.max_threads, globals.items, names.items, blocks.items }) catch return error.OutOfMemory;
     }
 
     /// The module's parsed `target datalayout` as LLVM's default tables overridden by its specs.

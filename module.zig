@@ -666,15 +666,31 @@ pub const AttrRow = struct { key: S, values: []const S = &.{} };
 /// only tells the code generator the widest vector type it may use (LLVM LangRef, function
 /// attributes); it does not change what the IR computes.
 pub const KERNEL_UNNAMED_ADDR = "local_unnamed_addr";
-pub const KERNEL_ATTRS = [_]AttrRow{
+/// The rows both kernel attribute sets share.
+const KERNEL_ATTRS_COMMON = [_]AttrRow{
     .{ .key = "\"frame-pointer\"", .values = &.{"all"} },
     .{ .key = "\"min-legal-vector-width\"", .values = &.{ "0", "128" } },
     .{ .key = "\"no-builtins\"" },
     .{ .key = "\"no-trapping-math\"", .values = &.{"true"} },
     .{ .key = "\"stack-protector-buffer-size\"", .values = &.{"8"} },
-    .{ .key = "convergent" },
     .{ .key = "mustprogress" },
     .{ .key = "nounwind" },
+};
+pub const KERNEL_ATTRS = KERNEL_ATTRS_COMMON ++ [_]AttrRow{.{ .key = "convergent" }};
+
+/// The second kernel attribute set: what the compiler infers for a kernel that only stores
+/// through its pointer arguments. It is accepted only when the body makes each attribute true
+/// by its form (`translate.checkStoreOnly`): no `load` (`writeonly`), no `call` (`nofree`,
+/// `norecurse`, `nosync`, and no convergent operation, so `convergent` is not needed), no
+/// `alloca` and no global (`argmemonly`). `willreturn` and `mustprogress` need no check: a run
+/// that does not end fails on fuel.
+pub const KERNEL_ATTRS_STORE_ONLY = KERNEL_ATTRS_COMMON ++ [_]AttrRow{
+    .{ .key = "argmemonly" },
+    .{ .key = "nofree" },
+    .{ .key = "norecurse" },
+    .{ .key = "nosync" },
+    .{ .key = "willreturn" },
+    .{ .key = "writeonly" },
 };
 
 /// A kernel parameter's attributes, each at most once. Pointers: `align N` and
@@ -720,8 +736,11 @@ pub const AIR_BUILTIN_KEYS = [_]struct { S, u8 }{ .{ "air.arg_type_name", 1 }, .
 pub const AIR_KERNEL_FIELDS = [_]S{"air.max_work_group_size"};
 
 /// The keys of an `air.buffer` argument and how many values each takes. `location_index`,
-/// `address_space` and the access mode go into the binding; the sizes and names are checked
-/// for form only: the IR's own types give the layout.
+/// `address_space` and the access mode go into the binding. `arg_name`, `arg_type_name` and
+/// `struct_type_info` go into the argument description (`Func.argNames`, `argTypes`,
+/// `argFields`), which names the arguments for a launch generator; no term reads them. The
+/// sizes are checked for form only (`arg_type_size` also bounds the struct members): the IR's
+/// own types give the layout.
 pub const AIR_BUFFER_KEYS = [_]struct { S, u8 }{
     .{ "air.location_index", 2 },     .{ "air.address_space", 1 }, .{ "air.read", 0 },             .{ "air.write", 0 },
     .{ "air.read_write", 0 },         .{ "air.buffer_size", 1 },   .{ "air.arg_type_size", 1 },    .{ "air.arg_type_align_size", 1 },
