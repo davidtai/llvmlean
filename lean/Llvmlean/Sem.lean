@@ -35,10 +35,11 @@ inductive Head where
   | ofSInt (t : FTy) (w n : Nat)
   /-- A pure primitive call (`rsqrt`, `fmuladd`). -/
   | call (p : Prim)
-  /-- Arguments: the 32 lanes in lane order; an inactive lane is `inactive`. -/
-  | simdSum (t : FTy)
-  | simdBroadcast (t : FTy) (lane : Nat)
-  | inactive
+  /-- `active` has one entry per lane (32, in lane order): `true` for an active lane. The arguments
+      are the values of the active lanes only, in lane order. -/
+  | simdSum (t : FTy) (active : List Bool)
+  /-- `simd_broadcast` from lane `lane`; `active` and the arguments as for `simdSum`. -/
+  | simdBroadcast (t : FTy) (lane : Nat) (active : List Bool)
   deriving DecidableEq, Repr, Inhabited
 
 /-- A float value as a term over the kernel inputs. -/
@@ -92,8 +93,8 @@ def Free : FloatModel Id FT where
   ofUInt _ t w n := pure (.node (.ofUInt t w n) [])
   ofSInt _ t w n := pure (.node (.ofSInt t w n) [])
   call _ p xs := pure (.node (.call p) xs)
-  simdSum _ t lanes := pure (.node (.simdSum t) (lanes.map (·.getD (.node .inactive []))))
-  simdBroadcast _ t lanes k := pure (.node (.simdBroadcast t k) (lanes.map (·.getD (.node .inactive []))))
+  simdSum _ t lanes := pure (.node (.simdSum t (lanes.map Option.isSome)) (lanes.filterMap id))
+  simdBroadcast _ t lanes k := pure (.node (.simdBroadcast t k (lanes.map Option.isSome)) (lanes.filterMap id))
 
 def FT.input (buf idx : Nat) : FT := .node (.input buf idx) []
 

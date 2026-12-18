@@ -121,7 +121,7 @@ def phased (withBarrier : Bool) : Func :=
 #guard isErr (runFree (phased false) (launch 2))
 
 /-- `simd_sum` over the active lanes, written to out[63] by thread 32 (lane 0 of simdgroup 1).
-    With 40 threads the second simdgroup has 8 active lanes; lanes 8..31 are `inactive`.
+    With 40 threads the second simdgroup has 8 active lanes; the mask records lanes 8..31 as inactive.
     Writing out[0] instead would race with thread 0, which reads it. -/
 def simdSum : Func := { perThread with
   regNames := #["%0", "%1", "%2", "%3", "%4", "%5", "%6", "%7"]
@@ -138,8 +138,9 @@ def simdSum : Func := { perThread with
     { label := "%r", insts := #[], term := .retVoid }] }
 
 #guard match runFree simdSum (launch 40) with
-  | .ok mem => (readFloats mem 0 .f32)[63]? == some (some (.node (.simdSum .f32)
-      ((List.range 32).map fun l => if l < 8 then x (32 + l) else .node .inactive [])))
+  | .ok mem => (readFloats mem 0 .f32)[63]? == some (some (.node
+      (.simdSum .f32 ((List.range 32).map fun l => decide (l < 8)))
+      ((List.range 8).map fun l => x (32 + l))))
   | .error _ => false
 
 /-- `llvm.fmuladd` is one opaque operation, not a multiply followed by an add. -/

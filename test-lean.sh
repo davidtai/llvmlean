@@ -26,4 +26,22 @@ done
 
 cd "$dir/lean"
 lake build
+
+# What the proofs rest on. check_sound and the toy pair must use only Lean's three standard
+# principles; the RMS pair adds the compiler trust of native_decide.
+deps=$(printf '%s\n' 'import EquivTest' 'import RmsEval' \
+    '#print axioms Llvmlean.Equiv.check_sound' \
+    '#print axioms EquivTest.addXY_reordered' \
+    '#print axioms RmsEval.rmsLoopedEquiv' | lake env lean --stdin)
+echo "$deps"
+for name in Llvmlean.Equiv.check_sound EquivTest.addXY_reordered; do
+    line=$(echo "$deps" | tr '\n' ' ' | grep -o "'$name' depends on axioms: \[[^]]*\]" || true)
+    [[ -n $line ]] || { echo "no dependency list for $name" >&2; exit 1; }
+    for d in $(echo "${line#*[}" | tr -d '],'); do
+        case $d in
+            propext | Classical.choice | Quot.sound) ;;
+            *) echo "$name depends on $d" >&2; exit 1 ;;
+        esac
+    done
+done
 echo "llvmlean Lean tests passed"
