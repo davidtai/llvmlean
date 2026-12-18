@@ -55,12 +55,25 @@ start=$SECONDS
 lake exe l5-claims pairs . "$dir" "${L5_M_BOUND:-3}" "${L5_SAMPLE:-16}" "${L5_SEED:-1}" "${L5_CHUNKS:-4}"
 echo "l5-claims: $((SECONDS - start)) s (build and run)"
 # A number argument that is not strict decimal, or out of range, exits 2 with a message, before
-# any work.
-for bad in "x 16 1 4" "3 -1 1 4" "0 16 1 4" "3 16 1 0" "3 16 1e3 4" "1_0 16 1 4" "003 16 1 4" "3 16 01 4"; do
+# any work: each number must be below 2^31, and M at most its cap (GenClaims.mBoundCap, 12).
+for bad in "x 16 1 4" "3 -1 1 4" "0 16 1 4" "3 16 1 0" "3 16 1e3 4" "1_0 16 1 4" "003 16 1 4" "3 16 01 4" \
+    "13 16 1 4" "2147483648 16 1 4" "3 2147483648 1 4" "3 16 2147483648 4" "3 16 1 2147483648"; do
     rc=0
     # shellcheck disable=SC2086
     lake exe l5-claims pairs . "$dir" $bad > "$work/bad.log" 2>&1 || rc=$?
     [[ $rc -eq 2 ]] || { echo "l5-claims with numbers '$bad' exited $rc, not 2" >&2; cat "$work/bad.log" >&2; exit 1; }
+done
+# The largest numbers are accepted: the run passes the number checks and stops at the missing
+# pairs folder (exit 1), before any work.
+for good in "12 16 1 4" "3 2147483647 2147483647 2147483647"; do
+    rc=0
+    # shellcheck disable=SC2086
+    lake exe l5-claims "$work/no-pairs" . "$dir" $good > "$work/good.log" 2>&1 || rc=$?
+    if [[ $rc -ne 1 ]] || grep -q "^l5-claims: " "$work/good.log"; then
+        echo "l5-claims with numbers '$good' exited $rc, not 1 at the missing pairs folder" >&2
+        cat "$work/good.log" >&2
+        exit 1
+    fi
 done
 # Every vendored input is read only as a regular file: a symlink to the real file, a FIFO and a
 # directory in its place are refused (a FIFO would block a plain read), and a plain copy passes.

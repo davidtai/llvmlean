@@ -529,20 +529,24 @@ open Lean (Json) in
     throw (IO.userError s!"switch arm: {arm.pairs.map (·.id)}")
   for k in ["qs_rms_norm_mlx_bf16[op=03:looped]", "qs_rms_norm_mlx_bf16[op=0_3:looped]", "qs_rms_norm_mlx_bf16[op=3]"] do
     expectRunFails j ["bindings"] (renameKey loopedE k) "without a switch arm"
-  -- Integers fit the widest integer type of the kernels (i32 here): a literal or a const_buffer
-  -- len of 2^32 is refused, naming the value; 2^32 - 1 is not.
-  expectRefused j ["bindings", alignedE, "variants", "weighted", "scalars", "w_stride"] (fun _ => numJ (2 ^ 32))
-    "literal 4294967296 in scalar"
-  expectRefused j ["bindings", tailE, "domain", "and", "1", "l", "r"] (fun _ => numJ (2 ^ 32))
-    "literal 4294967296 in domain"
+  -- Integers are below the signed bound of the widest integer type of the kernels (2^31 for
+  -- i32): a literal or a const_buffer len of 2^31 is refused, naming the value and the bound;
+  -- 2^31 - 1 is not.
+  let i32Bound := "is not below 2^31 = 2147483648, the signed bound of i32"
+  expectRefused j ["bindings", alignedE, "variants", "weighted", "scalars", "w_stride"] (fun _ => numJ (2 ^ 31))
+    "literal 2147483648 in scalar"
+  expectRefused j ["bindings", alignedE, "variants", "weighted", "scalars", "w_stride"] (fun _ => numJ (2 ^ 31))
+    i32Bound
+  expectRefused j ["bindings", tailE, "domain", "and", "1", "l", "r"] (fun _ => numJ (2 ^ 31))
+    "literal 2147483648 in domain"
   expectRefused j ["bindings", alignedE, "variants", "weighted", "preconditions", "0", "r"] (fun _ => numJ (2 ^ 40))
     "literal 1099511627776 in precondition"
   expectRefused j ["bindings", alignedE, "variants", "unweighted", "buffers", "w", "const_buffer", "len"]
-    (fun _ => ((2 ^ 32 : Nat) : Json)) "const_buffer len 4294967296 does not fit i32"
-  for (path, v) in [(["bindings", alignedE, "variants", "weighted", "scalars", "w_stride"], numJ (2 ^ 32 - 1)),
-      (["bindings", alignedE, "variants", "unweighted", "buffers", "w", "const_buffer", "len"], ((2 ^ 32 - 1 : Nat) : Json))] do
+    (fun _ => ((2 ^ 31 : Nat) : Json)) s!"const_buffer len 2147483648 {i32Bound}"
+  for (path, v) in [(["bindings", alignedE, "variants", "weighted", "scalars", "w_stride"], numJ (2 ^ 31 - 1)),
+      (["bindings", alignedE, "variants", "unweighted", "buffers", "w", "const_buffer", "len"], ((2 ^ 31 - 1 : Nat) : Json))] do
     let rs := refusals (← resolveJson (← mutate j path fun _ => v))
-    unless rs.isEmpty do throw (IO.userError s!"2^32 - 1 at {path} was refused: {rs}")
+    unless rs.isEmpty do throw (IO.userError s!"2^31 - 1 at {path} was refused: {rs}")
   -- A duplicate key in the export's text fails the read (Lean.Json alone would keep the last).
   let text ← Input.readRegularText ("pairs" / exportFile)
   let dupText := text.replace "\"schema\": \"quicksilver" "\"schema\": \"other\",\n  \"schema\": \"quicksilver"

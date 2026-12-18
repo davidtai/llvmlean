@@ -566,7 +566,7 @@ def mlxFills (qs mlx : Func) (qsPlan : LaunchPlan) (bufs : List (String × Json)
   pure { fills := dense, named }
 
 /-- The widest integer type, in bits, of the kernels' parameters and of the QS struct members the
-    binding writes: the bound of every integer the binding states. -/
+    binding writes. Every integer the binding states is below its signed bound. -/
 def intWidth (fs : List Func) (members : List (String × (Ty × SVal))) : Nat :=
   let width : Ty → Nat := fun | .int w => w | _ => 0
   let ps := fs.flatMap fun f => f.params.toList.map (width ·.ty)
@@ -593,8 +593,11 @@ def resolveVariant (entry vname : String) (e v : Json) (qs : Func) (mlx : Kernel
   let (qsPlan, members) ← qsFills qs bufs [rows, rl]
   let mlxPlan ← mlxFills qs mlx.func qsPlan bufs scalars members
   let checks ← (← arr (← field v "preconditions")).mapM (tree "precondition")
-  -- Every integer of the variant fits the widest integer type the two kernels use.
+  -- Every integer of the variant is below the signed bound of the widest integer type the two
+  -- kernels use (`Input.signedBound`).
   let w := intWidth (qs :: [mlx.func]) members
+  let bound := Input.signedBound w
+  let beyond := s!"is not below 2^{w - 1} = {bound}, the signed bound of i{w}, the widest integer type of the kernels"
   let slices ← bufs.filterMapM fun (_, b) => match b.getObjVal? "row_slice" with
     | .ok rs => do pure (some (← tree "row_slice" rs))
     | .error _ => pure none
@@ -603,10 +606,10 @@ def resolveVariant (entry vname : String) (e v : Json) (qs : Func) (mlx : Kernel
     checks.map (("precondition", ·)) ++ slices.map (("row_slice", ·)) ++ scalarTrees.map (("scalar", ·))
   for (what, t) in trees do
     for n in Expr.literals t do
-      unless n < 2 ^ w do unsupported s!"literal {n} in {what} {t.text} does not fit i{w}, the widest integer type of the kernels"
+      unless n < bound do unsupported s!"literal {n} in {what} {t.text} {beyond}"
   for f in qsPlan.fills.toList ++ mlxPlan.fills.toList do
     if let .lit _ _ len _ := f then
-      unless len < 2 ^ w do unsupported s!"const_buffer len {len} does not fit i{w}, the widest integer type of the kernels"
+      unless len < bound do unsupported s!"const_buffer len {len} {beyond}"
   pure { entry, variant := vname, mlx, domain, select := checks.filter isShapeOnly, checks,
          lsizeExpr, tgidBound, qsPlan, mlxPlan }
 

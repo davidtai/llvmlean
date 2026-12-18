@@ -1,6 +1,7 @@
 /-
   How the claim generator reads its inputs. Every rule fails closed and has one owner here:
   - `strictNat?`: decimal digits only, no `_`, no leading zero but in `0`;
+  - `signedBound`: a stated integer of a `w`-bit type is below `2^(w-1)`;
   - `parseJson`: JSON with no duplicate key in any object (`Lean.Json` would keep the last);
   - `readRegular`: a path is read only if it is a regular file (not a symlink, a FIFO or a
     directory), so a read cannot hang or leave the folder;
@@ -19,6 +20,10 @@ open Lean (Json)
 def strictNat? (s : String) : Option Nat :=
   if s.isEmpty || !s.all Char.isDigit || (s.length > 1 && s.front == '0') then none
   else some (s.foldl (fun n c => n * 10 + (c.toNat - '0'.toNat)) 0)
+
+/-- The bound of a stated integer for a `w`-bit integer type: `n < 2^(w-1)`, so the value is the
+    same read signed or unsigned. -/
+def signedBound (w : Nat) : Nat := 2 ^ (w - 1)
 
 /-! ## JSON without duplicate keys -/
 

@@ -29,9 +29,10 @@ refused, and a number read from text is strict decimal (no `_`, no leading zero)
   tree reads must be `p.<shape field>`, `tgid` or `scope_limit` where it is evaluated; any
   other name makes the case UNSUPPORTED. `%` takes a positive divisor only, where Lean's `%`
   and the exporter's floor mod agree; a negative one is an evaluation failure, which makes the
-  case UNSUPPORTED, naming the expression. Every integer a variant states (each `num` and each `const_buffer.len`) must fit the
-  widest integer type of the two kernels' parameters and the QS struct members (i32 here),
-  else the variant is UNSUPPORTED, naming the value; a `const_buffer.len` above the element
+  case UNSUPPORTED, naming the expression. Every integer a variant states (each `num` and each
+  `const_buffer.len`) must be below `2^(w-1)`, the signed bound of the widest integer type of
+  the two kernels' parameters and the QS struct members (`w` = 32 here, so below 2^31), else
+  the variant is UNSUPPORTED, naming the value and the bound; a `const_buffer.len` above the element
   count of the case's float buffers (`M * H`) makes the case UNSUPPORTED.
 - The generator uses the entries whose QS kernel (`qs_kernel`) and MLX kernel (`mlx_host_name`)
   are both extracted. Each (QS kernel, MLX kernel) is one pair, with id `<qs kernel>__<mlx AIR

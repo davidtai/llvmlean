@@ -4,8 +4,8 @@
   lists, checking their digests, and the device profile among them; it records the device
   profile's sha256 in the report, and the scope constant's source from the admission records
   (`admission/manifest.tsv`, `admission/pins.tsv` under the repository root) of the extracted
-  probe module. A number argument that is not strict decimal, or out of range, exits with code
-  2. For every kernel pair it computes the spread of shapes, runs the cases in
+  probe module. A number argument that is not strict decimal, or out of range (not below 2^31;
+  `M` above `mBoundCap`), exits with code 2. For every kernel pair it computes the spread of shapes, runs the cases in
   the pair's claimed scope with the compiled evaluator (the code `native_decide` runs), counts
   the others, and writes:
   - `Gen/Proofs/<Family><k>.lean`: one theorem per PROVED case;
@@ -104,10 +104,24 @@ def basePoints (p : Binding.PairPlan) (si : Cases.SpreadInput) (k : Cases.Consts
   if out.detail.length == 0 && out.verdict == .unsupported then IO.eprintln s!"{s.fields}: empty detail"
   pure out
 
-/-- A command-line number: strict decimal (`Input.strictNat?`), at least `least`. -/
-def number (what s : String) (least : Nat) : Except String Nat :=
+/-- A command-line number's bound: the signed bound of i32 (`Input.signedBound`), as for the
+    integers a binding variant states. -/
+def numberBound : Nat := Input.signedBound 32
+
+/-- The largest `M` bound: `M` drives `List.range` (the `tgid` candidates), and `M` = 10^9 used
+    32 GiB; this cap is 4 times the largest `M` a CI run uses (3, `test-lean.sh`'s default
+    `L5_M_BOUND`). -/
+def mBoundCap : Nat := 4 * 3
+
+/-- A command-line number: strict decimal (`Input.strictNat?`), at least `least`, at most `most`
+    and below `numberBound`. -/
+def number (what s : String) (least : Nat) (most : Nat := numberBound - 1) : Except String Nat :=
   match Input.strictNat? s with
-  | some n => if n ≥ least then pure n else throw s!"l5-claims: {what} is {n}, below {least}"
+  | some n =>
+    if n < least then throw s!"l5-claims: {what} is {n}, below {least}"
+    else if n ≥ numberBound then throw s!"l5-claims: {what} is {n}, not below {numberBound}, the signed bound of i32"
+    else if n > most then throw s!"l5-claims: {what} is {n}, above its cap {most}"
+    else pure n
   | none => throw s!"l5-claims: {what} `{s}` is not a natural number in strict decimal"
 
 /-- The scope constant's source, from the admission records of the extracted probe module: the
@@ -132,7 +146,7 @@ def main (args : List String) : IO UInt32 := do
     IO.eprintln "usage: l5-claims <pairs dir> <lean dir> <repository root> <M bound> <sample size> <seed> <chunks>"
     return 2
   let parsed : Except String (Nat × Nat × Nat × Nat) := do
-    pure (← number "M bound" mCapS 1, ← number "sample size" sampleS 0, ← number "seed" seedS 0,
+    pure (← number "M bound" mCapS 1 mBoundCap, ← number "sample size" sampleS 0, ← number "seed" seedS 0,
           ← number "chunks" chunksS 1)
   if let .error e := parsed then
     IO.eprintln e
