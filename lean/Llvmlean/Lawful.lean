@@ -690,17 +690,30 @@ def memoHead : Head → Bool
   | .simdSum .. | .simdBroadcast .. | .call (.rsqrt _) => true
   | _ => false
 
+/-- Term equality for the memo lookup: `decide (a = b)`, through core's `withPtrEqDecEq`, which
+    answers `true` at once when `a` and `b` are the same object in memory (the cells of a buffer
+    hold the same shared subterm) and otherwise decides `a = b` structurally. Its meaning is
+    `a = b` (`termEq_iff`); only the time differs. -/
+def termEq (a b : FT) : Bool := @decide (a = b) (withPtrEqDecEq a b (fun _ => inferInstance))
+
+theorem termEq_iff {a b : FT} : termEq a b = true ↔ a = b := by
+  unfold termEq
+  generalize withPtrEqDecEq a b (fun _ => inferInstance) = d
+  cases d with
+  | isTrue h => exact ⟨fun _ => h, fun _ => rfl⟩
+  | isFalse h => exact ⟨fun e => (by cases e), fun e => absurd e h⟩
+
 mutual
 /-- `norm` with the memo table `c`: the normal form and the table after. -/
 def normM (c : Memo) : FT → FT × Memo
-  | .node hd args =>
+  | t@(.node hd args) =>
     if memoHead hd then
-      match c.find? (fun e => decide (e.1 = .node hd args)) with
+      match c.find? (fun e => termEq e.1 t) with
       | some e => (e.2, c)
       | none =>
         let r := normListM c args
         let v := step hd r.1
-        (v, (.node hd args, v) :: r.2)
+        (v, (t, v) :: r.2)
     else
       let r := normListM c args
       (step hd r.1, r.2)
@@ -721,8 +734,8 @@ theorem normM_spec : ∀ (t : FT) (c : Memo), c.Ok → (normM c t).1 = norm t �
     split
     · split
       · next e he =>
-        have hp := List.find?_some he
-        simp only [decide_eq_true_eq] at hp
+        have hp0 := List.find?_some he
+        have hp := termEq_iff.mp hp0
         exact ⟨by rw [hc e (List.mem_of_find?_eq_some he), hp], hc⟩
       · refine ⟨by simp only [h1, norm], ?_⟩
         intro e he
@@ -826,8 +839,8 @@ abbrev TraceMemo := List (FT × FT × List Rule)
 mutual
 /-- Report only: `normTrace` with the memo table `normM` uses (same lookups, same heads). -/
 def normTraceM (c : TraceMemo) : FT → (FT × List Rule) × TraceMemo
-  | .node hd args =>
-    let hit := if memoHead hd then c.find? (fun e => decide (e.1 = .node hd args)) else none
+  | t@(.node hd args) =>
+    let hit := if memoHead hd then c.find? (fun e => termEq e.1 t) else none
     match hit with
     | some e => ((e.2.1, e.2.2), c)
     | none =>
@@ -835,7 +848,7 @@ def normTraceM (c : TraceMemo) : FT → (FT × List Rule) × TraceMemo
       let out : FT × List Rule := match rewrite hd r.1.1 with
         | some u => (u, Rule.union r.1.2 (ruleOf hd).toList)
         | none => (.node hd r.1.1, r.1.2)
-      (out, if memoHead hd then (.node hd args, out.1, out.2) :: r.2 else r.2)
+      (out, if memoHead hd then (t, out.1, out.2) :: r.2 else r.2)
 
 def normTraceListM (c : TraceMemo) : List FT → (List FT × List Rule) × TraceMemo
   | [] => (([], []), c)
