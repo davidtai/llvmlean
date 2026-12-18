@@ -45,8 +45,8 @@ printf 'import Llvmlean\n%s\n/-- The kernels test-lean.sh extracted (mlxflags), 
     "$imports" "$index" "$sources" > "$gen/Kernels.lean"
 
 cd "$dir/lean"
-# The vendored generator inputs are the bytes their README names.
-(cd pairs && shasum -a 256 *.json && shasum -a 256 -c SHA256SUMS)
+# The vendored generator inputs (Lean modules) are the bytes their README names.
+(cd pairs && shasum -a 256 -c SHA256SUMS)
 
 start=$SECONDS
 lake exe l5-pairs pairs Gen/Pairs.lean
@@ -114,7 +114,7 @@ watch() {
 }
 fails=()
 for kind in copy symlink fifo dir; do
-    for f in rms_norm.parsed.json quickdevice-probe.json SHA256SUMS; do
+    for f in RmsNorm.lean Device.lean SHA256SUMS; do
         bad=$work/pairs-$kind-${f//./-}
         mkdir -p "$bad"
         cp pairs/* "$bad/"
@@ -139,8 +139,8 @@ if ((${#fails[@]} > 0)); then
     exit 1
 fi
 echo "regular-file rule: a symlink, a FIFO and a directory are refused for each vendored input"
-# L5Test reads pairs/, theorems.json and l5-report.json, which lake does not track as inputs:
-# drop its build outputs and Gen's so every run checks the files on disk.
+# L5Test reads pairs/ and the admission records, which lake does not track as inputs: drop its
+# build outputs and Gen's so every run checks the files on disk.
 rm -rf .lake/build/lib/lean/L5Test.* .lake/build/ir/L5Test.* .lake/build/lib/lean/Gen .lake/build/ir/Gen
 start=$SECONDS
 lake build

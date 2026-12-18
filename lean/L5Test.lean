@@ -1,17 +1,21 @@
 /-
   Tests of the claim generator. Each rule has a test, and a mutation that must change its
-  result: float literals of a `const_buffer`, the closed tree vocabulary of the binding export,
-  the export's schema, the scope constant and its admission records, pair ids and
-  `Pair.family`, strict decimal numbers, regular-file reads, the
-  device profile and the `lsize` bound, integer and `const_buffer` bounds, the claimed scope
-  (and domains that do not evaluate), spread extraction, the launch-value vocabulary, the
-  verdict and location of a mutated kernel, and the agreement of `theorems.json` with the
-  generated theorems and the report. `test-lean.sh` tests the command-line numbers and a
-  symlink, a FIFO and a directory in place of each vendored input.
+  result: the typed inputs (schema, fields and constructors are compile errors), the builtin
+  table and the builtin names of an entry, the launch region, the scope constant and its
+  admission records, pair ids and `Pair.family`, strict decimal numbers, regular-file reads, the
+  vendored set, the device profile and the `lsize` bound, integer and `const_buffer` bounds, the
+  claimed scope (and domains that do not evaluate), spread extraction, the launch-value
+  vocabulary, the verdict and location of a mutated kernel, and the agreement of the manifest
+  rows (`Gen.Manifest`) with the generated theorems and the report's cases (`Gen.Report`).
+  `test-lean.sh` tests the command-line numbers and a symlink, a FIFO and a directory in place of
+  each vendored input. Nothing here reads JSON.
 -/
 import Llvmlean
+import Vendored
 import Gen.Pairs
 import Gen.Proofs.All
+import Gen.Manifest
+import Gen.Report
 
 open Llvmlean
 open Gen.Pairs (Pair qsFunc mlxFunc qsLaunch mlxLaunch)
@@ -25,32 +29,58 @@ def s0 : Shape := { H := 256, M := 1, lsize := 64, tgid := 0, has_weight := 1, x
 
 def k0 : Cases.Consts := { scopeLimit := 4096 }
 
-/-- The vendored binding export. -/
-def exportFile : String := "rms_norm.parsed.json"
+/-- The builtin names of the RMSNorm MLX-order entries' QS kernel. -/
+def names0 : List (String × Bind) := [("tgid", .tgid), ("lsize", .lsize)]
 
-/-! ## `const_buffer` values: exact bit patterns or nothing -/
+/-- The vendored binding export module. -/
+def exportFile : String := "RmsNorm.lean"
 
-#guard Binding.floatBits .bf16 ⟨10, 1⟩ == some 0x3F80
-#guard Binding.floatBits .f32 ⟨10, 1⟩ == some 0x3F800000
-#guard Binding.floatBits .bf16 ⟨-2, 0⟩ == some 0xC000
-#guard Binding.floatBits .bf16 ⟨5, 1⟩ == some 0x3F00
-#guard Binding.floatBits .bf16 ⟨1, 1⟩ == none
-#guard Binding.floatBits .bf16 ⟨0, 0⟩ == some 0
+/-! ## The typed inputs: the compiler is the reader -/
 
-/-! ## Binding trees: the closed vocabulary, read from JSON and evaluated -/
+-- A duplicate field, an unknown field and an unknown constructor are compile errors.
+/--
+error: Field `chip` has already been specified
+-/
+#guard_msgs in
+example : Binding.Device := { Vendored.device with chip := "a", chip := "b" }
 
-/-- A tree read from its JSON form. -/
-def tj (json : String) : Except String Expr.Ex := Lean.Json.parse json >>= Expr.ofJson
+/--
+error: 'note' is not a field of structure 'Llvmlean.Binding.Device'
+-/
+#guard_msgs in
+example : Binding.Device := { Vendored.device with note := "x" }
 
-/-- `tj` accepts `json`. -/
-def reads (json : String) : Bool := (tj json).toOption.isSome
+/--
+error: Unknown constant `Llvmlean.Binding.Origin.measured`
+-/
+#guard_msgs in
+example : Binding.Device := { Vendored.device with maxThreadsPerGroupOrigin := .measured }
+
+-- `Vendored` checks each module's schema with `rfl`; another schema does not check.
+/--
+error: The rfl tactic failed. Possible reasons:
+- The goal is not a reflexive relation (neither `=` nor a relation with a @[refl] lemma).
+- The arguments of the relation are not equal.
+Try using the reflexivity lemma for your relation explicitly, e.g. `exact Eq.refl _` or
+`exact HEq.rfl` etc.
+⊢ "quicksilver/homology-binding-parsed/v1" = Binding.exportSchema
+-/
+#guard_msgs in
+example : ({ Bindings.RmsNorm.exported with schema := "quicksilver/homology-binding-parsed/v1" } : Binding.Export).schema
+    = Binding.exportSchema := by rfl
+
+-- A float is its exact bit pattern: -0.0 keeps its sign.
+#guard (Binding.FloatBits.bf16 0x8000).bits == 0x8000 && (Binding.FloatBits.f32 0x80000000).bits == 0x80000000
+#guard (Binding.FloatBits.bf16 0x3F80).fty == .bf16 && (Binding.FloatBits.f32 0x3F800000).fty == .f32
+
+/-! ## Binding trees: the closed vocabulary, evaluated -/
 
 def H : Expr.Ex := .var "p.H"
 def lsizeTree : Expr.Ex :=
   .call .min [.call .max [.binop .mul (.num 32) (.call .ceil [.binop .div H (.num 128)]), .num 32], .num 1024]
 
 def evalAt (e : Expr.Ex) (h : Nat) : Option Nat :=
-  (Expr.evalNat (Cases.env k0 { s0 with H := h }) Cases.noDisjoint e).toOption
+  (Expr.evalNat (Cases.env k0 names0 { s0 with H := h }) Cases.noDisjoint e).toOption
 
 #guard evalAt lsizeTree 256 == some 64
 #guard evalAt lsizeTree 200 == some 64
@@ -68,60 +98,52 @@ def evalAt (e : Expr.Ex) (h : Nat) : Option Nat :=
 #guard evalAt (.binop .mod (.neg (.num 3)) (.num 4)) 0 == some 1
 #guard evalAt (.binop .mod H (.neg (.num 4))) 6 == none
 #guard evalAt (.binop .mod H (.num 0)) 6 == none
-#guard match Expr.eval (Cases.env k0 { s0 with H := 6 }) Cases.noDisjoint (.binop .mod H (.neg (.num 4))) with
+#guard match Expr.eval (Cases.env k0 names0 { s0 with H := 6 }) Cases.noDisjoint (.binop .mod H (.neg (.num 4))) with
   | .error m => m == "% by a negative divisor in (p.H % -4)"
   | .ok _ => false
-#guard (Expr.toLean (Generate.fieldLean 4096)
+#guard (Expr.toLean (Generate.fieldLean 4096 names0)
     (.and [.cmp .le H (.var "scope_limit"), .cmp .eq (.binop .mod H (.num 4)) (.num 0)])).toOption
   == some "((decide (s.H <= 4096)) && ((s.H % 4) == 0))"
-#guard (Expr.toLean (Generate.fieldLean 4096) (.cmp .gt (.binop .sub H (.num 1)) (.num 0))).toOption.isNone
-
--- Each node kind reads to its tree.
-#guard (tj "{\"num\": 4096}").toOption == some (.num 4096)
-#guard (tj "{\"ident\": [\"p\", \"H\"]}").toOption == some H
-#guard (tj "{\"neg\": {\"num\": 1}}").toOption == some (.neg (.num 1))
-#guard (tj "{\"binop\": \"%\", \"l\": {\"ident\": [\"p\", \"H\"]}, \"r\": {\"num\": 4}}").toOption == some (.binop .mod H (.num 4))
-#guard (tj "{\"call\": \"ceil\", \"args\": [{\"num\": 1}]}").toOption == some (.call .ceil [.num 1])
-#guard (tj "{\"cmp\": \">=\", \"l\": {\"num\": 1}, \"r\": {\"num\": 2}}").toOption == some (.cmp .ge (.num 1) (.num 2))
-#guard (tj "{\"and\": [{\"num\": 1}]}").toOption == some (.and [.num 1])
-#guard (tj "{\"disjoint\": [\"x\", \"out\"]}").toOption == some (.disjoint ["x", "out"])
-
--- An unknown node kind is refused; the known kind with the same operand reads.
-#guard !reads "{\"floor\": {\"num\": 1}}"
-#guard reads "{\"neg\": {\"num\": 1}}"
-#guard !reads "{\"or\": [{\"num\": 1}]}"
-#guard reads "{\"and\": [{\"num\": 1}]}"
--- An unknown key beside a node's keys is refused.
-#guard !reads "{\"num\": 4, \"note\": 1}"
-#guard !reads "{\"binop\": \"+\", \"l\": {\"num\": 1}, \"r\": {\"num\": 2}, \"type\": \"int\"}"
-#guard reads "{\"binop\": \"+\", \"l\": {\"num\": 1}, \"r\": {\"num\": 2}}"
--- A missing key is refused.
-#guard !reads "{\"binop\": \"+\", \"l\": {\"num\": 1}}"
--- An operator outside the node kind's set is refused.
-#guard !reads "{\"binop\": \"^\", \"l\": {\"num\": 1}, \"r\": {\"num\": 2}}"
-#guard !reads "{\"binop\": \"<\", \"l\": {\"num\": 1}, \"r\": {\"num\": 2}}"
-#guard !reads "{\"cmp\": \"=<\", \"l\": {\"num\": 1}, \"r\": {\"num\": 2}}"
-#guard !reads "{\"cmp\": \"+\", \"l\": {\"num\": 1}, \"r\": {\"num\": 2}}"
-#guard reads "{\"cmp\": \"<=\", \"l\": {\"num\": 1}, \"r\": {\"num\": 2}}"
--- A call other than min, max and ceil is refused.
-#guard !reads "{\"call\": \"floor\", \"args\": [{\"num\": 1}]}"
-#guard !reads "{\"call\": \"clamp\", \"args\": [{\"num\": 1}, {\"num\": 2}]}"
-#guard reads "{\"call\": \"max\", \"args\": [{\"num\": 1}, {\"num\": 2}]}"
--- `num` is a natural number; an ident is a non-empty path of non-empty names without `.`.
-#guard !reads "{\"num\": -1}"
-#guard !reads "{\"num\": 1.5}"
-#guard !reads "{\"num\": \"4\"}"
-#guard !reads "{\"ident\": []}"
-#guard !reads "{\"ident\": [\"p.H\"]}"
-#guard !reads "{\"ident\": [\"p\", \"\"]}"
-#guard !reads "{\"ident\": \"p.H\"}"
-#guard !reads "{\"disjoint\": [1]}"
-#guard !reads "[{\"num\": 1}]"
--- An unknown ident is refused where it is evaluated; the device facts are not names any more.
+#guard (Expr.toLean (Generate.fieldLean 4096 names0) (.cmp .gt (.binop .sub H (.num 1)) (.num 0))).toOption.isNone
+-- An unknown name is refused where it is evaluated; the device facts are not names.
 #guard evalAt (.var "p.Q") 1 == none
 #guard evalAt (.var "threadgroup_dim_y") 1 == none
 #guard evalAt (.var "mlx_max_total_threads_per_threadgroup") 1 == none
 #guard evalAt (.var "tgid") 1 == some 0
+
+/-! ## Builtins: one table, read by role -/
+
+/-- The scope atom of the MLX-order single-row entries. -/
+def atom : Expr.Ex := .cmp .ge (.binop .mul (.var "lsize") (.num 4)) H
+
+def evalNames (names : List (String × Bind)) (e : Expr.Ex) (s : Shape) : Option Nat :=
+  (Expr.evalNat (Cases.env k0 names s) Cases.noDisjoint e).toOption
+
+-- An entry's builtin names are the QS arguments its rows name, with the role's `Bind`.
+#guard Binding.builtinNames [
+    { role := "threads_per_threadgroup", qsParam := some "threads", mlxParam := none },
+    { role := "threadgroup_position_in_grid", qsParam := some "g", mlxParam := some "gid" },
+    { role := "thread_in_threadgroup", qsParam := some "tid", mlxParam := some "lid" },
+    { role := "no_such_role", qsParam := some "x", mlxParam := none }]
+  == [("threads", .lsize), ("g", .tgid), ("tid", .tid)]
+-- A builtin is the shape field of its role, under the name its row gives it; the role decides,
+-- not the name; a name with no row, or a role without a shape field, is refused.
+#guard evalNames [("threads", .lsize)] (.var "threads") { s0 with lsize := 96 } == some 96
+#guard evalNames [("g", .tgid)] (.var "g") { s0 with M := 3, tgid := 2 } == some 2
+#guard evalNames [("lsize", .tgid)] (.var "lsize") s0 == some 0
+#guard evalNames [] (.var "lsize") s0 == none
+#guard evalNames [] (.var "tgid") s0 == none
+#guard evalNames [("tid", .tid)] (.var "tid") s0 == none
+#guard (Expr.evalBool (Cases.env k0 names0 { s0 with lsize := 64 }) Cases.noDisjoint atom).toOption == some true
+#guard (Expr.evalBool (Cases.env k0 names0 { s0 with lsize := 63 }) Cases.noDisjoint atom).toOption == some false
+-- The generated launch renders a builtin as its shape field.
+#guard (Expr.toLean (Generate.fieldLean 4096 names0) atom).toOption == some "(decide ((s.lsize * 4) >= s.H))"
+#guard (Expr.toLean (Generate.fieldLean 4096 []) atom).toOption.isNone
+-- The launch region drops the atoms that read a builtin, and nothing else.
+#guard Cases.dropBuiltinAtoms names0 (.and [.cmp .le H (.num 4096), atom]) == .and [.cmp .le H (.num 4096)]
+#guard Cases.dropBuiltinAtoms names0 atom == .and []
+#guard Cases.dropBuiltinAtoms names0 (.cmp .gt H (.num 4096)) == .cmp .gt H (.num 4096)
+#guard Cases.dropBuiltinAtoms [] (.and [atom]) == .and [atom]
 
 /-! ## The scope constant: measured by the probe kernel; the domains' literal is checked -/
 
@@ -147,6 +169,8 @@ def tail (n : Nat) : Expr.Ex := .and [.cmp .le H (.num n), .cmp .ne (.binop .mod
 #guard (Binding.domainLimit [.cmp .gt H (.num 5000), aligned 4096]).toOption == none
 #guard (Binding.domainLimit [.cmp .eq (.binop .mod H (.num 4)) (.num 0)]).toOption == none
 #guard (Binding.domainLimit [.cmp .ge (.num 4096) H]).toOption == some 4096
+-- The scope atom states no scope constant.
+#guard (Binding.domainLimit [.cmp .gt H (.num 4096), .and [.cmp .le H (.num 4096), atom]]).toOption == some 4096
 -- The domain names the constant; other literals stay.
 #guard (Binding.withScopeLimit 4096 (aligned 4096)).text == "((p.H <= scope_limit) && ((p.H % 4) == 0))"
 #guard (Binding.withScopeLimit 4096 (.cmp .le H (.num 4095))).text == "(p.H <= 4095)"
@@ -212,26 +236,25 @@ open Lean Meta in
 
 /-! ## The device profile: `max_threads_per_group` measured on the device, or nothing -/
 
-def profile (maxField prov : String) : String :=
-  "{\"device_id\": \"d\", \"chip\": \"c\", \"gpu_family\": \"g\", \"driver_version\": \"v\"" ++ maxField ++
-  ", \"provenance\": {\"max_threads_per_group\": \"" ++ prov ++ "\"}}"
+def dev0 : Binding.Device := Vendored.device
 
-def deviceOf (text : String) : Option Binding.Device :=
-  (Lean.Json.parse text).toOption.bind (Binding.device · |>.toOption)
+def maxOf (d : Binding.Device) : Option Nat := (Binding.deviceMaxThreads d).toOption
 
-#guard (deviceOf (profile ", \"max_threads_per_group\": 512" "metal")).map (·.maxThreadsPerGroup) == some 512
-#guard (deviceOf (profile ", \"max_threads_per_group\": 512" "catalog")).isNone
-#guard (deviceOf (profile ", \"max_threads_per_group\": 512" "host")).isNone
-#guard (deviceOf (profile "" "metal")).isNone
-#guard (deviceOf (profile ", \"max_threads_per_group\": \"512\"" "metal")).isNone
-#guard (deviceOf (profile ", \"max_threads_per_group\": 0" "metal")).isNone
-#guard (deviceOf ((profile ", \"max_threads_per_group\": 512" "metal").replace "\"chip\": \"c\", " "")).isNone
+#guard dev0.deviceId == "apple-m5-max" && dev0.chip == "Apple M5 Max" && maxOf dev0 == some 1024
+#guard maxOf { dev0 with maxThreadsPerGroup := 512 } == some 512
+#guard maxOf { dev0 with maxThreadsPerGroupOrigin := .catalog } == none
+#guard maxOf { dev0 with maxThreadsPerGroupOrigin := .host } == none
+#guard maxOf { dev0 with maxThreadsPerGroupOrigin := .declared } == none
+#guard maxOf { dev0 with maxThreadsPerGroup := 0 } == none
 -- At most 2^16.
-#guard (deviceOf (profile ", \"max_threads_per_group\": 65536" "metal")).map (·.maxThreadsPerGroup) == some 65536
-#guard (deviceOf (profile ", \"max_threads_per_group\": 65537" "metal")).isNone
-#guard (match (Lean.Json.parse (profile ", \"max_threads_per_group\": 1000000" "metal")).toOption.map Binding.device with
-  | some (.error e) => (e.splitOn "1000000").length > 1
-  | _ => false)
+#guard maxOf { dev0 with maxThreadsPerGroup := 65536 } == some 65536
+#guard maxOf { dev0 with maxThreadsPerGroup := 65537 } == none
+#guard (match Binding.deviceMaxThreads { dev0 with maxThreadsPerGroup := 1000000 } with
+  | .error e => (e.splitOn "1000000").length > 1
+  | .ok _ => false)
+#guard (match Binding.deviceMaxThreads { dev0 with maxThreadsPerGroupOrigin := .catalog } with
+  | .error e => (e.splitOn "provenance `catalog`, not `metal`").length > 1
+  | .ok _ => false)
 
 /-! ## SHA-256 and the vendored set -/
 
@@ -243,27 +266,47 @@ def hexOf (s : String) : String := Sha256.hex s.toUTF8
   == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
 #guard hexOf "abd" != hexOf "abc"
 
+-- An export's family and module file come from its source, `targets/bindings/<family>.json`.
+#guard (Binding.familyOf "targets/bindings/rms_norm.json").toOption == some "rms_norm"
+#guard ["targets/bindings/sub/x.json", "targets/x.json", "targets/bindings/x.yaml", "targets/bindings/.json",
+    "targets/bindings/Rms.json", "/targets/bindings/x.json", "targets/bindings/x.json.json"].all
+  fun s => (Binding.familyOf s).toOption.isNone
+#guard Binding.moduleFile "rms_norm" == "RmsNorm.lean"
+#guard (Binding.inputFiles Vendored.exports).toOption == some ["RmsNorm.lean", "Device.lean"]
+
 /-- `Binding.vendored` accepts the folder. -/
 def accepts (dir : System.FilePath) : IO Bool := (do discard <| Binding.vendored dir; pure true) <|> pure false
+
+/-- `Binding.loadPlans` accepts the folder against the compiled inputs. -/
+def loads (dir : System.FilePath) (exports : List Binding.Export := Vendored.exports) : IO Bool :=
+  (do discard <| Binding.loadPlans dir exports Gen.kernels; pure true) <|> pure false
 
 #eval show IO Unit from do
   let dir ← IO.FS.createTempDir
   for f in [exportFile, Binding.deviceFile, Binding.sumsFile] do
     IO.FS.writeBinFile (dir / f) (← IO.FS.readBinFile ("pairs" / f))
   unless ← accepts dir do throw (IO.userError "a copy of pairs/ was refused")
-  -- The binding exports are the `<family>.parsed.json` files.
-  unless (← Binding.bindingFiles dir).map (·.1) == ["rms_norm"] do throw (IO.userError "binding files")
-  -- An unlisted JSON file is refused.
-  IO.FS.writeFile (dir / "extra.json") "{}"
-  if ← accepts dir then throw (IO.userError "an unlisted extra.json was accepted")
-  -- A listed JSON file that is neither the device profile nor an export is refused.
+  unless ← loads dir do throw (IO.userError "a copy of pairs/ does not load")
+  -- The folder must be the modules the compiled inputs come from: an export with another family
+  -- does not load against it.
+  if ← loads dir [{ Bindings.RmsNorm.exported with source := "targets/bindings/layer_norm.json" }] then
+    throw (IO.userError "an export of another family loaded against RmsNorm.lean")
+  -- A README is not an input.
+  IO.FS.writeFile (dir / "README.md") "notes"
+  unless ← accepts dir do throw (IO.userError "a README was refused")
+  -- An unlisted file of any name is refused.
+  for extra in ["Extra.lean", "extra.json", "notes.txt"] do
+    IO.FS.writeFile (dir / extra) "{}"
+    if ← accepts dir then throw (IO.userError s!"an unlisted {extra} was accepted")
+    IO.FS.removeFile (dir / extra)
+  -- A listed file that is not an input module passes the sums but does not load.
   let sums ← IO.FS.readFile (dir / Binding.sumsFile)
-  IO.FS.writeFile (dir / Binding.sumsFile) (sums ++ s!"{hexOf "{}"}  extra.json\n")
-  unless ← accepts dir do throw (IO.userError "a listed extra.json was refused")
-  let bindingOk ← (do discard <| Binding.bindingFiles dir; pure true) <|> pure false
-  if bindingOk then throw (IO.userError "a binding file that is not an export was accepted")
+  IO.FS.writeFile (dir / "Extra.lean") "{}"
+  IO.FS.writeFile (dir / Binding.sumsFile) (sums ++ s!"{hexOf "{}"}  Extra.lean\n")
+  unless ← accepts dir do throw (IO.userError "a listed Extra.lean was refused")
+  if ← loads dir then throw (IO.userError "a vendored file that is not an input module loaded")
   IO.FS.writeFile (dir / Binding.sumsFile) sums
-  IO.FS.removeFile (dir / "extra.json")
+  IO.FS.removeFile (dir / "Extra.lean")
   -- A listed file that differs is refused.
   let original ← IO.FS.readBinFile (dir / exportFile)
   IO.FS.writeBinFile (dir / exportFile) (original.push 10)
@@ -273,24 +316,6 @@ def accepts (dir : System.FilePath) : IO Bool := (do discard <| Binding.vendored
   -- A listed file that is missing is refused.
   IO.FS.removeFile (dir / Binding.deviceFile)
   if ← accepts dir then throw (IO.userError "a missing device profile was accepted")
-  IO.FS.removeDirAll dir
-
-#eval show IO Unit from do
-  let dir ← IO.FS.createTempDir
-  let path := dir / Binding.deviceFile
-  let reads : IO Bool := (do discard <| Binding.readDevice path; pure true) <|> pure false
-  let absent := !(← reads)
-  unless absent do throw (IO.userError "an absent device profile was read")
-  IO.FS.writeFile path (profile ", \"max_threads_per_group\": 256" "metal")
-  unless (← Binding.readDevice path).maxThreadsPerGroup == 256 do throw (IO.userError "device profile fixture")
-  IO.FS.writeFile path (profile ", \"max_threads_per_group\": 256" "catalog")
-  let refused := !(← reads)
-  unless refused do throw (IO.userError "a catalog max_threads_per_group was read")
-  -- A directory in the profile's place is not read.
-  IO.FS.removeFile path
-  IO.FS.createDir path
-  let isDir := !(← reads)
-  unless isDir do throw (IO.userError "a directory was read as the device profile")
   IO.FS.removeDirAll dir
 
 -- Only regular files are read: a directory is refused, naming what it is.
@@ -341,200 +366,169 @@ def siH (powMax : Nat) : Cases.SpreadInput :=
 #guard ((Cases.candidates (siH 16384) "H").foldl max 0) == 16384
 #guard !(Cases.candidates (siH 8192) "H").contains 16384
 #guard (Cases.candidates (siH 16384) "lsize").foldl max 0 == 1024
+-- has_weight takes 0 and 1 only.
+#guard Cases.candidates (siH 16384) "has_weight" == [0, 1]
 
 /-! ## The launch-value vocabulary, on the vendored binding -/
 
-open Lean (Json) in
-/-- The vendored export, as JSON. -/
-def exportJson : IO Json := do
-  IO.ofExcept (Input.parseJson exportFile (← Input.readRegularText ("pairs" / exportFile)))
-
-open Lean (Json) in
-/-- The value at `path` (object keys, and array indices in decimal). -/
-partial def getAt (j : Json) : List String → Option Json
-  | [] => some j
-  | k :: rest => match j with
-    | .obj _ => (j.getObjVal? k).toOption.bind (getAt · rest)
-    | .arr xs => (Input.strictNat? k >>= (xs[·]?)).bind (getAt · rest)
-    | _ => none
-
-open Lean (Json) in
-/-- `j` with the value at `path` replaced by `v`, if the path exists. -/
-partial def setAt (j : Json) : List String → Json → Option Json
-  | [], v => some v
-  | k :: rest, v => match j with
-    | .obj _ => do pure (j.setObjVal! k (← setAt (← (j.getObjVal? k).toOption) rest v))
-    | .arr xs => do
-      let i ← Input.strictNat? k
-      pure (.arr (xs.set! i (← setAt (← xs[i]?) rest v)))
-    | _ => none
-
-open Lean (Json) in
-/-- `j` with the value at `path` changed by `f`; a path the export does not have fails the test. -/
-def mutate (j : Json) (path : List String) (f : Json → Json) : IO Json := do
-  let some old := getAt j path | throw (IO.userError s!"{path} is not in the export")
-  let some j' := setAt j path (f old) | throw (IO.userError s!"{path} is not in the export")
-  pure j'
-
-open Lean (Json) in
-/-- An object with key `old` renamed `new`. -/
-def renameKey (old new : String) : Json → Json
-  | .obj kvs => Json.mkObj (kvs.toList.map fun (k, v) => (if k == old then new else k, v))
-  | j => j
-
-open Lean (Json) in
-def numJ (n : Nat) : Json := Json.mkObj [("num", (n : Json))]
-
-open Lean (Json) in
-def identJ (path : List String) : Json := Json.mkObj [("ident", Json.arr (path.map Json.str).toArray)]
-
-open Lean (Json) in
-def cmpJ (op : String) (l r : Json) : Json := Json.mkObj [("cmp", op), ("l", l), ("r", r)]
+def ex0 : Binding.Export := Bindings.RmsNorm.exported
 
 def loopedE := "qs_rms_norm_mlx_bf16[path=looped]"
 def alignedE := "qs_rms_norm_mlx_bf16[path=single_row_aligned]"
 def tailE := "qs_rms_norm_mlx_bf16[path=single_row_tail]"
 
-open Lean (Json) in
-def resolveJson (j : Json) : IO Binding.Plan := IO.ofExcept (Binding.resolve "rms_norm" j Gen.kernels)
+/-- The export with entry `key` changed by `f`. -/
+def modEntry (ex : Binding.Export) (key : String) (f : Binding.Entry → Binding.Entry) : Binding.Export :=
+  { ex with entries := ex.entries.map fun (k, e) => if k == key then (k, f e) else (k, e) }
+
+/-- The export with variant `vname` of entry `key` changed by `f`. -/
+def modVariant (ex : Binding.Export) (key vname : String) (f : Binding.VariantSpec → Binding.VariantSpec) :
+    Binding.Export :=
+  modEntry ex key fun e => { e with variants := e.variants.map fun (n, v) => if n == vname then (n, f v) else (n, v) }
+
+def setBuf (name : String) (b : Binding.BufferBinding) (v : Binding.VariantSpec) : Binding.VariantSpec :=
+  { v with buffers := v.buffers.map fun (n, x) => if n == name then (n, b) else (n, x) }
+
+def setScalar (name : String) (e : Expr.Ex) (v : Binding.VariantSpec) : Binding.VariantSpec :=
+  { v with scalars := v.scalars.map fun (n, x) => if n == name then (n, e) else (n, x) }
+
+def renameKey {α} (old new : String) (xs : List (String × α)) : List (String × α) :=
+  xs.map fun (k, x) => (if k == old then new else k, x)
+
+def addPre (c : Expr.Ex) (v : Binding.VariantSpec) : Binding.VariantSpec :=
+  { v with preconditions := v.preconditions ++ [c] }
+
+def resolveEx (ex : Binding.Export) : IO Binding.Plan := IO.ofExcept (Binding.resolve ex Gen.kernels)
 
 def refusals (p : Binding.Plan) : List String :=
   p.variants.filterMap fun | .error r => some r.reason | .ok _ => none
 
 def contains (s sub : String) : Bool := (s.splitOn sub).length > 1
 
-open Lean (Json) in
-/-- Resolving the export with the value at `path` changed by `f` refuses every variant that used
-    it, and at least one, naming `want`. -/
-def expectRefused (j : Json) (path : List String) (f : Json → Json) (want : String) : IO Unit := do
-  let rs := refusals (← resolveJson (← mutate j path f))
+/-- Resolving `ex` refuses at least one variant, and every refusal names `want`. -/
+def expectRefused (what : String) (ex : Binding.Export) (want : String) : IO Unit := do
+  let rs := refusals (← resolveEx ex)
   unless !rs.isEmpty && rs.all (contains · want) do
-    throw (IO.userError s!"changing {path}: expected every refusal to name `{want}`, got {rs}")
+    throw (IO.userError s!"{what}: expected every refusal to name `{want}`, got {rs}")
 
-open Lean (Json) in
-/-- Resolving the export with the value at `path` changed by `f` fails the run, naming `want`. -/
-def expectRunFails (j : Json) (path : List String) (f : Json → Json) (want : String) : IO Unit := do
-  match Binding.resolve "rms_norm" (← mutate j path f) Gen.kernels with
-  | .ok _ => throw (IO.userError s!"changing {path}: the export resolved")
-  | .error e => unless contains e want do throw (IO.userError s!"changing {path}: expected `{want}`, got {e}")
+/-- Resolving `ex` fails the run, naming `want`. -/
+def expectRunFails (what : String) (ex : Binding.Export) (want : String) : IO Unit := do
+  match Binding.resolve ex Gen.kernels with
+  | .ok _ => throw (IO.userError s!"{what}: the export resolved")
+  | .error e => unless contains e want do throw (IO.userError s!"{what}: expected `{want}`, got {e}")
 
 def pairPlan (plan : Binding.Plan) (p : Pair) : IO Binding.PairPlan :=
   match plan.pairs.find? (·.id == ctorId p) with
   | some q => pure q
   | none => throw (IO.userError s!"no pair {ctorId p}")
 
-open Lean (Json) in
+/-- The constant buffer fills of variant `vname` of entry `key`, QS side then MLX side. -/
+def litFills (plan : Binding.Plan) (key vname : String) : List (FTy × Nat × Nat) :=
+  (plan.variants.filterMap (·.toOption)).filter (fun v => v.entry == key && v.variant == vname) |>.flatMap fun v =>
+    (v.qsPlan.fills.toList ++ v.mlxPlan.fills.toList).filterMap fun
+      | .lit _ t len bits => some (t, len, bits)
+      | _ => none
+
 #eval show IO Unit from do
-  let j ← exportJson
-  let base ← resolveJson j
+  let base ← resolveEx ex0
   unless (refusals base).isEmpty do throw (IO.userError s!"the vendored export has refusals: {refusals base}")
   unless base.variants.length == 6 && base.skipped.length == 4 && base.scopeLimit == 4096 do
     throw (IO.userError s!"expected 6 variants, 4 skipped entries, scope 4096")
   unless (base.pairs.map (·.id)) == [ctorId looped, ctorId single] do
     throw (IO.userError s!"pairs: {base.pairs.map (·.id)}")
   unless (← pairPlan base single).variants.length == 4 do throw (IO.userError "single_row pair: 4 variants")
-  unless base.source == "targets/bindings/rms_norm.json" && base.sourceSha.length == 64
-      && base.homologyFamily == "norm_rope_softmax" do
+  unless base.source == "targets/bindings/rms_norm.json" && base.sourceSha.length == 64 && base.family == "rms_norm"
+      && base.file == "RmsNorm.lean" && base.homologyFamily == "norm_rope_softmax" do
     throw (IO.userError s!"source: {base.source} {base.sourceSha} {base.homologyFamily}")
-  -- The export's family is a non-empty string; its source is the binding of the file's family;
-  -- its source_sha256 is a sha256.
-  expectRunFails j ["family"] (fun _ => (3 : Nat)) "`family` is not a string"
-  expectRunFails j ["family"] (fun _ => Json.null) "`family` is not a string"
-  expectRunFails j ["family"] (fun _ => "") "`family` is empty"
-  expectRunFails j ["source"] (fun _ => "targets/bindings/layer_norm.json") "is not `targets/bindings/rms_norm.json`"
-  expectRunFails j ["source_sha256"] (fun _ => "3afe") "is not a sha256"
-  match Binding.resolve "layer_norm" j Gen.kernels with
-  | .ok _ => throw (IO.userError "an export resolved under another file family")
-  | .error e => unless contains e "the binding of the file's family `layer_norm`" do throw (IO.userError e)
-  -- The export's trees are read as they are: the looped lsize_expr is the tree above.
-  unless (getAt j ["bindings", loopedE, "launch_grid", "lsize_expr"] >>= (Expr.ofJson · |>.toOption)) == some lsizeTree do
+  -- The single-row entries carry the scope atom, read through their builtin rows.
+  for v in (← pairPlan base single).variants do
+    let some d := Cases.domainOf v | throw (IO.userError "no domain")
+    unless contains d.text "((lsize * 4) >= p.H)" && Cases.builtinsOf v == [("tgid", .tgid), ("tid", .tid), ("lsize", .lsize), ("lane", .lane), ("sgi", .sgi)] do
+      throw (IO.userError s!"single-row domain {d.text}")
+  -- A constant buffer holds the export's bits on both sides: 1.0, and -0.0 with its sign.
+  unless litFills base alignedE "unweighted" == [(.bf16, 1, 0x3F80), (.bf16, 1, 0x3F80)] do
+    throw (IO.userError s!"const fills: {litFills base alignedE "unweighted"}")
+  let negZero ← resolveEx (modVariant ex0 alignedE "unweighted" (setBuf "w" (.const (.bf16 0x8000) 1 (some "w"))))
+  unless litFills negZero alignedE "unweighted" == [(.bf16, 1, 0x8000), (.bf16, 1, 0x8000)] do
+    throw (IO.userError s!"-0.0 fills: {litFills negZero alignedE "unweighted"}")
+  -- A constant buffer of another format than its MLX buffer is refused.
+  expectRefused "f32 const in a bf16 buffer" (modVariant ex0 alignedE "unweighted" (setBuf "w" (.const (.f32 0x3F800000) 1 (some "w"))))
+    "const_buffer type differs"
+  -- The export's source is `targets/bindings/<family>.json`, its sha a sha256, its homology
+  -- family non-empty.
+  expectRunFails "source" { ex0 with source := "targets/rms_norm.json" } "is not `targets/bindings/<family>.json`"
+  expectRunFails "sha" { ex0 with sourceSha256 := "3afe" } "is not a sha256"
+  expectRunFails "family" { ex0 with family := "" } "homology family is empty"
+  -- The export's trees are taken as they are: the looped lsize_expr is the tree above.
+  unless ((ex0.entries.lookup loopedE).map (·.launchGrid.lsizeExpr)) == some lsizeTree do
     throw (IO.userError "the looped lsize_expr is not min(max(32 * ceil(p.H / 128), 32), 1024)")
   -- Domains that disagree on the scope constant are refused.
-  expectRunFails j ["bindings", loopedE, "domain", "r"] (fun _ => numJ 5000) "different scope constants"
-  -- The export's schema is closed: an unknown key at any level, another schema, or a tree with an
-  -- unknown node kind, key, operator or call fails the run.
-  expectRunFails j [] (·.setObjVal! "note" "x") "unknown key `note`"
-  expectRunFails j ["schema"] (fun _ => "quicksilver/homology-binding-parsed/v2") "schema"
-  expectRunFails j ["bindings", alignedE] (·.setObjVal! "note" "x") "unknown key `note`"
-  expectRunFails j ["bindings", alignedE, "launch_grid"] (·.setObjVal! "threadgroup_dim_y" (numJ 1)) "unknown key `threadgroup_dim_y`"
-  expectRunFails j ["bindings", alignedE, "variants", "weighted"] (·.setObjVal! "note" "x") "unknown key `note`"
-  expectRunFails j ["bindings", alignedE, "variants", "weighted", "buffers", "w"] (·.setObjVal! "note" "x") "unknown key `note`"
-  expectRunFails j ["bindings", alignedE, "variants", "unweighted", "buffers", "w", "const_buffer"] (·.setObjVal! "note" "x") "unknown key `note`"
-  expectRunFails j ["bindings", alignedE, "builtins", "0"] (·.setObjVal! "note" "x") "unknown key `note`"
-  expectRunFails j ["bindings", loopedE, "domain"] (fun d => Json.mkObj [("not", d)]) "unknown node"
-  expectRunFails j ["bindings", loopedE, "domain"] (·.setObjVal! "note" "x") "unknown node"
-  expectRunFails j ["bindings", loopedE, "domain", "cmp"] (fun _ => "=>") "cmp `=>`"
-  expectRunFails j ["bindings", loopedE, "launch_grid", "lsize_expr", "call"] (fun _ => "clamp") "call `clamp`"
-  expectRunFails j ["bindings", loopedE, "launch_grid", "lsize_expr", "args", "0", "args", "0", "r", "args", "0", "binop"]
-    (fun _ => "//") "binop `//`"
-  expectRunFails j ["bindings", alignedE, "variants", "weighted", "preconditions", "0", "l", "ident"]
-    (fun _ => Json.arr #["p.has_weight"]) "ident segment"
-  expectRunFails j ["bindings", alignedE, "variants", "weighted", "scalars", "eps"] (fun _ => "p.eps") "not an object"
-  expectRunFails j ["bindings", alignedE, "variants", "weighted", "buffers", "x", "row_slice"]
-    (fun _ => Json.mkObj [("expr", "tgid * p.H")]) "unknown node"
+  expectRunFails "scope" (modEntry ex0 loopedE fun e => { e with domain := .cmp .gt H (.num 5000) }) "different scope constants"
+  -- A name listed twice refuses the run.
+  expectRunFails "entry twice" { ex0 with entries := ex0.entries ++ [ex0.entries.head!] } "is listed twice"
+  expectRunFails "variant twice" (modEntry ex0 alignedE fun e => { e with variants := e.variants ++ [e.variants.head!] }) "is listed twice"
+  expectRunFails "buffer twice" (modVariant ex0 alignedE "weighted" fun v => { v with buffers := v.buffers ++ [v.buffers.head!] })
+    "is listed twice"
+  expectRunFails "scalar twice" (modVariant ex0 alignedE "weighted" fun v => { v with scalars := v.scalars ++ [v.scalars.head!] })
+    "is listed twice"
   -- A scalar outside the vocabulary.
-  expectRefused j ["bindings", alignedE, "variants", "weighted", "scalars", "axis_size"]
-    (fun x => Json.mkObj [("binop", "+"), ("l", x), ("r", numJ 1)]) "UNSUPPORTED: scalar expression `(p.H + 1)`"
+  expectRefused "scalar" (modVariant ex0 alignedE "weighted" (setScalar "axis_size" (.binop .add H (.num 1))))
+    "UNSUPPORTED: scalar expression `(p.H + 1)`"
   -- A struct member the metadata does not have.
-  expectRefused j ["bindings", alignedE, "variants", "weighted", "scalars", "eps"]
-    (fun _ => identJ ["p", "epsilon"]) "UNSUPPORTED: scalar expression `p.epsilon`"
+  expectRefused "member" (modVariant ex0 alignedE "weighted" (setScalar "eps" (.var "p.epsilon")))
+    "UNSUPPORTED: scalar expression `p.epsilon`"
   -- A binding argument the MLX metadata does not have.
-  expectRefused j ["bindings", alignedE, "variants", "weighted", "scalars"] (renameKey "w_stride" "w_strides")
+  expectRefused "mlx arg" (modVariant ex0 alignedE "weighted" fun v => { v with scalars := renameKey "w_stride" "w_strides" v.scalars })
     "binding argument `w_strides` is not an MLX argument"
   -- A QS argument name the metadata does not have.
-  expectRefused j ["bindings", alignedE, "variants", "weighted", "buffers", "out", "qs_param"] (fun _ => "y")
+  expectRefused "qs arg" (modVariant ex0 alignedE "weighted" (setBuf "out" (.qs "y" (some (.binop .mul (.var "tgid") H)))))
     "QS argument `out` has no binding"
   -- A builtin the kernel does not have under that name.
-  expectRefused j ["bindings", alignedE, "builtins", "0", "mlx_param"] (fun _ => "group")
+  expectRefused "builtin" (modEntry ex0 alignedE fun e => { e with builtins := e.builtins.map fun r =>
+      if r.role == "threadgroup_position_in_grid" then { r with mlxParam := some "group" } else r })
     "MLX argument `group` is not in the metadata"
-  -- A row slice outside the vocabulary.
-  expectRefused j ["bindings", alignedE, "variants", "weighted", "buffers", "x", "row_slice", "binop"] (fun _ => "+")
+  -- A row slice outside the vocabulary, or over a name that is not the tgid builtin.
+  expectRefused "row slice" (modVariant ex0 alignedE "weighted" (setBuf "x" (.qs "x" (some (.binop .add (.var "tgid") H)))))
     "is not `tgid * p.<field>`"
-  -- A const_buffer value that bf16 cannot hold exactly.
-  let mut tenth := j
-  for e in [loopedE, alignedE, tailE] do
-    tenth ← mutate tenth ["bindings", e, "variants", "unweighted", "buffers", "w", "const_buffer", "value"]
-      (fun _ => Json.num ⟨1, 1⟩)
-  let rs := refusals (← resolveJson tenth)
-  unless rs.length == 3 && rs.all (contains · "const_buffer value") do
-    throw (IO.userError s!"const_buffer 0.1: {rs}")
+  expectRefused "row slice name" (modVariant ex0 alignedE "weighted" (setBuf "x" (.qs "x" (some (.binop .mul (.var "tid") H)))))
+    "`tid` is not the threadgroup_position_in_grid builtin"
   -- A switch-arm entry key gives the `_op<N>` pair id; a key with `[op=` and an arm number that is
   -- not strict decimal fails the run.
-  let arm ← resolveJson (← mutate j ["bindings"] (renameKey loopedE "qs_rms_norm_mlx_bf16[op=3:looped]"))
+  let arm ← resolveEx { ex0 with entries := renameKey loopedE "qs_rms_norm_mlx_bf16[op=3:looped]" ex0.entries }
   unless (arm.pairs.map (·.id)).contains "qs_rms_norm_mlx_bf16_op3__rms_loopedbfloat16" do
     throw (IO.userError s!"switch arm: {arm.pairs.map (·.id)}")
   for k in ["qs_rms_norm_mlx_bf16[op=03:looped]", "qs_rms_norm_mlx_bf16[op=0_3:looped]", "qs_rms_norm_mlx_bf16[op=3]"] do
-    expectRunFails j ["bindings"] (renameKey loopedE k) "without a switch arm"
+    expectRunFails k { ex0 with entries := renameKey loopedE k ex0.entries } "without a switch arm"
   -- Integers are below the signed bound of the widest integer type of the kernels (2^31 for
   -- i32): a literal or a const_buffer len of 2^31 is refused, naming the value and the bound;
   -- 2^31 - 1 is not.
   let i32Bound := "is not below 2^31 = 2147483648, the signed bound of i32"
-  expectRefused j ["bindings", alignedE, "variants", "weighted", "scalars", "w_stride"] (fun _ => numJ (2 ^ 31))
-    "literal 2147483648 in scalar"
-  expectRefused j ["bindings", alignedE, "variants", "weighted", "scalars", "w_stride"] (fun _ => numJ (2 ^ 31))
-    i32Bound
-  expectRefused j ["bindings", tailE, "domain", "and", "1", "l", "r"] (fun _ => numJ (2 ^ 31))
+  let big (n : Nat) := modVariant ex0 alignedE "weighted" (setScalar "w_stride" (.num n))
+  expectRefused "scalar 2^31" (big (2 ^ 31)) "literal 2147483648 in scalar"
+  expectRefused "scalar 2^31 bound" (big (2 ^ 31)) i32Bound
+  expectRefused "domain 2^31" (modEntry ex0 tailE fun e => { e with domain :=
+      .and [.cmp .le H (.num 4096), .cmp .ne (.binop .mod H (.num (2 ^ 31))) (.num 0), atom] })
     "literal 2147483648 in domain"
-  expectRefused j ["bindings", alignedE, "variants", "weighted", "preconditions", "0", "r"] (fun _ => numJ (2 ^ 40))
+  expectRefused "precondition 2^40" (modVariant ex0 alignedE "weighted" fun v => { v with preconditions :=
+      (.cmp .ne (.var "p.has_weight") (.num (2 ^ 40))) :: v.preconditions.tail })
     "literal 1099511627776 in precondition"
-  expectRefused j ["bindings", alignedE, "variants", "unweighted", "buffers", "w", "const_buffer", "len"]
-    (fun _ => ((2 ^ 31 : Nat) : Json)) s!"const_buffer len 2147483648 {i32Bound}"
-  for (path, v) in [(["bindings", alignedE, "variants", "weighted", "scalars", "w_stride"], numJ (2 ^ 31 - 1)),
-      (["bindings", alignedE, "variants", "unweighted", "buffers", "w", "const_buffer", "len"], ((2 ^ 31 - 1 : Nat) : Json))] do
-    let rs := refusals (← resolveJson (← mutate j path fun _ => v))
-    unless rs.isEmpty do throw (IO.userError s!"2^31 - 1 at {path} was refused: {rs}")
+  let len (n : Nat) := modVariant ex0 alignedE "unweighted" (setBuf "w" (.const (.bf16 0x3F80) n (some "w")))
+  expectRefused "len 2^31" (len (2 ^ 31)) s!"const_buffer len 2147483648 {i32Bound}"
+  for ex in [big (2 ^ 31 - 1), len (2 ^ 31 - 1)] do
+    let rs := refusals (← resolveEx ex)
+    unless rs.isEmpty do throw (IO.userError s!"2^31 - 1 was refused: {rs}")
   -- The generator refuses a duplicate pair id.
   unless (Generate.pairsModule [base] "Gen.Kernels").toOption.isSome do throw (IO.userError "one plan refused")
   unless (Generate.pairsModule [base, base] "Gen.Kernels").toOption.isNone do throw (IO.userError "a duplicate pair id was generated")
   -- A probe that measures another constant than the domains state refuses every variant, naming both.
   let kernels := Gen.kernels.map fun k =>
     if k.func.name == Binding.scopeProbeKernel then { k with func := probeStoring 4000 } else k
-  let other ← IO.ofExcept (Binding.resolve "rms_norm" j kernels)
+  let other ← IO.ofExcept (Binding.resolve ex0 kernels)
   let ms := refusals other
   unless ms.length == 6 && ms.all (fun m => contains m "4096" && contains m "4000") && other.scopeLimit == 4000 do
     throw (IO.userError s!"probe mismatch: {ms}")
   -- Without the probe kernel there is no scope constant.
-  match Binding.resolve "rms_norm" j (Gen.kernels.filter (·.func.name != Binding.scopeProbeKernel)) with
+  match Binding.resolve ex0 (Gen.kernels.filter (·.func.name != Binding.scopeProbeKernel)) with
   | .ok _ => throw (IO.userError "resolved without the scope probe")
   | .error _ => pure ()
 
@@ -625,68 +619,91 @@ def atSwapped (s : Shape) : Bool :=
 def runnerOf (p : Pair) (f : Func) : Cases.Runner :=
   { qsFunc := f, mlxFunc := mlxFunc p, qsLaunch := qsLaunch p, mlxLaunch := mlxLaunch p, check := Equiv.check }
 
-open Lean (Json) in
 #eval show IO Unit from do
-  let j ← exportJson
-  let plan ← resolveJson j
+  let plan ← resolveEx ex0
   let sp ← pairPlan plan single
   let lp ← pairPlan plan looped
+  let big : Shape := { s0 with lsize := 1024 }
   -- The claimed scope of each pair is its entries' domains.
-  unless Cases.inScope sp k0 s0 && !Cases.inScope sp k0 { s0 with H := 4097 } do throw (IO.userError "single_row scope")
-  unless Cases.inScope lp k0 { s0 with H := 4097 } && !Cases.inScope lp k0 s0 do throw (IO.userError "looped scope")
-  unless Cases.inScope sp k0 { s0 with H := 4095 } && Cases.inScope sp { k0 with scopeLimit := 4000 } { s0 with H := 3999 }
-      && !Cases.inScope sp { k0 with scopeLimit := 4000 } { s0 with H := 4095 } do
+  unless Cases.inScope sp k0 s0 && !Cases.inScope sp k0 { big with H := 4097 } do throw (IO.userError "single_row scope")
+  unless Cases.inScope lp k0 { big with H := 4097 } && !Cases.inScope lp k0 s0 do throw (IO.userError "looped scope")
+  unless Cases.inScope sp k0 { big with H := 4095 } && Cases.inScope sp { k0 with scopeLimit := 4000 } { big with H := 3999 }
+      && !Cases.inScope sp { k0 with scopeLimit := 4000 } { big with H := 4095 } do
     throw (IO.userError "the scope follows the scope constant")
+  -- The single-row scope is where QS's loop runs once: lsize * 4 >= H. Below it the case is
+  -- outside the claimed scope, but inside the launch region, where it is still run.
+  let low : Shape := { s0 with lsize := 63 }
+  unless !Cases.inScope sp k0 low && Cases.inScope sp k0 { s0 with lsize := 64 } do
+    throw (IO.userError "the lsize atom")
+  unless !Cases.inScope sp k0 { s0 with H := 4095, lsize := 1023 } && Cases.inScope sp k0 { s0 with H := 4092, lsize := 1023 } do
+    throw (IO.userError "the lsize atom at the scope constant")
+  let region := Cases.launchRegion sp
+  unless Cases.inScope region k0 low && !Cases.inScope region k0 { big with H := 4097 } do
+    throw (IO.userError "the single-row launch region")
+  let info := Cases.run region k0 (runnerOf single (qsFunc single)) low
+  unless (info.verdict == .proved || info.verdict == .different) && contains info.entry "single_row_aligned" do
+    throw (IO.userError s!"information run: {info.verdict.name} {info.detail}")
+  -- The looped entries have no builtin atom: their region is their scope.
+  unless !Cases.inScope (Cases.launchRegion lp) k0 s0 && Cases.inScope (Cases.launchRegion lp) k0 { big with H := 4097 } do
+    throw (IO.userError "the looped launch region")
+  -- The atom reads the builtin by its role: under another QS argument name in the builtin rows,
+  -- the same atom over that name means the same; over a name no row gives, it does not evaluate.
+  let renamed := modEntry ex0 alignedE fun e => { e with
+    domain := .and [.cmp .le H (.num 4096), .cmp .eq (.binop .mod H (.num 4)) (.num 0),
+      .cmp .ge (.binop .mul (.var "threads") (.num 4)) H],
+    builtins := e.builtins.map fun r => if r.role == "threads_per_threadgroup" then { r with qsParam := some "threads" } else r }
+  let rp ← pairPlan (← resolveEx renamed) single
+  unless !Cases.inScope rp k0 low && Cases.inScope rp k0 s0 do throw (IO.userError "the atom under a renamed builtin")
+  let unnamed := modEntry ex0 alignedE fun e => { e with
+    domain := .and [.cmp .le H (.num 4096), .cmp .ge (.binop .mul (.var "threads") (.num 4)) H] }
+  let up ← pairPlan (← resolveEx unnamed) single
+  let u0 := Cases.run up k0 (runnerOf single (qsFunc single)) s0
+  unless Cases.inScope up k0 s0 && u0.verdict == .unsupported && contains u0.detail "name `threads`" do
+    throw (IO.userError s!"an atom over a name no row gives: {u0.verdict.name} {u0.detail}")
   let o := Cases.run sp k0 (runnerOf single (qsFunc single)) s0
   unless o.verdict == .proved do throw (IO.userError s!"original: {o.verdict.name} {o.detail}")
   let m := Cases.run sp k0 (runnerOf single mutated.1) s0
   unless m.verdict == .different && contains m.detail "operand path" do
     throw (IO.userError s!"mutated: {m.verdict.name} {m.detail}")
   -- Two entries of one pair whose domains overlap are UNSUPPORTED, not a verdict on the kernels.
-  let overlap ← pairPlan (← resolveJson (← mutate j ["bindings", tailE, "domain"]
-    (fun _ => cmpJ "<=" (identJ ["p", "H"]) (numJ 4096)))) single
+  let overlap ← pairPlan (← resolveEx (modEntry ex0 tailE fun e => { e with domain := .cmp .le H (.num 4096) })) single
   let ov := Cases.run overlap k0 (runnerOf single (qsFunc single)) s0
   unless ov.verdict == .unsupported && contains ov.detail "binding domains overlap" do
     throw (IO.userError s!"overlap: {ov.verdict.name} {ov.detail}")
   -- A false precondition excludes the case; the same precondition, true, does not.
-  let addPre (c : Json) : IO Json := mutate j ["bindings", alignedE, "variants", "weighted", "preconditions"]
-    fun ps => match ps with | .arr xs => .arr (xs.push c) | x => x
-  let pre ← pairPlan (← resolveJson (← addPre (cmpJ "<" (identJ ["tgid"]) (numJ 0)))) single
-  let p := Cases.run pre k0 (runnerOf single (qsFunc single)) s0
+  let withPre (c : Expr.Ex) : IO Binding.PairPlan := do pairPlan (← resolveEx (modVariant ex0 alignedE "weighted" (addPre c))) single
+  let p := Cases.run (← withPre (.cmp .lt (.var "tgid") (.num 0))) k0 (runnerOf single (qsFunc single)) s0
   unless p.verdict == .excluded && contains p.detail "binding precondition false: (tgid < 0)" do
     throw (IO.userError s!"precondition: {p.verdict.name} {p.detail}")
-  let preT ← pairPlan (← resolveJson (← addPre (cmpJ ">=" (identJ ["tgid"]) (numJ 0)))) single
-  let pt := Cases.run preT k0 (runnerOf single (qsFunc single)) s0
+  let pt := Cases.run (← withPre (.cmp .ge (.var "tgid") (.num 0))) k0 (runnerOf single (qsFunc single)) s0
   unless pt.verdict == .proved do throw (IO.userError s!"true precondition: {pt.verdict.name} {pt.detail}")
-  -- An unknown ident is refused where it is evaluated: the former device facts are not names.
-  let dev ← pairPlan (← resolveJson (← addPre (cmpJ "==" (identJ ["threadgroup_dim_y"]) (numJ 1)))) single
-  let d := Cases.run dev k0 (runnerOf single (qsFunc single)) s0
+  -- An unknown name is refused where it is evaluated: the former device facts are not names.
+  let d := Cases.run (← withPre (.cmp .eq (.var "threadgroup_dim_y") (.num 1))) k0 (runnerOf single (qsFunc single)) s0
   unless d.verdict == .unsupported && contains d.detail "name `threadgroup_dim_y`" do
-    throw (IO.userError s!"unknown ident: {d.verdict.name} {d.detail}")
-  let unk ← pairPlan (← resolveJson (← mutate j ["bindings", alignedE, "domain", "and", "1", "l", "l", "ident"]
-    (fun _ => Json.arr #["p", "Q"]))) single
+    throw (IO.userError s!"unknown name: {d.verdict.name} {d.detail}")
+  let unk ← pairPlan (← resolveEx (modEntry ex0 alignedE fun e => { e with domain :=
+    .and [.cmp .le H (.num 4096), .cmp .eq (.binop .mod (.var "p.Q") (.num 4)) (.num 0), atom] })) single
   let u := Cases.run unk k0 (runnerOf single (qsFunc single)) s0
   unless u.verdict == .unsupported && contains u.detail "`p.Q`" do
-    throw (IO.userError s!"unknown ident in a domain: {u.verdict.name} {u.detail}")
+    throw (IO.userError s!"unknown name in a domain: {u.verdict.name} {u.detail}")
   -- A domain that does not evaluate makes the shape a case, UNSUPPORTED and naming the domain; it
   -- is not counted outside the claimed scope. (No other domain of the pair holds at either shape.)
-  unless Cases.inScope unk k0 s0 && contains u.detail "domain ((p.H <= scope_limit) && ((p.Q % 4) == 0))" do
+  unless Cases.inScope unk k0 s0 && contains u.detail "((p.Q % 4) == 0)" && contains u.detail "does not evaluate" do
     throw (IO.userError s!"a domain that does not evaluate: in scope {Cases.inScope unk k0 s0}, {u.detail}")
-  let byZero ← pairPlan (← resolveJson (← mutate j ["bindings", tailE, "domain", "and", "1", "l"]
-    (fun _ => Json.mkObj [("binop", "/"), ("l", identJ ["p", "H"]), ("r", numJ 0)]))) single
-  let bz := Cases.run byZero k0 (runnerOf single (qsFunc single)) { s0 with H := 4097 }
-  unless Cases.inScope byZero k0 { s0 with H := 4097 } && bz.verdict == .unsupported
+  let byZero ← pairPlan (← resolveEx (modEntry ex0 tailE fun e => { e with domain :=
+    .and [.cmp .le H (.num 4096), .cmp .ne (.binop .div H (.num 0)) (.num 0)] })) single
+  let bz := Cases.run byZero k0 (runnerOf single (qsFunc single)) { big with H := 4097 }
+  unless Cases.inScope byZero k0 { big with H := 4097 } && bz.verdict == .unsupported
       && contains bz.detail "division by zero" && contains bz.detail "(p.H / 0)" do
     throw (IO.userError s!"a domain dividing by zero: {bz.verdict.name} {bz.detail}")
   -- A domain that evaluates to false everywhere is outside the claimed scope, as before.
-  unless !Cases.inScope sp k0 { s0 with H := 4097 } && (Cases.scopeOf sp k0 { s0 with H := 4097 }).toOption == some false do
+  unless !Cases.inScope sp k0 { big with H := 4097 } && (Cases.scopeOf sp k0 { big with H := 4097 }).toOption == some false do
     throw (IO.userError "outside the claimed scope")
   -- A const_buffer longer than the case's float buffers (M * H elements) is UNSUPPORTED, naming
   -- both; one as long is not refused for its length.
   let unweighted : Shape := { s0 with has_weight := 0 }
   for (len, refused) in [(257, true), (256, false), (1, false)] do
-    let cb ← pairPlan (← resolveJson (← mutate j ["bindings", alignedE, "variants", "unweighted", "buffers", "w",
-      "const_buffer", "len"] fun _ => (len : Json))) single
+    let cb ← pairPlan (← resolveEx (modVariant ex0 alignedE "unweighted" (setBuf "w" (.const (.bf16 0x3F80) len (some "w"))))) single
     let c := Cases.run cb k0 (runnerOf single (qsFunc single)) unweighted
     let named := c.verdict == .unsupported && contains c.detail s!"const_buffer len {len} is above 256"
     unless named == refused do
@@ -699,10 +716,10 @@ open Lean (Json) in
   unless wrong.verdict == .unsupported && contains wrong.detail "generated mlxFunc gives" do
     throw (IO.userError s!"MLX kernel mismatch: {wrong.verdict.name} {wrong.detail}")
 
--- has_weight takes 0 and 1 only.
-#guard Cases.candidates (siH 16384) "has_weight" == [0, 1]
+/-! ## The manifest agrees with the generated theorems and the report
 
-/-! ## `theorems.json` agrees with the generated theorems and the report -/
+`Gen.Manifest.rows` and `Gen.Report.cases` are written by `l5-claims` from the same records as the
+theorems, `theorems.json` and `l5-report.json`. -/
 
 open Lean Meta in
 /-- A natural-number literal as elaborated (`OfNat.ofNat Nat n _` or a raw literal). -/
@@ -710,9 +727,6 @@ def natLit? : Lean.Expr → Option Nat
   | .lit (.natVal n) => some n
   | .app (.app (.app (.const ``OfNat.ofNat _) _) (.lit (.natVal n))) _ => some n
   | _ => none
-
-def shapeOf? (j : Lean.Json) : Option Shape :=
-  Shape.fieldNames.foldlM (fun s f => (j.getObjValAs? Nat f).toOption.map (s.set f ·)) default
 
 open Lean Meta in
 /-- The generated theorems: every constant of a `Gen.Proofs.*` module whose type is a
@@ -728,26 +742,21 @@ def generatedTheorems : MetaM (List Name) := do
   pure out
 
 open Lean Meta in
-/-- Problems of a manifest's rows: each row is `{name, module}`; its theorem is in that module and
-    has type `Gen.Pairs.PairClaim .<pair> ⟨n₁, …, n₆⟩` with Nat literals; and the rows, the
-    generated theorems and the report's PROVED cases correspond one to one. -/
-def manifestProblems (rows : List Json) (report : Json) : MetaM (List String) := do
+/-- Problems of manifest rows: each row's theorem is in its module and has type
+    `Gen.Pairs.PairClaim .<pair> ⟨n₁, …, n₆⟩` with Nat literals; and the rows, the generated
+    theorems and the report's PROVED cases correspond one to one. -/
+def manifestProblems (rows : List Cases.ManifestRow) (cases : List Cases.ReportCase) : MetaM (List String) := do
   let env ← getEnv
-  let cases := (report.getObjValAs? (Array Json) "cases").toOption.getD #[]
   if rows.isEmpty then return ["no theorems"]
   let mut out : List String := []
   let mut claimed : List (String × Shape) := []
-  let names := rows.map fun r => (r.getObjValAs? String "name").toOption.getD ""
+  let names := rows.map (·.name)
   for n in names do
     if names.count n > 1 then out := out ++ [s!"{n}: listed {names.count n} times"]
   for n in ← generatedTheorems do
     unless names.contains n.toString do out := out ++ [s!"{n}: a generated theorem the manifest does not list"]
   for r in rows do
-    let get (k : String) : String := (r.getObjValAs? String k).toOption.getD ""
-    let name := get "name"
-    match r with
-    | .obj kvs => if kvs.toList.map (·.1) != ["module", "name"] then out := out ++ [s!"{name}: keys other than name and module"]
-    | _ => out := out ++ ["a row is not an object"]
+    let name := r.name
     let some ci := env.find? name.toName | out := out ++ [s!"{name}: no such theorem"]; continue
     let ty ← instantiateMVars ci.type
     let args := ty.getAppArgs
@@ -761,21 +770,16 @@ def manifestProblems (rows : List Json) (report : Json) : MetaM (List String) :=
     | some ``Llvmlean.Shape.mk, [h, m, l, t, w, x] =>
       let s : Shape := ⟨h, m, l, t, w, x⟩
       claimed := claimed ++ [(pair, s)]
-      let proved := cases.any fun c =>
-        (c.getObjValAs? String "pair").toOption == some pair &&
-        ((c.getObjVal? "shape").toOption.bind shapeOf?) == some s &&
-        (c.getObjValAs? String "verdict").toOption == some "PROVED"
-      unless proved do out := out ++ [s!"{name}: no PROVED case of {pair} at {s.fields} in the report"]
+      unless cases.any (fun c => c.pair == pair && c.shape == s && c.verdict == .proved) do
+        out := out ++ [s!"{name}: no PROVED case of {pair} at {s.fields} in the report"]
     | _, _ => out := out ++ [s!"{name}: shape is not six Nat literals"]
     let modName := (env.getModuleIdxFor? ci.name).bind fun i => env.header.moduleNames[i.toNat]?
-    if modName.map (·.toString) != some (get "module") then
-      out := out ++ [s!"{name}: module {modName} against {get "module"}"]
+    if modName.map (·.toString) != some r.module then
+      out := out ++ [s!"{name}: module {modName} against {r.module}"]
   for c in cases do
-    if (c.getObjValAs? String "verdict").toOption == some "PROVED" then
-      let pair := (c.getObjValAs? String "pair").toOption.getD ""
-      let s := (c.getObjVal? "shape").toOption.bind shapeOf?
-      let n := (claimed.filter fun (p, t) => p == pair && some t == s).length
-      unless n == 1 do out := out ++ [s!"PROVED case of {pair} at {s.map (·.fields)}: {n} theorems"]
+    if c.verdict == .proved then
+      let n := (claimed.filter fun (p, t) => p == c.pair && t == c.shape).length
+      unless n == 1 do out := out ++ [s!"PROVED case of {c.pair} at {c.shape.fields}: {n} theorems"]
   pure out
 
 /-- A theorem that is not a pair claim, for the manifest check. -/
@@ -785,39 +789,34 @@ def hasProblem (ps : List String) (sub : String) : Bool := ps.any fun p => (p.sp
 
 open Lean Meta in
 #eval show MetaM Unit from do
-  let j ← IO.ofExcept (Input.parseJson "theorems.json" (← Input.readRegularText "theorems.json"))
-  let report ← IO.ofExcept (Input.parseJson "l5-report.json" (← Input.readRegularText "l5-report.json"))
-  let rows := ((j.getObjValAs? (Array Json) "theorems").toOption.getD #[]).toList
+  let rows := Gen.Manifest.rows
+  let cases := Gen.Report.cases
   -- The report's scope-constant source is the probe's pin and admitted module.
-  let srcs := ((report.getObjValAs? (Array Json) "pairs").toOption.getD #[]).toList.map fun p =>
-    ((p.getObjVal? "scope_constant").bind (·.getObjValAs? String "source")).toOption.getD ""
+  let srcs := Gen.Report.scopeSources
   unless !srcs.isEmpty && srcs.all (fun s => contains s mlxPin && contains s probePath && contains s "ml-explore/mlx") do
     throwError "scope-constant sources: {srcs}"
-  let ps ← manifestProblems rows report
-  unless ps.isEmpty do throwError "theorems.json: {ps}"
+  let ps ← manifestProblems rows cases
+  unless ps.isEmpty do throwError "manifest: {ps}"
   unless (← generatedTheorems).length == rows.length do throwError "the generated theorems are not the rows"
   -- No rows at all.
-  unless (← manifestProblems [] report) == ["no theorems"] do throwError "an empty manifest was not refused"
+  unless (← manifestProblems [] cases) == ["no theorems"] do throwError "an empty manifest was not refused"
   -- A missing row, and a repeated row, are refused.
-  unless hasProblem (← manifestProblems rows.tail report) "does not list" do throwError "a missing row was not caught"
-  unless hasProblem (← manifestProblems (rows.head! :: rows) report) "listed 2 times" do throwError "a repeated row was not caught"
+  unless hasProblem (← manifestProblems rows.tail cases) "does not list" do throwError "a missing row was not caught"
+  unless hasProblem (← manifestProblems (rows.head! :: rows) cases) "listed 2 times" do throwError "a repeated row was not caught"
   -- A row naming a theorem whose type is not a pair claim is refused.
-  let other := Json.mkObj [("module", "L5Test"), ("name", "L5Test.notAClaim")]
-  unless hasProblem (← manifestProblems (rows ++ [other]) report) "type is not Gen.Pairs.PairClaim" do
+  unless hasProblem (← manifestProblems (rows ++ [{ name := "L5Test.notAClaim", module := "L5Test" }]) cases)
+      "type is not Gen.Pairs.PairClaim" do
     throwError "a theorem of another type was not caught"
   -- Mutations of one row, or of the report, must each be caught.
   let row := rows.head!
-  for (k, v) in [("module", "Gen.Pairs"), ("name", "rms_norm_none"), ("proved_shape", "H=1")] do
-    if (← manifestProblems (rows.tail ++ [row.setObjVal! k (Json.str v)]) report).isEmpty then
-      throwError "theorems.json mutation {k} := {v} was not caught"
-  let cases := (report.getObjValAs? (Array Json) "cases").toOption.getD #[]
-  let demoted := Json.mkObj [("cases", Json.arr (cases.map fun c =>
-    if (c.getObjValAs? String "verdict").toOption == some "PROVED" then c.setObjVal! "verdict" (Json.str "DIFFERENT") else c))]
+  for r in [{ row with module := "Gen.Pairs" }, { row with name := "rms_norm_none" }] do
+    if (← manifestProblems (rows.tail ++ [r]) cases).isEmpty then
+      throwError "manifest mutation {repr r} was not caught"
+  let demoted := cases.map fun c => if c.verdict == .proved then { c with verdict := .different } else c
   unless hasProblem (← manifestProblems rows demoted) "no PROVED case" do
     throwError "a theorem without a PROVED case was not caught"
   -- A PROVED case without its theorem is refused.
-  let extra := Json.mkObj [("cases", Json.arr (cases.push (Json.mkObj [("pair", "qs_rms_norm_mlx_bf16__rmsbfloat16"),
-    ("verdict", "PROVED"), ("shape", Json.mkObj (({ s0 with H := 3 } : Shape).fields.map fun (n, v) => (n, (v : Json))))])))]
+  let extra := cases ++ [{ pair := "qs_rms_norm_mlx_bf16__rmsbfloat16", shape := { s0 with H := 3 }, verdict := .proved }]
   unless hasProblem (← manifestProblems rows extra) "0 theorems" do throwError "a PROVED case without a theorem was not caught"
 
 end L5Test
