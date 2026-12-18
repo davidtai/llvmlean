@@ -1,6 +1,7 @@
 import Llvmlean.Ir
 import Llvmlean.Sem
 import Llvmlean.Equiv
+import Llvmlean.Lawful
 import Llvmlean.RefModel
 import Llvmlean.Diff
 import Llvmlean.Claim

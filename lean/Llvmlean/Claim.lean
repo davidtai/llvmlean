@@ -1,9 +1,9 @@
 /-
   The claim vocabulary shared by the generator and the generated modules: the integer launch
   shape, what a pair claim compares, and the pieces a generated launch is built from. The kernel
-  pairs and the claim constant (`Gen.Pairs.Pair`, `Gen.Pairs.PairClaim`) live in the generated
-  module `Gen.Pairs`, because they name the generated kernels. Labels of claims are rendered by
-  the proof gate only.
+  pairs and the claim constants (`Gen.Pairs.Pair`, `Gen.Pairs.PairClaim`,
+  `Gen.Pairs.LawfulPairClaim`) live in the generated module `Gen.Pairs`, because they name the
+  generated kernels. Labels of claims are rendered by the proof gate only.
 -/
 import Lean.Elab.Command
 import Llvmlean.Sem

@@ -1,5 +1,5 @@
 name = "llvmlean"
-defaultTargets = ["Llvmlean", "SemTest", "Gen", "RmsEval", "EquivTest", "RefModelTest", "DiffTest", "L5Test"]
+defaultTargets = ["Llvmlean", "SemTest", "Gen", "RmsEval", "EquivTest", "RefModelTest", "DiffTest", "L5Test", "LawfulTest", "LawfulRulesTest"]
 
 # Precompiled, so that `native_decide` in the generated theorems runs the interpreter (`Sem`,
 # `Equiv.check`) as native code, the same code the claim generator runs. The generated kernels
@@ -31,6 +31,12 @@ name = "DiffTest"
 
 [[lean_lib]]
 name = "L5Test"
+
+[[lean_lib]]
+name = "LawfulTest"
+
+[[lean_lib]]
+name = "LawfulRulesTest"
 
 # Stage 1 of the claim generator: writes Gen/Pairs.lean.
 [[lean_exe]]

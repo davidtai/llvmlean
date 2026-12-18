@@ -52,7 +52,7 @@ start=$SECONDS
 lake exe l5-pairs pairs Gen/Pairs.lean
 echo "l5-pairs: $((SECONDS - start)) s (build and run)"
 start=$SECONDS
-lake exe l5-claims pairs . "$dir" "${L5_M_BOUND:-3}" "${L5_SAMPLE:-16}" "${L5_SEED:-1}" "${L5_CHUNKS:-4}"
+lake exe l5-claims pairs . "$dir" "${L5_M_BOUND:-3}" "${L5_SAMPLE:-16}" "${L5_SEED:-1}" "${L5_CHUNKS:-4}" | tee "$work/claims.log"
 echo "l5-claims: $((SECONDS - start)) s (build and run)"
 # A number argument that is not strict decimal, or out of range, exits 2 with a message, before
 # any work: each number must be below 2^31, and M at most its cap (GenClaims.mBoundCap, 12).
@@ -146,21 +146,38 @@ start=$SECONDS
 lake build
 echo "lake build: $((SECONDS - start)) s"
 
-# What the proofs rest on. check_sound and the toy pair must use only Lean's three standard
-# principles; the RMS pair adds the compiler trust of native_decide.
-deps=$(printf '%s\n' 'import EquivTest' 'import RmsEval' \
+# What the proofs rest on. check_sound, check_sound_lawful and the toy pair must use only Lean's
+# three standard principles; the RMS pair and the generated theorems (one of each claim kind) add
+# the compiler trust of their own native_decide, and nothing else.
+firstTheorem() {
+    grep -ho "^theorem [A-Za-z0-9_]* : $1 " Gen/Proofs/*.lean | head -n 1 | cut -d ' ' -f 2
+}
+allThm=$(firstTheorem Gen.Pairs.PairClaim)
+lawfulThm=$(firstTheorem Gen.Pairs.LawfulPairClaim)
+[[ -n $allThm && -n $lawfulThm ]] || { echo "no generated theorem of each claim kind" >&2; exit 1; }
+deps=$(printf '%s\n' 'import EquivTest' 'import RmsEval' 'import Gen.Proofs.All' \
     '#print axioms Llvmlean.Equiv.check_sound' \
+    '#print axioms Llvmlean.Lawful.check_sound_lawful' \
+    '#print axioms Llvmlean.Lawful.all_models_implies_lawful' \
     '#print axioms EquivTest.addXY_reordered' \
-    '#print axioms RmsEval.rmsLoopedEquiv' | lake env lean --stdin)
+    '#print axioms RmsEval.rmsLoopedEquiv' \
+    "#print axioms $allThm" \
+    "#print axioms $lawfulThm" | lake env lean --stdin)
 echo "$deps"
-for name in Llvmlean.Equiv.check_sound EquivTest.addXY_reordered; do
+for name in Llvmlean.Equiv.check_sound Llvmlean.Lawful.check_sound_lawful \
+    Llvmlean.Lawful.all_models_implies_lawful EquivTest.addXY_reordered "$allThm" "$lawfulThm"; do
     line=$(echo "$deps" | tr '\n' ' ' | grep -o "'$name' depends on axioms: \[[^]]*\]" || true)
     [[ -n $line ]] || { echo "no dependency list for $name" >&2; exit 1; }
     for d in $(echo "${line#*[}" | tr -d '],'); do
         case $d in
             propext | Classical.choice | Quot.sound) ;;
+            # A generated theorem's own native_decide (only for the two generated theorems).
+            "$name._native.native_decide."*) [[ $name == "$allThm" || $name == "$lawfulThm" ]] ||
+                { echo "$name depends on $d" >&2; exit 1; } ;;
             *) echo "$name depends on $d" >&2; exit 1 ;;
         esac
     done
 done
+# The verdict counts per pair (from l5-claims).
+grep -E '^[A-Za-z0-9_]+: PROVED \(all-models\) ' "$work/claims.log"
 echo "llvmlean Lean tests passed"
