@@ -28,8 +28,8 @@ refused, and a number read from text is strict decimal (no `_`, no leading zero)
   the file's family (`targets/bindings/rms_norm.json` for `rms_norm.parsed.json`). A name a
   tree reads must be `p.<shape field>`, `tgid` or `scope_limit` where it is evaluated; any
   other name makes the case UNSUPPORTED. `%` takes a positive divisor only, where Lean's `%`
-  and the exporter's floor mod agree; a negative one is an evaluation failure, which never
-  holds. Every integer a variant states (each `num` and each `const_buffer.len`) must fit the
+  and the exporter's floor mod agree; a negative one is an evaluation failure, which makes the
+  case UNSUPPORTED, naming the expression. Every integer a variant states (each `num` and each `const_buffer.len`) must fit the
   widest integer type of the two kernels' parameters and the QS struct members (i32 here),
   else the variant is UNSUPPORTED, naming the value; a `const_buffer.len` above the element
   count of the case's float buffers (`M * H`) makes the case UNSUPPORTED.
