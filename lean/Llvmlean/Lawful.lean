@@ -820,6 +820,31 @@ theorem normBuffersM_eq (bs : List (List (Cell FT))) : normBuffersM bs = normBuf
     (fun xs c hc => threadM_spec cellNormM (Cell.map norm) (fun x c hc => cellNormM_spec x c hc) xs c hc)
     bs [] (fun _ h => by simp at h)).1
 
+/-- Report only: a memo table of `normTrace`, entries `(t, norm t, rules fired in t)`. -/
+abbrev TraceMemo := List (FT × FT × List Rule)
+
+mutual
+/-- Report only: `normTrace` with the memo table `normM` uses (same lookups, same heads). -/
+def normTraceM (c : TraceMemo) : FT → (FT × List Rule) × TraceMemo
+  | .node hd args =>
+    let hit := if memoHead hd then c.find? (fun e => decide (e.1 = .node hd args)) else none
+    match hit with
+    | some e => ((e.2.1, e.2.2), c)
+    | none =>
+      let r := normTraceListM c args
+      let out : FT × List Rule := match rewrite hd r.1.1 with
+        | some u => (u, Rule.union r.1.2 (ruleOf hd).toList)
+        | none => (.node hd r.1.1, r.1.2)
+      (out, if memoHead hd then (.node hd args, out.1, out.2) :: r.2 else r.2)
+
+def normTraceListM (c : TraceMemo) : List FT → (List FT × List Rule) × TraceMemo
+  | [] => (([], []), c)
+  | x :: xs =>
+    let a := normTraceM c x
+    let b := normTraceListM a.2 xs
+    ((a.1.1 :: b.1.1, Rule.union a.1.2 b.1.2), b.2)
+end
+
 /-- Both free runs succeed and leave every writable buffer with equal cells after `norm` (the
     rewrite rules R1-R4) is applied to every term in them. The buffers are normalised by
     `normBuffersM`, which is `normBuffers` (`normBuffersM_eq`). -/

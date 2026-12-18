@@ -236,8 +236,11 @@ def cellTerms : Cell FT → List FT
 def rulesFired (f g : Func) (lf lg : Launch FT) : List Lawful.Rule :=
   match runFree f lf, runFree g lg with
   | .ok m₁, .ok m₂ =>
-    let cells := (writableBuffers m₁ lf).flatten ++ (writableBuffers m₂ lg).flatten
-    cells.foldl (fun acc c => (cellTerms c).foldl (fun acc t => Lawful.Rule.union acc (Lawful.normTrace t).2) acc) []
+    let terms := ((writableBuffers m₁ lf).flatten ++ (writableBuffers m₂ lg).flatten).flatMap cellTerms
+    let step (acc : List Lawful.Rule × Lawful.TraceMemo) (t : FT) :=
+      let r := Lawful.normTraceM acc.2 t
+      (Lawful.Rule.union acc.1 r.1.2, r.2)
+    (terms.foldl step ([], [])).1
   | _, _ => []
 
 /-- Path (argument indices from the root) to the first pair of differing heads, and the heads. -/
@@ -258,8 +261,8 @@ partial def termDiff : FT → FT → Option (List Nat × Head × Head)
 def normDifferenceText (f g : Func) (lf lg : Launch FT) : Option String :=
   match runFree f lf, runFree g lg with
   | .ok m₁, .ok m₂ =>
-    let a := Lawful.normBuffers (writableBuffers m₁ lf)
-    let b := Lawful.normBuffers (writableBuffers m₂ lg)
+    let a := Lawful.normBuffersM (writableBuffers m₁ lf)
+    let b := Lawful.normBuffersM (writableBuffers m₂ lg)
     if a.length != b.length then some s!"{a.length} writable buffers against {b.length}" else
     (a.zip b).zipIdx.findSome? fun ((xs, ys), k) =>
       if xs.length != ys.length then some s!"writable buffer {k}: {xs.length} cells against {ys.length}" else
