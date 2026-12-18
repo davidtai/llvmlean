@@ -15,7 +15,7 @@ The translation is exact or it fails. Validity and meaning have separate owners:
   - `llvm16.sh` fetches the release named in `llvm-16.0.4.txt` into `.llvm-cache/` and checks its sha256. `LLVM16_BIN` may name an unpacked copy of the same release.
   - `air/`: the admitted modules, whole and as Apple's Metal compiler wrote them (see `air/README.md`). Only these are proof inputs.
   - `reject/`: one small module per kind of invalid IR, each a `fail` row. They show that the run path refuses what LLVM rejects.
-- **`gate.zig`**: the run path's input rule. The manifest is compiled in. The CLI reads the input once, hashes it, requires a `pass` row, and translates the same buffer.
+- **`gate.zig`**: the run path's input rule. The manifest is compiled in. The CLI reads the input once, hashes it, requires a `pass` row, and translates the same buffer. The library's `translate` does not check admission (tests and the oracle use it on other text), so a term that a proof uses comes only from `extract --lean`.
 - **`lex.zig`** and **`module.zig`**: the front end. They are the only code that reads IR text.
   - `lex.zig` follows LLVM's token grammar: whitespace and line breaks carry no meaning, `;` starts a comment, and an unknown token fails with its line and column.
   - `module.zig` parses the module and builds one symbol table per namespace. Every name compares by its unescaped bytes: `%x` and `%"x"` are one name, `!\61ir.kernel` is `!air.kernel`, `!\64bg` is `!dbg`, and `%5` is not `%"5"`. Repeated `attributes #N` lines merge, repeated named-metadata lines append, and structurally equal uniqued metadata nodes are one node, as in LLVM.
@@ -50,4 +50,21 @@ bash test-cli.sh                      # the CLI and its admission gate
 ruby test-category.rb
 bash test-lean.sh                     # translate the admitted RMSNorm kernels and evaluate them in Lean 4.32.2
 bash admission/admission.sh check     # LLVM 16.0.4 re-checks every manifest row
+bash test-oracle.sh [GROUP-PREFIX]    # llvmlean reads verified IR as LLVM 16.0.4 does
 ```
+
+`test-oracle.sh` is a test-only oracle; LLVM never enters the translator. `oracle.zig generate` writes the families, all from the meaning table:
+
+- each instruction row with each of its flags once and twice, each other flag and each fast-math flag;
+- each primitive with each declaration and call-site attribute dropped, added, repeated or moved between its group and an inline attribute, the group split, the other `tail` marker, a calling convention, the name quoted and the function type spelled out;
+- the kernel's attributes and parameter attributes the same way;
+- each attachment kind, named metadata, builtin and compile option, with escaped spellings;
+- escaped spellings in every namespace, comments with decoy text, and rejoins (one line, one token per line) of every admitted module.
+
+A table row without a family does not compile: the templates switch over every `Rule`, `CastRule` and attachment kind, and the other families loop over their tables. For each case:
+
+- the dialect is `module.dialectOf`'s; a non-AIR case must not translate;
+- if LLVM 16.0.4 rejects the case (exit code or stderr, as at admission), it is only counted: admission owns validity;
+- if LLVM accepts it, llvmlean accepts it or reports it outside the table, never as invalid IR;
+- if llvmlean accepts it, LLVM's re-print (typed pointers kept) translates to the same terms, or is outside the table: LLVM 16 prints `memory(none)` where Apple prints `readnone`. So the oracle cannot see a meaning gap that the re-print does not change; the exact table and its review cover those;
+- a `same-*` case keeps the program, so it must translate exactly as its group's base.

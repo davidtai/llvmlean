@@ -37,6 +37,8 @@ jobs:
         run: bash admission/llvm16.sh --fetch
       - name: Admission (LLVM 16.0.4 re-checks every manifest row)
         run: bash admission/admission.sh check
+      - name: Oracle (llvmlean reads verified IR as LLVM 16.0.4 does; families from the meaning table)
+        run: bash test-oracle.sh
       - name: Install Lean 4.32.2
         run: |
           pin=$(cat lean/lean-toolchain)

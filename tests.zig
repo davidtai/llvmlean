@@ -527,7 +527,7 @@ test "anything outside the meaning table fails: no default leaf, no dropped cons
     try expectReject(a, "  %r = extractelement <4294967297 x bfloat> %v, i64 0", error.Unsupported);
 
     // I8 residue: a cast whose types its row does not relate.
-    for ([_]S{ "  %r = zext i32 %n to i16", "  %r = trunc i32 %n to i64", "  %r = fpext float %x to float", "  %r = fptrunc bfloat %b to bfloat", "  %r = sitofp i32 %n to i32", "  %r = ptrtoint float %x to i64", "  %r = bitcast bfloat addrspace(1)* %p to float addrspace(3)*", "  %r = bitcast i32 %n to float" }) |c|
+    for ([_]S{ "  %r = zext i32 %n to i16", "  %r = zext i32 %n to i32", "  %r = sext i32 %n to i32", "  %r = trunc i32 %n to i32", "  %r = trunc i32 %n to i64", "  %r = fpext float %x to float", "  %r = fptrunc bfloat %b to bfloat", "  %r = sitofp i32 %n to i32", "  %r = ptrtoint float %x to i64", "  %r = bitcast bfloat addrspace(1)* %p to float addrspace(3)*", "  %r = bitcast i32 %n to float" }) |c|
         try expectReject(a, c, error.Unsupported);
 
     // Flags: only the row's flags, each once (I2 residue).
@@ -823,6 +823,10 @@ test "module grammar: top-level entities, attribute groups, metadata" {
     // number. Unbalanced arguments fail.
     const post = try parse(a, "define void @f() addrspace(1) {\n  call float\n  ret void\n}\n");
     try testing.expect(post.functions[0].blocks[0].insts[0].implicit);
+    // A string attribute after the parameters, with or without a value (found by the oracle).
+    const strs = try parse(a, "define void @f() \"k\"=\"v\" \"w\" {\n  ret void\n}\ndeclare void @g() \"k\"=\"v\"\n");
+    try testing.expectEqual(@as(usize, 4), strs.functions[0].post.len);
+    try testing.expectError(error.Syntax, parse(a, "define void @f() \"k\"= {\n  ret void\n}\n"));
     try testing.expectError(error.Syntax, parse(a, "define void @f() foo( {}"));
     try testing.expectError(error.Syntax, parse(a, "define void @f() foo(x {}"));
     try testing.expectEqualStrings("{i32, void ()*, i8*}", try module.typeKey(a, mod.globals[0].vtype.array.elem.*));
@@ -984,6 +988,11 @@ test "module grammar: data layouts, typed constants, float literals, debug info"
         .{ .src = "define void @k() {\n  ret void, !foo !\"s\"\n}", .err = error.Syntax },
     };
     for (di_bad) |c| try testing.expectError(c.err, parse(a, c.src));
+
+    // The attribute set itself refuses a repeat, from one source or two.
+    const sets = try parse(a, "declare void @f() nounwind #1 #2\ndeclare void @g() #1 #1\nattributes #1 = { nounwind }\nattributes #2 = { readnone }\n");
+    try testing.expectError(error.Unsupported, module.attrSet(a, &sets, sets.functions[0].post));
+    try testing.expectError(error.Unsupported, module.attrSet(a, &sets, sets.functions[1].post));
 
     // Inline attributes count in the merged set like a group's: a word with arguments and a
     // string key with a value, at the call site; another token is outside the table.
@@ -1332,6 +1341,11 @@ test "admission: the run path translates only bytes the manifest admits with a p
     std.crypto.hash.sha2.Sha256.hash("x", &digest, .{});
     const row_x = try std.fmt.allocPrint(a, "{s}\tmaybe\tp\t-\n", .{std.fmt.bytesToHex(digest, .lower)});
     try testing.expectError(error.BadManifest, gate.require(row_x, "x"));
+    // Every row is read: a bad row after the matching one, and a second row for one sha256.
+    const pass_x = try std.fmt.allocPrint(a, "{s}\tpass\tp\t-\n", .{std.fmt.bytesToHex(digest, .lower)});
+    try gate.require(pass_x, "x");
+    try testing.expectError(error.BadManifest, gate.require(try std.mem.concat(a, u8, &.{ pass_x, "abc\tpass\n" }), "x"));
+    try testing.expectError(error.BadManifest, gate.require(try std.mem.concat(a, u8, &.{ pass_x, pass_x }), "x"));
 }
 
 test "full modules: the binding, and source changes that must change the term" {

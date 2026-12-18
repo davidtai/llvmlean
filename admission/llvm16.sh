@@ -40,12 +40,16 @@ if [[ $got != "$want" ]]; then
 fi
 top=${url##*/}
 top=${top%.tar.xz}
-if [[ ! -x $cache/$want/bin/llvm-as ]]; then
-    rm -rf "$cache/$want.tmp"
+# The binaries are extracted once, with their sha256 recorded at extraction; a copy that no
+# longer matches is extracted again from the checked tarball.
+stamp=$cache/$want/bin.sha256
+if [[ ! -f $stamp ]] || ! (cd "$cache/$want" && shasum -a 256 -c bin.sha256 >/dev/null 2>&1); then
+    rm -rf "$cache/$want" "$cache/$want.tmp"
     mkdir -p "$cache/$want.tmp"
     tar -xJf "$tarball" -C "$cache/$want.tmp" "$top/bin/llvm-as" "$top/bin/llvm-dis"
     mv "$cache/$want.tmp/$top" "$cache/$want"
     rmdir "$cache/$want.tmp"
+    (cd "$cache/$want" && shasum -a 256 bin/llvm-as bin/llvm-dis >bin.sha256)
 fi
 is_16_0_4 "$cache/$want/bin"
 echo "$cache/$want/bin"

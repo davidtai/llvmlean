@@ -21,11 +21,13 @@ pub const Error = error{
 pub const Verdict = enum { pass, fail };
 
 /// The verdict `manifest` records for `bytes`, or null when no row has their sha256. Every row
-/// must be well formed, whether or not it matches.
+/// is read and must be well formed, before and after the matching one; a second row with the
+/// same sha256 is malformed too.
 pub fn verdictOf(manifest: S, bytes: S) Error!?Verdict {
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
     const hex = std.fmt.bytesToHex(digest, .lower);
+    var found: ?Verdict = null;
     var lines = std.mem.splitScalar(u8, manifest, '\n');
     while (lines.next()) |line| {
         if (line.len == 0 or line[0] == '#') continue;
@@ -37,9 +39,11 @@ pub fn verdictOf(manifest: S, bytes: S) Error!?Verdict {
         if (cols.next() != null or sha.len != 64) return error.BadManifest;
         for (sha) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return error.BadManifest;
         const verdict = std.meta.stringToEnum(Verdict, v) orelse return error.BadManifest;
-        if (std.mem.eql(u8, sha, &hex)) return verdict;
+        if (!std.mem.eql(u8, sha, &hex)) continue;
+        if (found != null) return error.BadManifest;
+        found = verdict;
     }
-    return null;
+    return found;
 }
 
 /// Succeeds only when `manifest` admits `bytes` with a `pass` verdict.
