@@ -752,8 +752,9 @@ pub const Translator = struct {
         return out;
     }
 
-    /// The kernel header: no linkage, `void`, one attribute of each row of `module.KERNEL_ATTRS`,
-    /// and the table's parameter attributes, each once.
+    /// The kernel header: no linkage, `void`, one attribute of each row of `module.KERNEL_ATTRS`
+    /// (or of `module.KERNEL_ATTRS_STORE_ONLY`, see `checkStoreOnly`), and the table's parameter
+    /// attributes, each once.
     fn translateParams(self: *Translator, out: *std.ArrayList(u8)) Error!void {
         const f = self.func;
         if (f.prefix.len != 0) return self.reject(error.Unsupported, f.prefix[0], "linkage or visibility");
@@ -797,8 +798,8 @@ pub const Translator = struct {
         const set = try self.attrSet(f.post, f.name);
         if (set.words.len != 1 or !eq(set.words[0], module.KERNEL_UNNAMED_ADDR))
             return self.reject(error.Unsupported, f.name, "kernel attributes are not the table's");
-        if (!try module.sameSet(self.a, set.attrs, &module.KERNEL_ATTRS)) {
-            if (!try module.sameSet(self.a, set.attrs, &module.KERNEL_ATTRS_STORE_ONLY))
+        if (!try module.matchesRows(self.a, set.attrs, &module.KERNEL_ATTRS)) {
+            if (!try module.matchesRows(self.a, set.attrs, &module.KERNEL_ATTRS_STORE_ONLY))
                 return self.reject(error.Unsupported, f.name, "kernel attributes are not the table's");
             try self.checkStoreOnly();
         }

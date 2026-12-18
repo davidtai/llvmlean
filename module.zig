@@ -666,16 +666,17 @@ pub const AttrRow = struct { key: S, values: []const S = &.{} };
 /// only tells the code generator the widest vector type it may use (LLVM LangRef, function
 /// attributes); it does not change what the IR computes.
 pub const KERNEL_UNNAMED_ADDR = "local_unnamed_addr";
-pub const KERNEL_ATTRS = [_]AttrRow{
+/// The rows both kernel attribute sets share.
+const KERNEL_ATTRS_COMMON = [_]AttrRow{
     .{ .key = "\"frame-pointer\"", .values = &.{"all"} },
     .{ .key = "\"min-legal-vector-width\"", .values = &.{ "0", "128" } },
     .{ .key = "\"no-builtins\"" },
     .{ .key = "\"no-trapping-math\"", .values = &.{"true"} },
     .{ .key = "\"stack-protector-buffer-size\"", .values = &.{"8"} },
-    .{ .key = "convergent" },
     .{ .key = "mustprogress" },
     .{ .key = "nounwind" },
 };
+pub const KERNEL_ATTRS = KERNEL_ATTRS_COMMON ++ [_]AttrRow{.{ .key = "convergent" }};
 
 /// The second kernel attribute set: what the compiler infers for a kernel that only stores
 /// through its pointer arguments. It is accepted only when the body makes each attribute true
@@ -683,7 +684,14 @@ pub const KERNEL_ATTRS = [_]AttrRow{
 /// `norecurse`, `nosync`, and no convergent operation, so `convergent` is not needed), no
 /// `alloca` and no global (`argmemonly`). `willreturn` and `mustprogress` need no check: a run
 /// that does not end fails on fuel.
-pub const KERNEL_ATTRS_STORE_ONLY = [_]S{ "\"frame-pointer\"=\"all\"", "\"min-legal-vector-width\"=\"0\"", "\"no-builtins\"", "\"no-trapping-math\"=\"true\"", "\"stack-protector-buffer-size\"=\"8\"", "argmemonly", "mustprogress", "nofree", "norecurse", "nosync", "nounwind", "willreturn", "writeonly" };
+pub const KERNEL_ATTRS_STORE_ONLY = KERNEL_ATTRS_COMMON ++ [_]AttrRow{
+    .{ .key = "argmemonly" },
+    .{ .key = "nofree" },
+    .{ .key = "norecurse" },
+    .{ .key = "nosync" },
+    .{ .key = "willreturn" },
+    .{ .key = "writeonly" },
+};
 
 /// A kernel parameter's attributes, each at most once. Pointers: `align N` and
 /// `dereferenceable(N)` (N > 0), `readonly` or `writeonly`, `nocapture` go into the Lean

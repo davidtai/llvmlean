@@ -685,7 +685,10 @@ test "meaning table: the kernel's header, named metadata, globals and data layou
         \\attributes #9 = { argmemonly mustprogress nofree norecurse nosync nounwind willreturn writeonly "frame-pointer"="all" "min-legal-vector-width"="0" "no-builtins" "no-trapping-math"="true" "stack-protector-buffer-size"="8" }
     );
     try expectContains(try termOf(a, store_only, "k"), "(none, .store (.int 32) (.int 32 4096) (.reg 0) 4)");
-    for (module.KERNEL_ATTRS_STORE_ONLY) |attr| {
+    // The two sets share their common rows: `"min-legal-vector-width"="128"` is accepted here too.
+    _ = try termOf(a, try replace(a, store_only, &.{.{ mlvw, "\"min-legal-vector-width\"=\"128\"" }}), "k");
+    for (module.KERNEL_ATTRS_STORE_ONLY) |r| {
+        const attr = if (r.values.len == 0) r.key else try std.fmt.allocPrint(a, "{s}=\"{s}\"", .{ r.key, r.values[0] });
         const fewer = try replace(a, store_only, &.{.{ try std.fmt.allocPrint(a, " {s}", .{attr}), "" }});
         try testing.expectError(error.Unsupported, termOf(a, fewer, "k"));
     }
